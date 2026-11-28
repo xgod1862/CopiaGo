@@ -8,6 +8,8 @@ members = [
     "crates/copiago-win",
 ]
 resolver = "3"
+# Patched dependencies are built from source but are not workspace members.
+exclude = ["vendor/jktcp"]
 
 [workspace.package]
 version = "1.3.3"
@@ -25,3 +27,7 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# jktcp 0.1.8 that can advertise an MSS in its SYN. See vendor/jktcp/PATCHES.md.
+[patch.crates-io]
+jktcp = { path = "vendor/jktcp" }

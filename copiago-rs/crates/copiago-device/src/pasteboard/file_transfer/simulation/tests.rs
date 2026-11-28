@@ -132,10 +132,11 @@ async fn rejects_truncation_after_data_even_when_all_payload_bytes_were_written(
 
 #[tokio::test]
 async fn rejects_payload_over_limit_or_different_size_before_writing() {
-    use super::super::{MAX_FILE_BYTES, check_size};
+    use super::super::{MAX_FILE_BYTES, MAX_METADATA_BODY, check_size};
 
-    // The XPC data length is 32 bits, so the limit is the largest length a reply can carry.
-    assert_eq!(MAX_FILE_BYTES, u64::from(u32::MAX));
+    // Every container around the file has a 32-bit length too. The largest file, padded
+    // to four bytes, still fits in one beside the metadata the receiver accepts.
+    assert!(MAX_FILE_BYTES.next_multiple_of(4) + MAX_METADATA_BODY <= u64::from(u32::MAX));
     assert_eq!(
         check_size(MAX_FILE_BYTES + 1, MAX_FILE_BYTES, None),
         Err(Error::TooLarge)

@@ -180,7 +180,7 @@ copiago-rs/
 | 编号 | 需求 |
 |---|---|
 | F-FILE-1 | 手机"文件"App 复制的文件：用 `thresholdData(256 KB)` 拉描述，得到文件名（从文件描述符解析，规则同 `files.py::name_from_descriptor`）、UTI、大小；≤ 256 KB 的文件直接随描述带回。 |
-| F-FILE-2 | 大小 > `file_ask_mb` 时，弹窗显示"文件待接收"卡片，用户点击后才传输；≤ 阈值时自动传输。上限 4 GiB − 1 字节（`MAX_FILE_BYTES`，受 XPC data 32 位长度字段限制）。超时 = 60 s + 大小 / 1 MiB/s，不设封顶。 |
+| F-FILE-2 | 大小 > `file_ask_mb` 时，弹窗显示"文件待接收"卡片，用户点击后才传输；≤ 阈值时自动传输。上限 4 GiB − 4 MiB（`MAX_FILE_BYTES`）：XPC data 及其外围字典、数组的长度字段都是 32 位，最外层容器还要容纳键、类型标记、填充和其它字段（接收端允许 2 MiB），因此预留 4 MiB。超时 = 60 s + 大小 / 1 MiB/s，不设封顶。 |
 | F-FILE-3 | 传输前重新 PULL 元数据，changeCount 变化则提示"iPhone 上已复制了别的内容"（`OfferExpired`）。 |
 | F-FILE-4 | 文件保存到 `received\<时间戳目录>\<安全文件名>`（命名规则同 `safe_name`），以 `CF_HDROP` 写入剪贴板，可直接粘贴到资源管理器。超过 24 h 的目录启动时清理（`KEEP_SECONDS`）。 |
 | F-FILE-5 | 512 MB 的文件不能整块放进内存：RESOLVE 返回的数据流式写盘。若 idevice 0.1.68 的 `resolve` 只能整块返回，需评估并在 TASKS 中单列（见 T-DEV-07）。 |

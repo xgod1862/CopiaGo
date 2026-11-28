@@ -10,7 +10,7 @@
 
 | | 要求 |
 | --- | --- |
-| iPhone | **iOS 17 或更高版本**（即 iPhone XS / XR 及之后的机型）。需开启开发者模式，CopiaGo 会引导开启；「设置」里还没有这个开关时，用数据线连接后 CopiaGo 会让它出现，开启和重启仍需在手机上操作。**iOS 16 及更早版本不支持**，配对时会直接提示升级。 |
+| iPhone | **iOS 17.4 或更高版本**（iPhone XS / XR 及之后的机型）。需开启开发者模式，CopiaGo 会引导开启；「设置」里还没有这个开关时，用数据线连接后 CopiaGo 会让它出现，开启和重启仍需在手机上操作。**低于 iOS 17.4 的版本不支持**，连接时会提示先更新系统。 |
 | Windows | **Windows 10 21H2（版本 19044）或更高版本，含 Windows 11**，x64。需要 Apple 的设备连接组件（Apple Mobile Device Support）。缺少时可在 CopiaGo 中点「安装连接组件」，通过 Windows 包管理器（winget）安装；没有 winget 或 Microsoft Store 的电脑（如 LTSC、精简版系统）可点「手动下载安装」，从 Microsoft Store 获取 [Apple Devices](https://support.apple.com/zh-cn/118290)，或从 apple.com 下载 iTunes。 |
 | 网络 | 首次配对需要数据线。之后无线同步要求电脑和 iPhone 在可互相发现的同一局域网内；电脑上的 VPN 或代理「TUN 模式」可能拦截局域网连接。首次准备开发者服务时需联网下载约 18 MB 的组件并请求 Apple 签名。 |
 
@@ -67,17 +67,18 @@
 
 | 方向 | 内容 | 默认行为 |
 | --- | --- | --- |
-| iPhone → Windows | 文字、图片、「文件」App 中复制的文件 | 自动同步，大文件先询问 |
+| iPhone → Windows | 文字、图片、「文件」App 中复制的文件 | 自动同步；超过 20 MB 的文件先询问（可在设置中调整），单个文件最大约 4 GB |
 | Windows → iPhone | 文字、图片 | 在设置里开启自动同步，或从电脑历史手动发送 |
 
-- 双端历史默认关闭，开启后可在 Windows 托盘面板查看、复制、发送和清除。
+- 双端历史默认关闭，开启后可在 Windows 托盘面板查看、复制、发送和清除。超过 32 MB 的文件不在历史中另存一份，只记录它在 `received` 文件夹中的位置；文件被清理后，这条历史会自动移除。
+- 密码管理器复制的内容默认也会发送到 iPhone，可在设置中关闭「同步密码管理器复制的内容」。电脑剪贴板历史不会记录这类内容。
 - 能否粘贴图片取决于来源应用提供的剪贴板内容。若应用只提供文字或文件名，可先保存到「照片」再复制。照片 App 中的视频复制暂不支持。
 - 手机离开网络后，CopiaGo 会在它重新上线时自动重连，无需打开面板。
 
 ## 隐私
 
 - 无线传输走已配对设备的加密隧道。CopiaGo 不使用云端中转剪贴板。
-- 配对记录及启用后的历史正文与预览由 [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护。接收的文件会暂存在数据目录的 `received` 文件夹。
+- 配对记录及启用后的历史正文与预览由 [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护。接收的文件会暂存在数据目录的 `received` 文件夹，保留 24 小时；总量超过 2 GB 时先删除最早收到的。
 - 仅在可信的 Windows 电脑上配对。停用时可在托盘设置中选「忘记此 iPhone」。
 - 每次启动约 15 秒后，CopiaGo 会向 GitHub 查询一次最新版本，有新版时在托盘面板底部提示，不会自动下载或安装。GitHub 会看到这台电脑的 IP 地址和 CopiaGo 版本号。可在设置中关闭「启动时检查新版本」。
 - 首次准备开发者服务时，CopiaGo 依次尝试 raw.githubusercontent.com、ghfast.top（第三方 GitHub 加速镜像）和 fastly.jsdelivr.net 下载开发者组件，每个文件都按固定的 SHA-256 校验；随后向 Apple 的签名服务器请求签名。这些服务会看到这台电脑的 IP 地址。

@@ -25,7 +25,8 @@ use crate::{
 };
 
 const MIB: u64 = 1024 * 1024;
-pub const MAX_FILE_BYTES: u64 = 512 * MIB;
+/// The pasteboard reply carries a file as XPC data, whose length field is 32 bits.
+pub const MAX_FILE_BYTES: u64 = u32::MAX as u64;
 const KEEP_FOR: Duration = Duration::from_secs(24 * 3600);
 const KEEP_BYTES: u64 = 2 * 1024 * MIB;
 const RECEIVED: &str = "received";
@@ -293,6 +294,57 @@ impl ReceivedFile {
     pub fn keep(mut self) {
         self.directory.keep = true;
     }
+
+    /// The path relative to the received directory, for reopening with [`open_received`].
+    pub fn location(&self) -> Option<String> {
+        let title = self.directory.path.file_name()?.to_str()?;
+        let name = self.path.file_name()?.to_str()?;
+        Some(format!("{title}/{name}"))
+    }
+}
+
+/// Reopens a kept transfer by its [`ReceivedFile::location`] and extends its retention.
+/// The transfer stays kept even when the result is dropped without [`ReceivedFile::keep`].
+pub fn open_received(data_dir: &Path, location: &str) -> io::Result<ReceivedFile> {
+    let (directory, path) = received_path(data_dir, location)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(ErrorKind::NotFound.into());
+    }
+    set_modified(&directory, SystemTime::now())?;
+    Ok(ReceivedFile {
+        path,
+        directory: TransferDirectory {
+            path: directory,
+            keep: true,
+        },
+        bytes: metadata.len(),
+    })
+}
+
+/// Whether a kept transfer is still present, without changing its retention.
+pub fn received_exists(data_dir: &Path, location: &str) -> bool {
+    received_path(data_dir, location).is_ok_and(|(_, path)| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && !is_reparse(&metadata))
+    })
+}
+
+fn received_path(data_dir: &Path, location: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let invalid = || io::Error::new(ErrorKind::InvalidInput, "invalid received location");
+    let (title, name) = location.split_once('/').ok_or_else(invalid)?;
+    let plain_title = !title.is_empty()
+        && !title.starts_with('.')
+        && !title.contains(['/', '\\', ':'])
+        && !title.starts_with(STAGING_PREFIX);
+    if !plain_title || safe_name(name, "bin").as_deref() != Some(name) {
+        return Err(invalid());
+    }
+    let root = path::absolute(data_dir)?.join(RECEIVED);
+    let directory = plain_directory(&root)?.join(title);
+    plain_directory(&directory)?;
+    let path = directory.join(name);
+    Ok((directory, path))
 }
 
 struct TransferDirectory {

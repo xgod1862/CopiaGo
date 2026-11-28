@@ -213,6 +213,24 @@ impl ScrollView {
         self.jump_to(self.target_offset(), now)
     }
 
+    /// Moves or resizes the viewport in place. The clip resizes at once and the
+    /// viewport slides to its new origin, so the content inside does not jump.
+    pub fn set_viewport(
+        &mut self,
+        animator: &Animator,
+        viewport: Rect,
+        timing: Tween,
+        now: Instant,
+    ) -> Result<()> {
+        if viewport == self.layout.viewport {
+            return Ok(());
+        }
+        self.layout = ScrollLayout::new(viewport, self.layout.content_height)?;
+        self.visual.SetSize(viewport.size())?;
+        animator.offset(&self.visual, xy(viewport.x, viewport.y), timing)?;
+        self.jump_to(self.target_offset(), now)
+    }
+
     pub fn scroll_wheel(&mut self, animator: &Animator, delta: i16, now: Instant) -> Result<()> {
         self.scroll_by(animator, ScrollLayout::wheel_dips(delta), now)
     }

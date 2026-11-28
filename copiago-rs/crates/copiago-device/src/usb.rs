@@ -34,6 +34,7 @@ use crate::{
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const IPV6_TCP_HEADERS: usize = 60;
 /// Opening the CoreDevice tunnel of a paired phone. The Python release had no limit here
 /// and slow ports, hubs and some cables need well over 10 s right after a trust prompt.
 const USB_TUNNEL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -649,11 +650,18 @@ async fn open_usb_tunnel_traced(
     };
     drop(lockdown);
     let rsd_port = proxy.tunnel_info().server_rsd_port;
+    let mtu = usize::from(proxy.tunnel_info().mtu);
     step.set(TunnelStep::SoftwareTunnel);
     let mut adapter = proxy
         .create_software_tunnel()
-        .map_err(|error| traced(error, UsbProbeError::CoreDeviceProxy))?
-        .to_async_handle();
+        .map_err(|error| traced(error, UsbProbeError::CoreDeviceProxy))?;
+    // Let the iPhone fill the tunnel MTU: a 100 MiB file took about 10% less time
+    // over USB. Wi-Fi keeps the default: its timings varied too much to show a gain.
+    adapter.set_advertised_mss(
+        mtu.checked_sub(IPV6_TCP_HEADERS)
+            .and_then(|mss| u16::try_from(mss).ok()),
+    );
+    let mut adapter = adapter.to_async_handle();
     step.set(TunnelStep::RsdConnect);
     let stream = adapter
         .connect(rsd_port)

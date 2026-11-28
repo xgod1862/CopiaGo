@@ -297,6 +297,7 @@ async fn open_at(
         .await
         .map_err(|error| connect_failure(error.kind()))?;
     *reached = true;
+    let local_addr = control.local_addr().ok();
     let tunnel = {
         let mut client =
             RemotePairingClient::new(RpPairingSocket::new(&mut control), pairing.identifier());
@@ -352,6 +353,7 @@ async fn open_at(
         rsd,
         adapter,
         lifetime,
+        local_addr,
     })
 }
 
@@ -359,6 +361,18 @@ pub(crate) struct WifiTunnel {
     pub(crate) rsd: RsdHandshake,
     pub(crate) adapter: AdapterHandle,
     lifetime: transport::Lifetime,
+    /// This computer's end of the connection to the iPhone, if Windows reported it.
+    pub(crate) local_addr: Option<SocketAddr>,
+}
+
+/// Whether `addr` is still assigned to this computer. Windows raises IP interface
+/// notifications for changes on any adapter, including virtual ones, so a
+/// notification alone does not mean the tunnel's path changed. Opening an Explorer
+/// context menu reliably raised one and cancelled a running file transfer.
+pub(crate) fn local_address_present(addr: SocketAddr) -> bool {
+    let mut probe = addr;
+    probe.set_port(0);
+    std::net::UdpSocket::bind(probe).is_ok()
 }
 
 impl WifiTunnel {
@@ -373,6 +387,15 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn local_address_check_tells_assigned_from_missing_addresses() {
+        // The port of an address in use must not matter.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(local_address_present(listener.local_addr().unwrap()));
+        // TEST-NET-1 (RFC 5737) is never assigned to a local interface.
+        assert!(!local_address_present("192.0.2.1:62078".parse().unwrap()));
+    }
 
     #[test]
     fn only_a_refusal_counts_as_an_answer() {

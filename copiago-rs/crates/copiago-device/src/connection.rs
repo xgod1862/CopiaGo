@@ -61,6 +61,15 @@ pub enum HostSignal {
     NetworkChanged,
 }
 
+impl HostSignal {
+    /// Whether the current session certainly ends, so the host can stop pushing and
+    /// drop a waiting offer right away. A network change keeps a session whose path
+    /// is intact; when it does reconnect, the worker reports a new status first.
+    pub fn ends_session(self) -> bool {
+        self == Self::Resumed
+    }
+}
+
 /// Asynchronous source of host notifications. Pending reads must be cancellation-safe.
 pub trait HostSignals {
     /// Returns None when this source is closed.
@@ -126,6 +135,7 @@ pub async fn run_device(
         addr: &addr,
         options,
         cable_attached: Cell::new(false),
+        wifi_local: Cell::new(None),
     };
     let (detached, events) = mpsc::channel(16);
     let mut inputs = Inputs {
@@ -165,6 +175,11 @@ trait Backend {
     /// Resolves when the paired phone reappears on the network. The default never does.
     async fn advertisement(&self, _device: &PairedDevice) {
         pending::<()>().await;
+    }
+    /// Whether a ready session on `transport` survives a host network change. When
+    /// false, the default, the session reconnects as it does after a resume.
+    fn network_path_intact(&self, _transport: Transport) -> bool {
+        false
     }
     async fn reveal_developer_menu(
         &self,
@@ -826,8 +841,10 @@ async fn attempt(
         Transport::Usb(_) => "正在建立USB连接…",
     });
     emit_event(emit, DeviceEvent::Status(ConnState::Connecting, connecting))?;
+    let network_intact = || backend.network_path_intact(transport);
     let active = ActiveSession {
         transport,
+        network_intact: &network_intact,
         ready: Cell::new(false),
         outstanding_pushes: RefCell::default(),
         outstanding_file: Cell::new(None),
@@ -887,15 +904,16 @@ async fn attempt(
     ended
 }
 
-struct ActiveSession {
+struct ActiveSession<'a> {
     transport: Transport,
+    network_intact: &'a dyn Fn() -> bool,
     ready: Cell<bool>,
     outstanding_pushes: RefCell<VecDeque<Option<u64>>>,
     outstanding_file: Cell<Option<u64>>,
     commands: ClipboardQueue,
 }
 
-impl ActiveSession {
+impl ActiveSession<'_> {
     fn queue_push(&self, clip: Clip, id: Option<u64>) -> Result<(), PasteboardError> {
         if !self.ready.get() {
             return Err(PasteboardError::Disconnected);
@@ -921,13 +939,13 @@ impl ActiveSession {
 enum Phase<'a> {
     Lookup,
     Pairing,
-    Session(&'a ActiveSession),
+    Session(&'a ActiveSession<'a>),
     Waiting(WaitMode),
 }
 
 enum Input {
     Command(DeviceCommand),
-    Host,
+    Host(HostSignal),
     Detach(u32),
 }
 
@@ -966,7 +984,7 @@ impl<S: HostSignals> Inputs<'_, S> {
                         None => pending().await,
                     }
                 } => match signal {
-                    Some(HostSignal::Resumed | HostSignal::NetworkChanged) => return Input::Host,
+                    Some(signal) => return Input::Host(signal),
                     None => self.signals = None,
                 },
                 event = async {
@@ -1010,7 +1028,20 @@ impl Phase<'_> {
             {
                 return Err(Interrupted::Reconnect);
             }
-            Input::Host
+            // Keep a working session, and any file transfer in it, when the change
+            // left its path alone. Windows reports changes on unrelated adapters too.
+            Input::Host(HostSignal::NetworkChanged)
+                if matches!(self, Self::Session(active)
+                    if active.ready.get() && (active.network_intact)()) =>
+            {
+                if let Self::Session(active) = self {
+                    diagnostic::event(format_args!(
+                        "event=network_change_ignored transport={:?}",
+                        active.transport
+                    ));
+                }
+            }
+            Input::Host(_)
                 if matches!(
                     self,
                     Self::Lookup | Self::Session(_) | Self::Waiting(WaitMode::Reconnect)

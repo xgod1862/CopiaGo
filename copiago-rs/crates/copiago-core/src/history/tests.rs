@@ -299,3 +299,58 @@ fn image_without_a_thumbnail_is_saved_with_an_empty_preview() {
     assert!(entries[0].preview.is_empty());
     assert!(history.get(entries[0].id).unwrap() == Some(StoredClip::Image(bytes)));
 }
+
+#[test]
+fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let data_dir = parent_dir(&history.path).to_path_buf();
+    let size = MAX_ITEM_BYTES + 1;
+    let received = files::restore_received(&data_dir, "big.bin", &vec![7; size]).unwrap();
+    let path = received.path().to_path_buf();
+    assert!(history.add_received("原名.bin".into(), &received).unwrap());
+    received.keep();
+
+    let entries = history.entries(Source::Phone).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, "file");
+    assert_eq!(entries[0].preview, format!("原名.bin\n{size}").as_bytes());
+    assert_eq!(entries[0].size, size as u64);
+    let id = entries[0].id;
+    let Some(StoredClip::Received { location }) = history.get(id).unwrap() else {
+        panic!("expected a located file");
+    };
+    let reopened = files::open_received(&data_dir, &location).unwrap();
+    assert_eq!(reopened.path(), path);
+    assert_eq!(reopened.bytes(), size as u64);
+    drop(reopened);
+    assert!(path.exists(), "a reopened transfer stays kept");
+
+    // The empty payload of a located file must not make an empty file a duplicate.
+    assert!(add(
+        &history,
+        Source::Phone,
+        &file("empty.bin", Some(Vec::new()))
+    ));
+    assert_eq!(history.entries(Source::Phone).unwrap().len(), 2);
+
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let entries = history.entries(Source::Phone).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_ne!(entries[0].id, id);
+    assert!(history.get(id).unwrap().is_none());
+}
+
+#[test]
+fn adds_the_location_column_to_an_existing_database() {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    assert!(add_text(&history, Source::Phone, "before"));
+    let db = history.connect(false).unwrap();
+    db.execute(c"ALTER TABLE items DROP COLUMN location", &[])
+        .unwrap();
+    assert!(!has_column(&db, "location").unwrap());
+    drop(db);
+    assert_eq!(history.entries(Source::Phone).unwrap().len(), 1);
+    assert!(has_column(&history.connect(false).unwrap(), "location").unwrap());
+}

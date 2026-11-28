@@ -197,6 +197,10 @@ pub(crate) async fn receive_file(
     .with_subscriber(Dispatch::none())
     .await
     .map_err(|_| FileTransferError::TimedOut)?;
+    if result.is_ok() {
+        // Marks the end of the transfer itself, before the change recheck and disk sync.
+        copiago_core::diagnostic::event(format_args!("event=file_payload_received"));
+    }
     finish_offer(result, offer.change.as_ref(), async || {
         let listed = listing(adapter, port).await?.change;
         file_change(listed, async || describe_snapshot(adapter, port).await).await
@@ -302,7 +306,8 @@ async fn small_pull(
 
 fn transfer_timeout(expected: Option<u64>) -> Duration {
     Duration::from_secs_f64(
-        (60.0 + (expected.unwrap_or(MAX_FILE_BYTES) + 1) as f64 / MIB as f64).min(900.0),
+        // Allow at least 1 MiB/s. A fixed cap would cut off large files on slow links.
+        60.0 + (expected.unwrap_or(MAX_FILE_BYTES) + 1) as f64 / MIB as f64,
     )
 }
 

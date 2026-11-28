@@ -93,7 +93,7 @@ async fn publishes_the_complete_streamed_file_after_validating_and_syncing() {
 }
 
 #[tokio::test]
-#[ignore = "writes and verifies 4 GiB of synthetic data in the temporary directory"]
+#[ignore = "writes and verifies about 4 GiB of synthetic data in the temporary directory"]
 async fn streamed_file_accepts_the_exact_file_size_limit() {
     check_streamed_file(MAX_FILE_BYTES).await;
 }

@@ -25,8 +25,10 @@ use crate::{
 };
 
 const MIB: u64 = 1024 * 1024;
-/// The pasteboard reply carries a file as XPC data, whose length field is 32 bits.
-pub const MAX_FILE_BYTES: u64 = u32::MAX as u64;
+/// The pasteboard reply carries a file as XPC data inside dictionaries and arrays, all
+/// with 32-bit lengths. The outermost one also holds keys, type tags, padding and the
+/// other fields, which the receiver allows up to 2 MiB, so leave 4 MiB of headroom.
+pub const MAX_FILE_BYTES: u64 = (1 << 32) - 4 * MIB;
 const KEEP_FOR: Duration = Duration::from_secs(24 * 3600);
 const KEEP_BYTES: u64 = 2 * 1024 * MIB;
 const RECEIVED: &str = "received";

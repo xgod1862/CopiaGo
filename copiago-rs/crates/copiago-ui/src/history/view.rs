@@ -465,10 +465,12 @@ impl HistoryView {
                 &self.root
             };
             parent.Children()?.InsertAtTop(self.progress.visual())?;
-            self.progress
-                .visual()
-                .SetOffset(xy(PAD, layout.feedback_bottom() - 15.0))?;
         }
+        // The status text above the bar can gain or lose lines while the view stays
+        // mounted, so place the bar on every refresh, not only when its parent changes.
+        self.progress
+            .visual()
+            .SetOffset(xy(PAD, layout.feedback_bottom() - 15.0))?;
         let same_frame = self.chrome.inline_height == layout.inline_height
             && self.chrome.footer_top == layout.footer_top()
             && self.chrome.state.same_frame(&layout.state);

@@ -1,4 +1,4 @@
-use std::{cell::Cell, ops::ControlFlow, path::Path};
+use std::{cell::Cell, net::SocketAddr, ops::ControlFlow, path::Path};
 
 use copiago_core::{
     DeviceInfo,
@@ -17,7 +17,8 @@ use crate::{
     },
     wifi::{
         PairedDevice, WifiProbeOptions, WifiTunnel, choose_paired_device, find_paired_device,
-        forget_remote_records, open_wifi_tunnel, paired_devices, wait_for_advertisement,
+        forget_remote_records, local_address_present, open_wifi_tunnel, paired_devices,
+        wait_for_advertisement,
     },
 };
 
@@ -32,6 +33,8 @@ pub(super) struct NativeDevice<'a> {
     pub options: DeviceRunOptions,
     /// Shortens Wi-Fi discovery while the paired phone is on USB.
     pub cable_attached: Cell<bool>,
+    /// The local end of the most recently opened Wi-Fi tunnel.
+    pub wifi_local: Cell<Option<SocketAddr>>,
 }
 
 impl Backend for NativeDevice<'_> {
@@ -101,6 +104,14 @@ impl Backend for NativeDevice<'_> {
 
     async fn advertisement(&self, device: &PairedDevice) {
         wait_for_advertisement(device).await;
+    }
+
+    fn network_path_intact(&self, transport: Transport) -> bool {
+        match transport {
+            // The USB tunnel runs through usbmuxd, and detachment has its own signal.
+            Transport::Usb(_) => true,
+            Transport::Wifi => self.wifi_local.get().is_some_and(local_address_present),
+        }
     }
 
     async fn reveal_developer_menu(
@@ -189,6 +200,7 @@ impl NativeDevice<'_> {
                 let (tunnel, _) = open_wifi_tunnel(device, options)
                     .await
                     .map_err(Failure::Wifi)?;
+                self.wifi_local.set(tunnel.local_addr);
                 Ok(Tunnel::Wifi(tunnel))
             }
             Transport::Usb(id) => open_paired_usb_tunnel(self.addr, self.data_dir, device, id)

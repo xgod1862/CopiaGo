@@ -62,3 +62,39 @@ async fn loss_of_data_transport_releases_control_while_handle_is_alive() {
     assert!(adapter.connect(5000).await.is_err());
     lifetime.close().await.unwrap();
 }
+
+/// Without an MSS option in the SYN, the iPhone sends 1220-byte segments however
+/// large the tunnel MTU is. The patched jktcp in vendor/jktcp can advertise one;
+/// USB opts in, while Wi-Fi keeps upstream's SYN.
+#[tokio::test]
+async fn syn_advertises_an_mss_only_when_requested() {
+    for advertised in [Some(15_940), None] {
+        let (transport, mut peer) = duplex(1024);
+        let mut adapter = Adapter::new(
+            Box::new(transport),
+            Ipv6Addr::LOCALHOST.into(),
+            Ipv6Addr::LOCALHOST.into(),
+        );
+        adapter.set_mss(16_000 - 60);
+        adapter.set_advertised_mss(advertised);
+        let mut adapter = adapter.to_async_handle();
+        let pending = tokio::spawn(async move { adapter.connect(5000).await });
+
+        let mut packet = [0; 256];
+        let read = timeout(Duration::from_secs(1), peer.read(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        // A 40-byte IPv6 header, then TCP with its data offset in the high nibble of byte 12.
+        let tcp = &packet[40..read];
+        assert_eq!(tcp[13] & 0x02, 0x02, "SYN flag");
+        let options = &tcp[20..usize::from(tcp[12] >> 4) * 4];
+        assert_eq!(options.first() == Some(&2), advertised.is_some());
+        if let Some(mss) = advertised {
+            let [high, low] = mss.to_be_bytes();
+            assert_eq!(&options[..4], [2, 4, high, low]);
+        }
+        assert!(options.windows(2).any(|option| option == [3, 3]));
+        pending.abort();
+    }
+}

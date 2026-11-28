@@ -59,6 +59,8 @@ struct FakePhone {
     fetched: RefCell<Vec<FileOffer>>,
     /// Delay after which the phone announces itself while the worker waits.
     advertises_after: Cell<Option<Duration>>,
+    /// Answer to `network_path_intact`.
+    path_intact: Cell<bool>,
 }
 
 impl FakePhone {
@@ -76,6 +78,7 @@ impl FakePhone {
             pushed: RefCell::new(Vec::new()),
             fetched: RefCell::new(Vec::new()),
             advertises_after: Cell::new(None),
+            path_intact: Cell::new(false),
         }
     }
 
@@ -152,6 +155,10 @@ impl Backend for FakePhone {
             Some(delay) => sleep(delay).await,
             None => pending().await,
         }
+    }
+
+    fn network_path_intact(&self, _transport: Transport) -> bool {
+        self.path_intact.get()
     }
 
     async fn renew_usb_trust(&self, device: &PairedDevice) -> Result<(), PairingError> {
@@ -1332,4 +1339,36 @@ fn an_isolated_network_is_told_apart_from_a_missing_phone() {
         Failure::Wifi(WifiProbeError::NoEndpoint).first_connection_hint()
     );
     assert!(first.contains("禁止设备互相访问"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_keeps_a_ready_session_whose_path_is_intact() {
+    let phone = FakePhone::new(None, [Session::Connected, Session::Connected]);
+    phone.path_intact.set(true);
+    let (send, mut commands) = mpsc::channel(8);
+    let (wake, signals) = mpsc::channel(8);
+    let (events, mut statuses) = mpsc::unbounded_channel();
+    let mut inputs = rig(&mut commands, signals, None);
+    let emit = collect_status(events);
+    let verify = async {
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connected { wireless: true }).await;
+        // An unrelated adapter changed: the session, and any transfer in it, stays.
+        wake.send(HostSignal::NetworkChanged).await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), statuses.recv())
+                .await
+                .is_err()
+        );
+        // Resuming from sleep still reconnects.
+        wake.send(HostSignal::Resumed).await.unwrap();
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connected { wireless: true }).await;
+        send.send(DeviceCommand::Shutdown).await.unwrap();
+    };
+    tokio::join!(run(&phone, &mut inputs, &emit), verify);
+    assert_eq!(phone.attempts(), [Transport::Wifi; 2]);
+    // Hosts keep their connected state for the kept session; status events cover a reconnect.
+    assert!(!HostSignal::NetworkChanged.ends_session());
+    assert!(HostSignal::Resumed.ends_session());
 }

@@ -321,7 +321,7 @@ Wait-Log 'event=connected transport=usb' $m0 90
 | U3 / T-IMG-02 | `QA-P1` 之后 | 相册照片单独传输。记录出现了哪一种结果：`pull_complete kind=image`（记录尺寸）；`pull_unreadable timed_out=true`；`pull_failed kind=image ... error=Clipboard image codec failed (0x...)`。如果第 1.2 节显示 HEIC 扩展已安装还出现编码错误，记为失败。结合 `pull timeout types=` 判断手机提供了哪些格式 |
 | U4 | `QA-P2` 后立即开始 | 每 1.5 秒执行一次 `Set-ClipText "QA-PC-<序号>-<guid>"`，共 15 次，最后一条存为 `$last`。按 `push_queued` 和 `push_complete` 计算每次推送的耗时：照片读取期间每次都应小于 3 秒。照片读取结束后，Windows 剪贴板仍应是 `$last`，不能被照片覆盖（日志里出现 `pull_superseded` 属于正常） |
 | U5 | `QA-P3` 之后 | 一出现 `file_requested` 就立即 `Set-ClipText "QA-PC-during-download-<guid>"`（Wi-Fi 轮如果出现 `file_waiting`，先 `Invoke-Ui '同步到电脑'`，再等 `file_requested`）。**前置判断**：如果在这次复制对应的 `push_queued` 之前，已经出现了这次下载的 `file_complete` 或 `file_failed`，说明复制时下载已经结束，不满足"下载期间复制"的前提，记为"无法判定"。满足前提时的通过条件：推送在 3 秒内完成；没有出现 `MetadataUnresponsive`；最后出现 `file_superseded`，剪贴板仍是刚复制的文字。如果手机端没有发起下载（没有 `file_requested`），记为"无法判定"，并在 A4 第 9 步改为请用户在「文件」App 手动拷贝 `qa-512MiB.bin` 重测 |
-| T-DEV-08 档位 | `QA-S1` 到 `QA-S5` | 这一轮使用 `file_ask_mb = 0`：64KiB、1MiB、25MiB、512MiB 都应自动接收，出现 `file_complete`；`Get-ClipFiles` 指向的文件哈希与 `$qa\samples.csv` 一致。513MiB 应出现 `file_failed reason=too_large`。记录每个档位从标记到完成的耗时，以及 512MiB 期间进程的专用工作集峰值（用 `Get-Process -Id $p.Id` 每秒采样） |
+| T-DEV-08 档位 | `QA-S1` 到 `QA-S5` | 这一轮使用 `file_ask_mb = 0`：64KiB、1MiB、25MiB、512MiB 都应自动接收，出现 `file_complete`；`Get-ClipFiles` 指向的文件哈希与 `$qa\samples.csv` 一致。513MiB 同样应自动接收（上限已改为 4 GiB，样本集不再覆盖上限用例）。记录每个档位从标记到完成的耗时，以及 512MiB 期间进程的专用工作集峰值（用 `Get-Process -Id $p.Id` 每秒采样） |
 | T-DEV-08 过期 | `QA-X0` 到 `QA-X1` | 按两轮的设置分别判定。**USB 轮（`file_ask_mb = 0`）**：100MiB 会立即开始下载，新复制在下载期间到达，应出现这次下载的 `file_superseded` 或 `file_failed ... offer_expired`，旧文件不放进剪贴板，剪贴板是 `QA-X1-replaces-offer`。**Wi-Fi 轮（`file_ask_mb = 20`）**：100MiB 只产生 `file_waiting`，不会发起下载，所以也不会有下载结果事件；通过条件是新复制到达后，面板里这个文件的确认入口消失（`Find-Ui '同步到电脑'` 返回空，并截图），日志里没有这次 offer 的 `file_requested`，剪贴板是 `QA-X1-replaces-offer`。底层的 `offer_expired` 判定由 A4 第 11 步的独立探针验证 |
 | U6 | `QA-F0` 后立即开始 | `Stop-Qa; Set-QaSettings -Pull @('text','file'); Start-Qa`，等到 `connected`。截图到来后应出现 `pull_filtered kind=image`，剪贴板没有变成截图。用 `Show-Qa` 打开面板截图核对提示文字（3.11 节）。然后执行 `Stop-Qa; Set-QaSettings; Start-Qa` 恢复 |
 | U7 | `QA-E0` 之后 | 见下表 |
@@ -348,7 +348,7 @@ Wait-Log 'event=connected transport=' $m0 90
 
 - **W0**：应为 `transport=wifi`（插着线时也优先走 Wi-Fi，对应 T-DEV-05 的"Wi-Fi 优先"）。如果出现 `wifi_endpoint_failed error=Unreachable`，说明当前网络本身就禁止设备互访，Wi-Fi 轮整体记为"无法判定（网络限制）"。
 - 这一轮的设置改为 `Set-QaSettings -AskMb 20`（启动前写入），用来测确认阈值。请用户执行 **A3**，再跑一遍 U2–U7（U6、E6、E7 可以跳过），对比 USB 和 Wi-Fi 两轮的推送耗时、照片读取耗时和文件吞吐。
-- **T-DEV-08 确认阈值**（`QA-S1` 到 `QA-S5`）：64KiB、1MiB 自动接收；25MiB 和 512MiB 出现 `file_waiting`，面板显示"超过 20 MB，要同步到电脑吗？"。Codex 用 `Show-Qa` 加 `Invoke-Ui '同步到电脑'` 确认 25MiB；512MiB 先用 `Invoke-Ui '忽略'` 测忽略（应出现 `file_ignored`）。接收后的文件哈希要和 `samples.csv` 一致；513MiB 仍应 `too_large`。注意快捷指令在 512MiB 后只等 240 秒，确认操作要在这段时间内完成。
+- **T-DEV-08 确认阈值**（`QA-S1` 到 `QA-S5`）：64KiB、1MiB 自动接收；25MiB 和 512MiB 出现 `file_waiting`，面板显示"超过 20 MB，要同步到电脑吗？"。Codex 用 `Show-Qa` 加 `Invoke-Ui '同步到电脑'` 确认 25MiB；512MiB 先用 `Invoke-Ui '忽略'` 测忽略（应出现 `file_ignored`）。接收后的文件哈希要和 `samples.csv` 一致；513MiB 也应出现 `file_waiting`，确认后接收，并以「文件」条目出现在历史中（超过 32 MiB 的文件只记路径）。注意快捷指令在 512MiB 后只等 240 秒，确认操作要在这段时间内完成。
 - **T-DEV-07 吞吐**：`file_bench` 要求手机剪贴板上正好是对应的样本，这一项放在 A4 第 9 步：用户在「文件」App 拷贝 `qa-100MiB.bin` 后，Codex `Stop-Qa`，依次运行 `file_bench.exe wifi threshold "$samples\qa-100MiB.bin"`、`file_bench.exe wifi resolve ...`，再 `Enable-Isolation` 后运行 `usb threshold` 和 `usb resolve`，最后 `Disable-Isolation`。参数格式以无参运行的帮助输出和 `METRICS.md`「文件压测命令」为准。通过条件：`sha256_match=true`，字节数精确；记录传输耗时、刷盘耗时和工作集峰值。用户拷贝 `qa-512MiB.bin` 后再测一组大文件（可选，耗时较长）。
 
 ### 3.4 连接与网络（自动为主）
@@ -444,7 +444,7 @@ A4 的前 5 步，每一步完成后：
 | U3 读取超时（图片） | "iPhone 上的图片读取超时，未同步到电脑。请保持手机解锁后重新复制；相册照片若存储在 iCloud…" |
 | U3 缺少 HEIC 解码组件 | "这台电脑缺少 HEIC 照片解码组件，未能写入。请在 Microsoft Store 安装…" |
 | U5 下载结果未覆盖 | "「qa-512MiB.bin」已下载，但电脑剪贴板里已有更新的内容，为避免覆盖未放入剪贴板。需要时可在历史中复制它" |
-| 513MiB | "「qa-513MiB.bin」…超过 512 MB 上限，未同步" |
+| 513MiB | "已同步「qa-513MiB.bin」· 可直接粘贴"，历史中出现这一条 |
 | U6 | "iPhone 上复制了图片，但设置中未开启「图片」同步到电脑。如需同步…" |
 | E3 超时 | "发送图片超时：iPhone 在 20 秒内没有确认。请保持手机解锁后重试" |
 | E4 | "电脑上复制的图片过大，未发送到 iPhone。请缩小或裁剪图片后重新复制" |

@@ -158,3 +158,36 @@ fn cleans_up_at_start_after_24h_then_evicts_the_oldest_over_budget() {
     assert!(staging.exists());
     assert!(root_file.exists());
 }
+
+#[test]
+fn reopens_kept_transfers_only_by_a_plain_location() {
+    let root = TestDir::new();
+    let received = restore_received(root.path(), "报告.pdf", b"content").unwrap();
+    let location = received.location().unwrap();
+    let path = received.path().to_path_buf();
+    received.keep();
+
+    assert!(received_exists(root.path(), &location));
+    let reopened = open_received(root.path(), &location).unwrap();
+    assert_eq!((reopened.path(), reopened.bytes()), (path.as_path(), 7));
+    drop(reopened);
+    assert!(path.exists());
+
+    let title = location.split_once('/').unwrap().0;
+    for invalid in [
+        "报告.pdf".to_owned(),
+        format!("../{title}/报告.pdf"),
+        format!("{title}/../报告.pdf"),
+        format!("{title}\\x/报告.pdf"),
+        format!("{STAGING_PREFIX}{title}/报告.pdf"),
+        format!("{title}/a/报告.pdf"),
+        format!("{title}/missing.pdf"),
+    ] {
+        assert!(!received_exists(root.path(), &invalid), "{invalid}");
+        assert!(open_received(root.path(), &invalid).is_err(), "{invalid}");
+    }
+
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert!(!received_exists(root.path(), &location));
+    assert!(open_received(root.path(), &location).is_err());
+}

@@ -180,7 +180,7 @@ copiago-rs/
 | 编号 | 需求 |
 |---|---|
 | F-FILE-1 | 手机"文件"App 复制的文件：用 `thresholdData(256 KB)` 拉描述，得到文件名（从文件描述符解析，规则同 `files.py::name_from_descriptor`）、UTI、大小；≤ 256 KB 的文件直接随描述带回。 |
-| F-FILE-2 | 大小 > `file_ask_mb` 时，弹窗显示"文件待接收"卡片，用户点击后才传输；≤ 阈值时自动传输。上限 512 MB（`MAX_FILE_BYTES`）。超时 = min(900 s, 60 s + 大小 / 1 MB/s)。 |
+| F-FILE-2 | 大小 > `file_ask_mb` 时，弹窗显示"文件待接收"卡片，用户点击后才传输；≤ 阈值时自动传输。上限 4 GiB − 4 MiB（`MAX_FILE_BYTES`）：XPC data 及其外围字典、数组的长度字段都是 32 位，最外层容器还要容纳键、类型标记、填充和其它字段（接收端允许 2 MiB），因此预留 4 MiB。超时 = 60 s + 大小 / 1 MiB/s，不设封顶。 |
 | F-FILE-3 | 传输前重新 PULL 元数据，changeCount 变化则提示"iPhone 上已复制了别的内容"（`OfferExpired`）。 |
 | F-FILE-4 | 文件保存到 `received\<时间戳目录>\<安全文件名>`（命名规则同 `safe_name`），以 `CF_HDROP` 写入剪贴板，可直接粘贴到资源管理器。超过 24 h 的目录启动时清理（`KEEP_SECONDS`）。 |
 | F-FILE-5 | 512 MB 的文件不能整块放进内存：RESOLVE 返回的数据流式写盘。若 idevice 0.1.68 的 `resolve` 只能整块返回，需评估并在 TASKS 中单列（见 T-DEV-07）。 |
@@ -189,8 +189,8 @@ copiago-rs/
 
 | 编号 | 需求 |
 |---|---|
-| F-HIST-1 | 与 Python 共用 `history.sqlite3`：表 `items(id INTEGER PRIMARY KEY, created TEXT, kind TEXT, preview BLOB, payload BLOB, source TEXT DEFAULT 'phone')`，`PRAGMA secure_delete = ON`；没有 `source` 列时自动 `ALTER TABLE`。 |
-| F-HIST-2 | 两个列表 `phone`/`pc` 各自限制：≤ 50 条、≤ 128 MB，单条 ≤ 32 MB；与上一条内容相同则不重复插入（逻辑同 `history.py::add`）。 |
+| F-HIST-1 | 与 Python 共用 `history.sqlite3`：表 `items(id INTEGER PRIMARY KEY, created TEXT, kind TEXT, preview BLOB, payload BLOB, source TEXT DEFAULT 'phone', location BLOB)`，`PRAGMA secure_delete = ON`；没有 `source` 或 `location` 列时自动 `ALTER TABLE`。`location` 是 Rust 新增的可空列，Python 版忽略它。 |
+| F-HIST-2 | 两个列表 `phone`/`pc` 各自限制：≤ 50 条、≤ 128 MB，单条 ≤ 32 MB；与上一条内容相同则不重复插入（逻辑同 `history.py::add`）。超过 32 MB 的接收文件不存内容，只在 `location` 列存 DPAPI 加密的 `received` 相对路径，payload 为空；该文件被保留策略清理后，列出历史时删除这一条。 |
 | F-HIST-3 | 实现优先用系统 `winsqlite3.dll`（动态加载）。若它在目标系统上不可用或 API 不全，再改用 `rusqlite` bundled，并在体积报告里记录增量。 |
 | F-HIST-4 | 关闭相应来源的"保存历史"开关后停止记录，保留已有条目。可通过"清空"操作独立删除对应列表的全部条目。行为以 `ui.py::change_history`、`change_pc_history`、`clear_items` 为准。 |
 
@@ -370,7 +370,7 @@ copiago-rs/
 - [ ] 接线且 Wi‑Fi 可用时走无线。无线失败后回退同一已配对手机的 USB，断开回退会话后在 Wi‑Fi 可用时恢复无线。
 - [ ] iPhone 复制文字 → 1 s 内出现在电脑剪贴板和历史
 - [ ] iPhone 复制照片（HEIC 来源）、截图（PNG）、Safari 图片、Notes 里的图片 → 电脑可粘贴
-- [ ] "文件"App 复制小文件（< 256 KB）自动接收；大文件按 `file_ask_mb` 询问；512 MB 以上拒绝并提示
+- [ ] "文件"App 复制小文件（< 256 KB）自动接收；大文件按 `file_ask_mb` 询问；4 GiB 以上拒绝并提示
 - [ ] 复制视频等不支持的类型 → 提示"目前只同步文字、图片和「文件」App 里的文件"
 - [ ] 电脑复制文字/图片 → 手机可粘贴（`push` 开启时），不会回声
 - [ ] 断线期间手机复制 → 重连后托盘菜单"使用 iPhone 上最新复制的内容"可用

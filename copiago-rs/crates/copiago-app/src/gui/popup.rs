@@ -241,7 +241,7 @@ impl<'a> Popup<'a> {
         let host = self.host.as_ref().unwrap();
         let scene = host.scene().unwrap();
         let view = self.view.as_mut().unwrap();
-        if self.viewport != layout.viewport() {
+        if self.viewport != layout.viewport() && !view.can_refresh(&layout) {
             let scroll = view.scroll_offset();
             let mut next = PageView::new(scene, self.screen, &layout, &models, self.policy, now)?;
             if !matches!(&layout, Layout::History(history) if history.scrolls_feedback()) {
@@ -257,6 +257,7 @@ impl<'a> Popup<'a> {
             self.viewport = layout.viewport();
         } else {
             view.refresh(scene, &layout, &models, self.policy, now)?;
+            self.viewport = layout.viewport();
         }
         self.update_pointer(now)?;
         self.schedule_frames(now);
@@ -836,6 +837,15 @@ impl PageView {
         match &self.body {
             Body::History(view) => view.visual(),
             Body::Settings(view) => view.visual(),
+        }
+    }
+
+    /// Whether `refresh` can apply a layout whose viewport moved. Only the history page
+    /// can move its list in place, so transfer progress does not rebuild the page.
+    fn can_refresh(&self, layout: &Layout) -> bool {
+        match (&self.body, layout) {
+            (Body::History(view), Layout::History(layout)) => view.can_refresh(layout),
+            _ => false,
         }
     }
 

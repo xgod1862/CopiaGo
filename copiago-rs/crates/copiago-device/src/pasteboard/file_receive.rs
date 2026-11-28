@@ -30,6 +30,7 @@ pub(super) async fn receive(
     let mut file = StagedFile::new(data_dir, offer.name.clone())
         .map_err(|_| FileTransferError::Destination)?;
     let bytes = read(&offer, &mut FileWriter(file.writer())).await?;
+    copiago_core::diagnostic::event(format_args!("event=file_payload_checked"));
     // The file stays owned by the task if cancellation occurs during sync. The
     // dropped result then cleans staging without ever publishing the file.
     let synced = tokio::task::spawn_blocking(move || file.sync(bytes))

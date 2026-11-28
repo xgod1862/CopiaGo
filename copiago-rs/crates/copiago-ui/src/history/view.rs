@@ -15,7 +15,7 @@ use windows::{
 use windows_numerics::Vector2;
 
 use crate::{
-    animation::{Animator, MotionPolicy},
+    animation::{Animator, MotionPolicy, Tween},
     components::{
         Interaction, ItemAction, ItemActions, ItemContent, ItemHit, ItemKind, ItemLayout,
         LIGHT_THEME, ListItem, ProgressBar, ProgressState, Rect, Removal, ScrollLayout, ScrollView,
@@ -279,7 +279,14 @@ pub struct HistoryView {
     tooltip: Tooltip,
     language: copiago_core::i18n::Language,
     rows: Vec<Row>,
+    scroll_all: bool,
+    height: f32,
 }
+
+/// Matches the host's popup height animation, so the list moves with the card's edge.
+const VIEWPORT_MOTION: Tween = Tween::new(240).enter();
+/// The new row fades in over 220 ms after 40 ms, so the two overlap as a handoff.
+const CARD_EXIT: Tween = Tween::new(180).exit();
 
 impl HistoryView {
     /// Mount into the scene's content using the same layout used to size the host.
@@ -361,9 +368,34 @@ impl HistoryView {
             tooltip,
             language: page.language,
             rows: Vec::new(),
+            scroll_all: layout.scroll_all,
+            height: layout.bounds().height,
         };
         view.refresh(scene, page, layout, now)?;
         Ok(view)
+    }
+
+    /// Fades a finished file card out from where it stands while the list moves up
+    /// beneath it, so the new row takes its place. The card starts leaving at once;
+    /// under the chrome crossfade it would stay opaque until the new chrome had
+    /// faded in.
+    fn fade_out_card(&self, card: &ContainerVisual) -> Result<()> {
+        if !self.animator.policy().allows_motion() {
+            return Ok(());
+        }
+        let content = self.scroll.content();
+        content.Children()?.InsertAtTop(card)?;
+        self.animator.detach_after(content, card, || {
+            self.animator.opacity(card, 0.0, CARD_EXIT)
+        })
+    }
+
+    /// Whether [`Self::refresh`] can apply `layout` in place. A moved or resized list
+    /// viewport is fine, such as when transfer progress appears or goes away; switching
+    /// between a fixed header and one that scrolls with the list needs a new view.
+    pub fn can_refresh(&self, layout: &HistoryLayout) -> bool {
+        layout.viewport == self.scroll.layout().viewport()
+            || (!layout.scroll_all && !self.scroll_all)
     }
 
     pub fn visual(&self) -> &ContainerVisual {
@@ -374,8 +406,8 @@ impl HistoryView {
         self.animator.set_policy(policy);
     }
 
-    /// Refresh in place while the height is unchanged. If the layout height
-    /// changes, rebuild through PopupHost and mount a new view.
+    /// Refresh in place when [`Self::can_refresh`] allows it. Otherwise rebuild
+    /// through PopupHost and mount a new view.
     pub fn refresh(
         &mut self,
         scene: &PopupScene,
@@ -383,13 +415,25 @@ impl HistoryView {
         layout: &HistoryLayout,
         now: Instant,
     ) -> Result<()> {
-        if layout.viewport != self.scroll.layout().viewport() {
+        if !self.can_refresh(layout) {
             return Err(Error::new(
                 E_INVALIDARG,
                 "History layout needs a resized popup",
             ));
         }
-        if page.language != self.language {
+        if layout.viewport != self.scroll.layout().viewport() {
+            self.scroll
+                .set_viewport(&self.animator, layout.viewport, VIEWPORT_MOTION, now)?;
+            self.fade
+                .SetOffset(xy(0.0, layout.viewport.height - 18.0))?;
+        }
+        let height = layout.bounds().height;
+        let resized = height != self.height;
+        if resized {
+            self.root.SetSize(Vector2::new(WIDTH, height))?;
+            self.height = height;
+        }
+        if page.language != self.language || resized {
             let tooltip = action_tooltip(scene, layout, page.language)?;
             let children = self.root.Children()?;
             children.Remove(self.tooltip.visual())?;
@@ -438,6 +482,7 @@ impl HistoryView {
             || self.chrome.inline_height != layout.inline_height
             || self.chrome.footer_top != layout.footer_top()
         {
+            let departing = self.chrome.take_departing_offer(&layout.state)?;
             let next = Chrome::new(scene, &self.animator, layout, self.chrome.state.tab)?;
             crate::page_transition::crossfade(
                 &self.animator,
@@ -452,6 +497,9 @@ impl HistoryView {
                 &next.scrolled,
             )?;
             self.chrome = next;
+            if let Some(card) = departing {
+                self.fade_out_card(&card)?;
+            }
         }
         self.pill.set_status(
             scene,

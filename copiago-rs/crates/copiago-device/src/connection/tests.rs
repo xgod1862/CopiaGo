@@ -1368,4 +1368,7 @@ async fn network_change_keeps_a_ready_session_whose_path_is_intact() {
     };
     tokio::join!(run(&phone, &mut inputs, &emit), verify);
     assert_eq!(phone.attempts(), [Transport::Wifi; 2]);
+    // Hosts keep their connected state for the kept session; status events cover a reconnect.
+    assert!(!HostSignal::NetworkChanged.ends_session());
+    assert!(HostSignal::Resumed.ends_session());
 }

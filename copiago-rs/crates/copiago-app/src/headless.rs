@@ -159,8 +159,10 @@ impl Host<'_> {
 
     fn signal(&mut self, signal: HostSignal) {
         if self.worker.signals.try_send(signal).is_ok() {
-            self.sync.connected(false);
-            self.pending_offer.clear();
+            if signal.ends_session() {
+                self.sync.connected(false);
+                self.pending_offer.clear();
+            }
             let event = match signal {
                 HostSignal::Resumed => "resume",
                 HostSignal::NetworkChanged => "network_changed",

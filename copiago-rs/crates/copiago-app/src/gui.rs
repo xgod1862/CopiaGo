@@ -443,7 +443,9 @@ impl Host<'_> {
 
     fn signal(&mut self, signal: HostSignal) {
         if self.worker.signals.try_send(signal).is_ok() {
-            self.clipboard_sync.connected(false);
+            if signal.ends_session() {
+                self.clipboard_sync.connected(false);
+            }
             diagnostic::event(format_args!("event=host_signal signal={signal:?}"));
         }
     }

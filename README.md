@@ -10,7 +10,7 @@ Copy on your iPhone and paste directly into Windows apps. Pair once over USB, th
 
 | | Requirement |
 | --- | --- |
-| iPhone | **iOS 17 or later** (iPhone XS / XR and newer). Developer Mode must be on; CopiaGo walks you through it. If the switch is not in Settings yet, CopiaGo makes it appear once the phone is connected by USB; turning it on and restarting still happen on the phone. **iOS 16 and earlier are not supported**, and pairing tells you to update. |
+| iPhone | **iOS 17.4 or later** (iPhone XS / XR and newer). Developer Mode must be on; CopiaGo walks you through it. If the switch is not in Settings yet, CopiaGo makes it appear once the phone is connected by USB; turning it on and restarting still happen on the phone. **Versions before iOS 17.4 are not supported**, and connecting tells you to update iOS first. |
 | Windows | **Windows 10 21H2 (build 19044) or later, including Windows 11**, x64. Apple's device connection components (Apple Mobile Device Support) are required. If they are missing, select **Install Apple support** in CopiaGo to install them with the Windows Package Manager (winget). On PCs without winget or Microsoft Store (such as LTSC or trimmed editions), select **Download manually** to get [Apple Devices](https://support.apple.com/en-us/118290) from Microsoft Store, or iTunes from apple.com. |
 | Network | First-time pairing needs a USB cable. Wireless sync then needs the PC and iPhone on the same local network, able to discover each other; a VPN or a proxy "TUN mode" on the PC can block local connections. The first developer-service setup downloads about 18 MB and requests a signature from Apple. |
 
@@ -67,17 +67,18 @@ Screenshots are from CopiaGo 1.3.0 with sample connection status and history.
 
 | Direction | Content | Default behavior |
 | --- | --- | --- |
-| iPhone → Windows | Text, images, and files copied in the Files app | Syncs automatically; asks before large files |
+| iPhone → Windows | Text, images, and files copied in the Files app | Syncs automatically; asks before files over 20 MB (adjustable in Settings); up to about 4 GB per file |
 | Windows → iPhone | Text and images | Turn on automatic sync in Settings, or send items from PC history |
 
-- History for both directions is off by default. Once on, you can view, copy, send and clear it from the Windows tray panel.
+- History for both directions is off by default. Once on, you can view, copy, send and clear it from the Windows tray panel. Files over 32 MB are not copied into history; their entry points to the file in the `received` folder and disappears once that file is cleaned up.
+- Copies from password managers are sent to the iPhone by default. Turn off **Send copies from password managers** in Settings to stop this. PC clipboard history never records them.
 - Image pasting depends on what the source app puts on the clipboard. If an app provides only text or a file name, save the image to Photos first and copy it there. Copying videos from the Photos app is not supported yet.
 - When your iPhone leaves the network, CopiaGo reconnects as soon as it is back, without opening the panel.
 
 ## Privacy
 
 - Wireless transfers use the encrypted tunnel to the paired device. CopiaGo does not relay clipboard data through a cloud service.
-- [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) protects pairing records and, when history is on, history content and previews. Received files are staged in the `received` folder in the data directory.
+- [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) protects pairing records and, when history is on, history content and previews. Received files are staged in the `received` folder in the data directory for 24 hours; when they exceed 2 GB in total, the oldest go first.
 - Pair only with a Windows PC you trust. When you stop using CopiaGo, select **Forget this iPhone** in Settings.
 - About 15 seconds after each launch, CopiaGo checks GitHub once for a newer version. If one is available, the tray panel shows a notice at the bottom; nothing is downloaded or installed automatically. GitHub can see this PC's IP address and the CopiaGo version. Turn off **Check for updates at startup** in Settings to disable it.
 - During the first developer-service setup, CopiaGo tries raw.githubusercontent.com, ghfast.top (a third-party GitHub mirror) and fastly.jsdelivr.net in turn, and checks every file against a fixed SHA-256. It then requests a signature from Apple's signing server. These services can see this PC's IP address.

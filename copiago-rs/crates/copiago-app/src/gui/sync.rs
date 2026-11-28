@@ -476,6 +476,10 @@ impl Host<'_> {
                 received.keep();
                 Ok(())
             }
+            StoredClip::Received { location } => {
+                let received = files::open_received(&self.data_dir, &location)?;
+                self.publish_file(&received).map_err(io::Error::other)
+            }
         }
     }
 
@@ -536,9 +540,10 @@ impl Host<'_> {
                 ));
                 self.set_status(
                     message!(
-                        "「{name}」{size}，超过 512 MB 上限，未同步",
+                        "「{name}」{size}，超过 {limit} 上限，未同步",
                         name = short_name(&offer.name),
-                        size = size_message(bytes)
+                        size = size_message(bytes),
+                        limit = human_size(files::MAX_FILE_BYTES)
                     ),
                     StatusTone::Warning,
                 );
@@ -755,10 +760,25 @@ impl Host<'_> {
                     diagnostic::event(format_args!("event=file_complete bytes={bytes} id={id}"));
                     Ok(())
                 } else {
-                    Err(message!(
-                        "已收到「{name}」，但无法放进电脑剪贴板：剪贴板可能被其他程序占用，请稍后在历史中重新复制",
-                        name = &name
-                    ))
+                    let settings = self.settings.settings();
+                    if settings.history
+                        && settings.pull_types.contains(&SyncKind::File)
+                        && matches!(self.history.add_received(active.name, &received), Ok(true))
+                    {
+                        received.keep();
+                        if self.popup.visible() {
+                            self.refresh_entries();
+                        }
+                        Err(message!(
+                            "已收到「{name}」，但无法放进电脑剪贴板：剪贴板可能被其他程序占用，请稍后在历史中重新复制",
+                            name = &name
+                        ))
+                    } else {
+                        Err(message!(
+                            "已收到「{name}」，但无法放进电脑剪贴板：剪贴板可能被其他程序占用，请稍后在手机上重新复制该文件",
+                            name = &name
+                        ))
+                    }
                 }
             }
             Err(error) => {

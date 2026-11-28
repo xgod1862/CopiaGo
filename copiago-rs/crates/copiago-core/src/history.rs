@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::clip::{Clip, FileOffer};
 use crate::dpapi::{protect_history, unprotect_history};
-use crate::files::ReceivedFile;
+use crate::files::{self, ReceivedFile};
 use crate::settings::SyncKind;
 use crate::win32::parent_dir;
 
@@ -67,12 +67,21 @@ pub struct Entry {
 pub enum StoredClip {
     Text(String),
     Image(Vec<u8>),
-    File { name: String, bytes: Vec<u8> },
+    File {
+        name: String,
+        bytes: Vec<u8>,
+    },
+    /// A file over the per-item limit, kept in the received directory instead of the database.
+    /// Reopen it with [`files::open_received`].
+    Received {
+        location: String,
+    },
 }
 
 /// Opens a short-lived connection for each operation so both app versions can share the database.
 pub struct History {
     path: PathBuf,
+    data_dir: PathBuf,
 }
 
 impl History {
@@ -80,6 +89,7 @@ impl History {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join(FILE_NAME),
+            data_dir: data_dir.to_path_buf(),
         }
     }
 
@@ -134,10 +144,11 @@ impl History {
         })
     }
 
-    /// Record a published file, checking the per-item limit before reading it from disk.
+    /// Record a published file. One over 32 MiB is recorded by its location in the received
+    /// directory, so the caller must keep the transfer when this returns true.
     pub fn add_received(&self, name: String, received: &ReceivedFile) -> io::Result<bool> {
         if received.bytes() > MAX_ITEM_BYTES as u64 {
-            return Ok(false);
+            return self.add_location(&name, received);
         }
         let mut bytes = Vec::with_capacity(received.bytes() as usize);
         fs::File::open(received.path())?
@@ -159,14 +170,43 @@ impl History {
         )
     }
 
+    /// Older versions read the empty payload of such a row as an empty file.
+    fn add_location(&self, name: &str, received: &ReceivedFile) -> io::Result<bool> {
+        let location = received.location().ok_or(ErrorKind::InvalidInput)?;
+        let preview = Zeroizing::new(format!("{name}\n{}", received.bytes()).into_bytes());
+        let db = self.connect(true)?;
+        db.transaction(|db| {
+            let protected_location = protect_history(location.as_bytes())?;
+            let protected_preview = protect_history(&preview)?;
+            let empty = protect_history(&[])?;
+            let created = local_minute();
+            db.execute(
+                c"INSERT INTO items (created, kind, preview, payload, source, location)
+                  VALUES (?, ?, ?, ?, ?, ?)",
+                &[
+                    Param::Text(&created),
+                    Param::Text(SyncKind::File.as_str()),
+                    Param::Blob(&protected_preview),
+                    Param::Blob(&empty),
+                    Param::Text(Source::Phone.as_str()),
+                    Param::Blob(&protected_location),
+                ],
+            )?;
+            prune(db, Source::Phone)?;
+            Ok(true)
+        })
+    }
+
     /// Lists the selected source newest first, skipping previews DPAPI cannot decrypt.
+    /// Removes file entries whose kept transfer has since been cleaned up.
     pub fn entries(&self, source: Source) -> io::Result<Vec<Entry>> {
         let Some(db) = self.existing()? else {
             return Ok(Vec::new());
         };
         let mut statement = db.prepare(
             c"SELECT id, created, kind, preview, length(payload),
-                     CASE WHEN kind = 'text' AND length(payload) <= ? THEN payload END
+                     CASE WHEN kind = 'text' AND length(payload) <= ? THEN payload END,
+                     location
               FROM items WHERE source = ? ORDER BY id DESC",
             &[
                 Param::Integer(COUNT_TEXT_BYTES),
@@ -175,11 +215,25 @@ impl History {
         )?;
         let overhead = dpapi_overhead();
         let mut entries = Vec::new();
+        let mut missing = Vec::new();
         while let Some(mut row) = statement.next()? {
             let Ok(preview) = unprotect_history(row.blob(3)?) else {
                 continue;
             };
-            let stored = u64::try_from(row.integer(4)?).unwrap_or_default();
+            let mut stored = u64::try_from(row.integer(4)?).unwrap_or_default();
+            let location = row.blob(6)?;
+            if !location.is_empty() {
+                let Ok(location) = unprotect_history(location) else {
+                    continue;
+                };
+                let present = std::str::from_utf8(&location)
+                    .is_ok_and(|location| files::received_exists(&self.data_dir, location));
+                if !present {
+                    missing.push(row.integer(0)?);
+                    continue;
+                }
+                stored = file_size(&preview).saturating_add(overhead);
+            }
             let text = row.blob(5)?;
             let chars = (!text.is_empty())
                 .then(|| unprotect_history(text).ok())
@@ -198,6 +252,10 @@ impl History {
                 chars,
             });
         }
+        drop(statement);
+        for id in missing {
+            db.execute(c"DELETE FROM items WHERE id = ?", &[Param::Integer(id)])?;
+        }
         Ok(entries)
     }
 
@@ -207,12 +265,18 @@ impl History {
             return Ok(None);
         };
         let mut statement = db.prepare(
-            c"SELECT kind, payload, preview FROM items WHERE id = ?",
+            c"SELECT kind, payload, preview, location FROM items WHERE id = ?",
             &[Param::Integer(item_id)],
         )?;
         let Some(mut row) = statement.next()? else {
             return Ok(None);
         };
+        let location = row.blob(3)?;
+        if !location.is_empty() {
+            let location =
+                String::from_utf8(unprotect_history(location)?).map_err(|_| invalid_utf8())?;
+            return Ok(Some(StoredClip::Received { location }));
+        }
         let raw = unprotect_history(row.blob(1)?)?;
         let clip = match row.text(0)? {
             "image" => StoredClip::Image(raw),
@@ -275,34 +339,49 @@ impl History {
             c"CREATE TABLE IF NOT EXISTS items (
                 id INTEGER PRIMARY KEY, created TEXT NOT NULL, kind TEXT NOT NULL,
                 preview BLOB NOT NULL, payload BLOB NOT NULL,
-                source TEXT NOT NULL DEFAULT 'phone'
+                source TEXT NOT NULL DEFAULT 'phone', location BLOB
             )",
             &[],
         )?;
-        if !has_source(&db)? {
-            db.transaction(|db| {
-                // Another connection may have completed the migration while this one waited.
-                if !has_source(db)? {
-                    db.execute(
-                        c"ALTER TABLE items ADD COLUMN source TEXT NOT NULL DEFAULT 'phone'",
-                        &[],
-                    )?;
-                }
-                Ok(())
-            })?;
+        for (name, add) in [
+            (
+                "source",
+                c"ALTER TABLE items ADD COLUMN source TEXT NOT NULL DEFAULT 'phone'",
+            ),
+            // Python and earlier Rust versions ignore this column.
+            ("location", c"ALTER TABLE items ADD COLUMN location BLOB"),
+        ] {
+            if !has_column(&db, name)? {
+                db.transaction(|db| {
+                    // Another connection may have completed the migration while this one waited.
+                    if !has_column(db, name)? {
+                        db.execute(add, &[])?;
+                    }
+                    Ok(())
+                })?;
+            }
         }
         Ok(db)
     }
 }
 
-fn has_source(db: &Connection) -> io::Result<bool> {
+fn has_column(db: &Connection, name: &str) -> io::Result<bool> {
     let mut columns = db.prepare(c"PRAGMA table_info(items)", &[])?;
     while let Some(mut column) = columns.next()? {
-        if column.text(1)? == "source" {
+        if column.text(1)? == name {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The size recorded in a file preview of the form `name\nsize`.
+fn file_size(preview: &[u8]) -> u64 {
+    std::str::from_utf8(preview)
+        .ok()
+        .and_then(|preview| preview.rsplit_once('\n'))
+        .and_then(|(_, size)| size.parse().ok())
+        .unwrap_or_default()
 }
 
 /// Bytes DPAPI adds to a payload, so the cell length estimates the original size.
@@ -345,13 +424,14 @@ fn local_minute() -> String {
 
 fn is_duplicate(db: &Connection, source: Source, kind: SyncKind, raw: &[u8]) -> io::Result<bool> {
     let mut statement = db.prepare(
-        c"SELECT kind, payload FROM items WHERE source = ? ORDER BY id DESC LIMIT 1",
+        c"SELECT kind, payload, location FROM items WHERE source = ? ORDER BY id DESC LIMIT 1",
         &[Param::Text(source.as_str())],
     )?;
     let Some(mut previous) = statement.next()? else {
         return Ok(false);
     };
-    if previous.text(0)? != kind.as_str() {
+    // A located file has an empty payload that would otherwise match an empty file.
+    if previous.text(0)? != kind.as_str() || !previous.blob(2)?.is_empty() {
         return Ok(false);
     }
     // Older entries from an unavailable Windows user should not prevent any further recording.

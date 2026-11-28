@@ -302,7 +302,8 @@ async fn small_pull(
 
 fn transfer_timeout(expected: Option<u64>) -> Duration {
     Duration::from_secs_f64(
-        (60.0 + (expected.unwrap_or(MAX_FILE_BYTES) + 1) as f64 / MIB as f64).min(900.0),
+        // Allow at least 1 MiB/s. A fixed cap would cut off large files on slow links.
+        60.0 + (expected.unwrap_or(MAX_FILE_BYTES) + 1) as f64 / MIB as f64,
     )
 }
 

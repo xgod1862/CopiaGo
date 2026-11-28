@@ -99,7 +99,7 @@ iPhone 未连接，无法发送	Connect your iPhone before sending items.
 无法更改开机启动	Could not change the startup setting.
 同步进程已停止，请重新打开应用	Sync has stopped. Reopen CopiaGo.
 大小未知	Unknown size
-「{name}」{size}，超过 512 MB 上限，未同步	“{name}” ({size}) exceeds the 512 MB limit and was skipped.
+「{name}」{size}，超过 {limit} 上限，未同步	“{name}” ({size}) exceeds the {limit} limit and was skipped.
 超过 {limit} MB，要同步到电脑吗？	Over {limit} MB. Sync to PC?
 大小未知，要同步到电脑吗？	Unknown size. Sync to PC?
 已关闭自动同步，需要时点「同步到电脑」	Auto-sync is off. Select Sync to PC to transfer.
@@ -283,6 +283,7 @@ USB 信任已失效。请解锁 iPhone 后点「继续连接」，并在手机�
 图片过大（超过 64 MB），无法发送到 iPhone。请缩小或裁剪图片后重新复制	The image is too large to send to iPhone (over 64 MB). Resize or crop it, then copy it again.
 这张图片无法转换为 PNG，未发送到 iPhone。请用「画图」等程序另存为 PNG 或 JPG 后重新复制	This image could not be converted to PNG and was not sent to iPhone. Save it as PNG or JPG in an app such as Paint, then copy it again.
 已收到「{name}」，但无法放进电脑剪贴板：剪贴板可能被其他程序占用，请稍后在历史中重新复制	Received {name}, but it could not be placed on the PC clipboard. Another app may be using the clipboard; copy it again from history later.
+已收到「{name}」，但无法放进电脑剪贴板：剪贴板可能被其他程序占用，请稍后在手机上重新复制该文件	Received {name}, but it could not be placed on the PC clipboard. Another app may be using the clipboard; copy the file on iPhone again later.
 同步「{name}」超时：手机长时间没有传来数据。请保持手机解锁后重新复制	Syncing {name} timed out: the phone stopped sending data. Keep the phone unlocked and copy it again.
 iPhone 没有提供「{name}」的内容。若文件在 iCloud 中，请先在「文件」App 下载到本机	The iPhone did not provide the contents of {name}. If the file is in iCloud, download it in the Files app first.
 还有一个文件正在同步，请等它完成后再试	Another file is still syncing. Try again when it finishes.

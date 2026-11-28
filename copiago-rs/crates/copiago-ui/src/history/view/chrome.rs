@@ -217,9 +217,28 @@ pub(super) struct Chrome {
     offer_labels: Vec<LiveLabel>,
     /// The layer holding the transfer bar's fill, and the bar's track.
     offer_fill: Option<(ContainerVisual, Rect)>,
+    /// The file card, drawn in its own layer inside `scrolled`.
+    offer_card: Option<ContainerVisual>,
 }
 
 impl Chrome {
+    /// Detaches the file card when `next` no longer shows this offer, so the caller can
+    /// fade it out at once instead of leaving it under the chrome crossfade.
+    pub(super) fn take_departing_offer(
+        &mut self,
+        next: &ChromeState,
+    ) -> Result<Option<ContainerVisual>> {
+        let id = |state: &ChromeState| state.offer.as_ref().map(|offer| offer.id);
+        if id(&self.state).is_none() || id(&self.state) == id(next) {
+            return Ok(None);
+        }
+        let Some(card) = self.offer_card.take() else {
+            return Ok(None);
+        };
+        self.scrolled.Children()?.Remove(&card)?;
+        Ok(Some(card))
+    }
+
     pub(super) fn new(
         scene: &PopupScene,
         animator: &Animator,
@@ -236,6 +255,7 @@ impl Chrome {
             detail_labels: Vec::new(),
             offer_labels: Vec::new(),
             offer_fill: None,
+            offer_card: None,
         };
         let style = &layout.state;
         let language = style.language;
@@ -633,17 +653,21 @@ impl Chrome {
         offer: &HistoryOffer,
     ) -> Result<()> {
         let language = self.state.language;
+        // Its own layer, so the card can leave on its own when the transfer ends.
+        let card = scene.compositor().CreateContainerVisual()?;
+        self.scrolled.Children()?.InsertAtTop(&card)?;
+        self.offer_card = Some(card.clone());
         let top = self.inline_height;
         shape(
             scene,
-            &self.scrolled,
+            &card,
             Rect::new(PAD, top + 4.0, INNER, self.state.offer_height()),
             16.0,
             rgb(240, 214, 170),
         )?;
         shape(
             scene,
-            &self.scrolled,
+            &card,
             Rect::new(
                 PAD + 1.0,
                 top + 5.0,
@@ -654,12 +678,12 @@ impl Chrome {
             LIGHT_THEME.file_tint,
         )?;
         let tile = Rect::new(PAD + 12.0, top + 16.0, 36.0, 36.0);
-        shape(scene, &self.scrolled, tile, 10.0, LIGHT_THEME.white)?;
+        shape(scene, &card, tile, 10.0, LIGHT_THEME.white)?;
         let color = LIGHT_THEME.disconnected.text;
-        icon(scene, &self.scrolled, tile, '\u{E7C3}', 18.0, color)?;
+        icon(scene, &card, tile, '\u{E7C3}', 18.0, color)?;
         label(
             scene,
-            &self.scrolled,
+            &card,
             Rect::new(PAD + 60.0, top + 15.0, INNER - 74.0, 20.0),
             &offer.name,
             (Font::Semibold, TEXT_SIZE),
@@ -668,7 +692,7 @@ impl Chrome {
         )?;
         label(
             scene,
-            &self.scrolled,
+            &card,
             Rect::new(PAD + 60.0, top + 34.0, INNER - 74.0, 20.0),
             &offer.metadata,
             (Font::Regular, NOTE_SIZE),
@@ -678,7 +702,7 @@ impl Chrome {
         for (index, line) in self.state.offer_lines.iter().enumerate() {
             let label = LiveLabel::new(
                 scene,
-                &self.scrolled,
+                &card,
                 Rect::new(
                     PAD + 14.0,
                     top + 54.0 + index as f32 * 18.0,
@@ -694,9 +718,9 @@ impl Chrome {
         let actions_y = top + 60.0 + self.state.offer_lines.len() as f32 * 18.0;
         if offer.busy {
             let track = Rect::new(PAD + 14.0, actions_y, INNER - 28.0, 5.0);
-            shape(scene, &self.scrolled, track, 2.5, LIGHT_THEME.tint)?;
+            shape(scene, &card, track, 2.5, LIGHT_THEME.tint)?;
             let layer = scene.compositor().CreateContainerVisual()?;
-            self.scrolled.Children()?.InsertAtTop(&layer)?;
+            card.Children()?.InsertAtTop(&layer)?;
             progress_fill(scene, &layer, track, offer.percent)?;
             self.offer_fill = Some((layer, track));
             return Ok(());
@@ -997,5 +1021,28 @@ mod live_tests {
         page.set_offer(None);
         let finished = ChromeState::new(&page, &measure).unwrap();
         assert!(!warning.same_frame(&finished));
+    }
+
+    /// Finishing a transfer hides its progress bar and moves the list viewport up, but
+    /// keeps the header fixed. `HistoryView::can_refresh` then updates in place, so the
+    /// file card can hand over to the new row instead of the whole page crossfading.
+    #[test]
+    fn finishing_a_transfer_moves_the_viewport_without_changing_the_layout_mode() {
+        let mut page = HistoryPage::new(Language::ZhCn);
+        receiving(&mut page, 200, 50, StatusTone::Muted);
+        page.set_status(HistoryStatus {
+            progress: ProgressState::Determinate(0.5),
+            ..page.status.clone()
+        });
+        let receiving = page.layout().unwrap();
+        page.set_offer(None);
+        page.set_status(HistoryStatus {
+            detail: Some(message!("已同步「{name}」· 可直接粘贴", name = "video.mov")),
+            tone: StatusTone::Success,
+            ..HistoryStatus::default()
+        });
+        let finished = page.layout().unwrap();
+        assert_ne!(receiving.viewport(), finished.viewport());
+        assert!(!receiving.scroll_all && !finished.scroll_all);
     }
 }

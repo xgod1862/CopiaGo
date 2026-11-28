@@ -61,6 +61,15 @@ pub enum HostSignal {
     NetworkChanged,
 }
 
+impl HostSignal {
+    /// Whether the current session certainly ends, so the host can stop pushing and
+    /// drop a waiting offer right away. A network change keeps a session whose path
+    /// is intact; when it does reconnect, the worker reports a new status first.
+    pub fn ends_session(self) -> bool {
+        self == Self::Resumed
+    }
+}
+
 /// Asynchronous source of host notifications. Pending reads must be cancellation-safe.
 pub trait HostSignals {
     /// Returns None when this source is closed.

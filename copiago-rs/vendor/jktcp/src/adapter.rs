@@ -494,7 +494,7 @@ impl Adapter {
             // write buffer is empty or the window is full.
             loop {
                 let chunk: Arc<[u8]> = {
-                    let Some(state) = self.states.get(&hp) else {
+                    let Some(state) = self.states.get_mut(&hp) else {
                         break;
                     };
                     if state.write_buffer.is_empty() {
@@ -509,16 +509,16 @@ impl Adapter {
                     if n == 0 {
                         break;
                     }
-                    let v: Vec<u8> = state.write_buffer.iter().take(n).copied().collect();
+                    // CopiaGo patch: drain before calling `psh`, because `psh`
+                    // advances `seq` and queues the segment into `outbox` before
+                    // its `await`. A cancelled flush must not leave these bytes
+                    // in `write_buffer` to be sent again under a newer `seq`.
+                    let v: Vec<u8> = state.write_buffer.drain(..n).collect();
                     Arc::from(v)
                 };
 
-                let chunk_len = chunk.len();
                 if self.psh(chunk, hp).await.is_err() {
                     break;
-                }
-                if let Some(state) = self.states.get_mut(&hp) {
-                    state.write_buffer.drain(..chunk_len);
                 }
             }
         }

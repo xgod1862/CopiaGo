@@ -212,3 +212,30 @@ fn safe_name_bounds_extension_and_utf16_length_and_handles_empty_fallback() {
     assert_eq!(empty_fallback, "document.bin");
     assert!(StagedFile::new(root.path(), empty_fallback).is_ok());
 }
+
+#[test]
+fn publish_accounts_for_incoming_file_size_in_retention_budget() {
+    let root = TestDir::new();
+    let now = SystemTime::now();
+
+    let stage_and_publish = |name: &str, payload: &[u8], when: SystemTime| {
+        let mut file = StagedFile::new(root.path(), name.to_owned()).unwrap();
+        file.writer().write_all(payload).unwrap();
+        let received = file
+            .sync(payload.len() as u64)
+            .unwrap()
+            .publish_at(when, 10)
+            .unwrap();
+        let path = received.path().to_path_buf();
+        received.keep();
+        path
+    };
+
+    let first = stage_and_publish("first.bin", b"1234", now - Duration::from_secs(20));
+    let second = stage_and_publish("second.bin", b"5678", now - Duration::from_secs(10));
+    let third = stage_and_publish("third.bin", b"abcdef", now);
+
+    assert!(!first.exists());
+    assert!(second.exists());
+    assert!(third.exists());
+}

@@ -1,7 +1,21 @@
-use std::net::Ipv6Addr;
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
 
-use idevice::tcp::adapter::Adapter;
-use tokio::io::{AsyncReadExt, duplex};
+use idevice::tcp::{
+    adapter::Adapter,
+    packets::{Ipv6Packet, ProtocolNumber, TcpFlags, TcpPacket},
+    stream::AdapterStream,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
+    sync::Notify,
+};
 
 use super::*;
 
@@ -97,4 +111,188 @@ async fn syn_advertises_an_mss_only_when_requested() {
         assert!(options.windows(2).any(|option| option == [3, 3]));
         pending.abort();
     }
+}
+
+#[derive(Debug)]
+struct StallableTransport {
+    inner: DuplexStream,
+    stall_write: Arc<AtomicBool>,
+    stall_entered: Arc<Notify>,
+    write_waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl StallableTransport {
+    fn new(
+        inner: DuplexStream,
+    ) -> (
+        Self,
+        Arc<AtomicBool>,
+        Arc<Notify>,
+        Arc<Mutex<Option<Waker>>>,
+    ) {
+        let stall_write = Arc::new(AtomicBool::new(false));
+        let stall_entered = Arc::new(Notify::new());
+        let write_waker = Arc::new(Mutex::new(None));
+        (
+            Self {
+                inner,
+                stall_write: Arc::clone(&stall_write),
+                stall_entered: Arc::clone(&stall_entered),
+                write_waker: Arc::clone(&write_waker),
+            },
+            stall_write,
+            stall_entered,
+            write_waker,
+        )
+    }
+}
+
+impl AsyncRead for StallableTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StallableTransport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.stall_write.load(Ordering::Acquire) {
+            *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
+            self.stall_entered.notify_one();
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.stall_write.load(Ordering::Acquire) {
+            *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
+            self.stall_entered.notify_one();
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn read_ip6_tcp(peer: &mut DuplexStream) -> TcpPacket {
+    let mut header = [0u8; 40];
+    timeout(Duration::from_secs(1), peer.read_exact(&mut header))
+        .await
+        .expect("timed out waiting for IPv6 header")
+        .unwrap();
+    assert_eq!(header[0] >> 4, 6, "expected IPv6 packet");
+    assert_eq!(header[6], ProtocolNumber::Tcp as u8, "expected TCP payload");
+    let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    let mut payload = vec![0u8; len];
+    timeout(Duration::from_secs(1), peer.read_exact(&mut payload))
+        .await
+        .expect("timed out waiting for TCP payload")
+        .unwrap();
+    TcpPacket::parse(&payload).unwrap()
+}
+
+async fn send_ip6_tcp(
+    peer: &mut DuplexStream,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: TcpFlags,
+    payload: &[u8],
+) {
+    let tcp = TcpPacket::create(
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        65535,
+        &[],
+        payload,
+    );
+    let ip = Ipv6Packet::create(
+        Ipv6Addr::LOCALHOST,
+        Ipv6Addr::LOCALHOST,
+        ProtocolNumber::Tcp,
+        64,
+        &tcp,
+    );
+    peer.write_all(&ip).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_write_buffer_flush_does_not_duplicate_bytes() {
+    let (stream_end, mut peer) = duplex(65536);
+    let (transport, stall_write, stall_entered, write_waker) = StallableTransport::new(stream_end);
+    let mut adapter = Adapter::new(
+        Box::new(transport),
+        Ipv6Addr::LOCALHOST.into(),
+        Ipv6Addr::LOCALHOST.into(),
+    );
+
+    let handshake = tokio::spawn(async move {
+        let syn = read_ip6_tcp(&mut peer).await;
+        assert!(syn.flags.syn);
+        let peer_seq = 1000;
+        let expected_host_seq = syn.sequence_number.wrapping_add(1);
+        send_ip6_tcp(
+            &mut peer,
+            syn.destination_port,
+            syn.source_port,
+            peer_seq,
+            expected_host_seq,
+            TcpFlags {
+                syn: true,
+                ack: true,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await;
+        let ack = read_ip6_tcp(&mut peer).await;
+        assert!(ack.flags.ack && ack.payload.is_empty());
+        (peer, syn.source_port, expected_host_seq)
+    });
+
+    let mut stream = AdapterStream::connect(&mut adapter, 5000).await.unwrap();
+    let (mut peer, host_port, expected_host_seq) = handshake.await.unwrap();
+
+    stall_write.store(true, Ordering::Release);
+    tokio::select! {
+        result = stream.psh(b"ABCD") => panic!("stalled write unexpectedly completed: {result:?}"),
+        _ = stall_entered.notified() => {}
+    }
+
+    stall_write.store(false, Ordering::Release);
+    if let Some(waker) = write_waker.lock().unwrap().take() {
+        waker.wake();
+    }
+    stream.psh(&[]).await.unwrap();
+
+    let first = read_ip6_tcp(&mut peer).await;
+    assert_eq!(first.destination_port, 5000);
+    assert_eq!(first.source_port, host_port);
+    assert_eq!(first.sequence_number, expected_host_seq);
+    assert_eq!(first.payload, b"ABCD");
+
+    let mut extra = [0u8; 256];
+    assert!(
+        timeout(Duration::from_millis(50), peer.read(&mut extra))
+            .await
+            .is_err(),
+        "cancelled flush must not transmit the same bytes twice"
+    );
 }

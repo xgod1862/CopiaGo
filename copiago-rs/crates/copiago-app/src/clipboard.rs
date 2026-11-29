@@ -32,6 +32,13 @@ pub(super) enum PushQueueError {
     Closed,
 }
 
+pub(super) struct WindowsAction {
+    pub clip: Clip,
+    pub kind: SyncKind,
+    pub record: bool,
+    pub push: bool,
+}
+
 impl ClipboardSync {
     pub(super) fn new(settings: Settings, sequence: u32) -> Self {
         Self {
@@ -86,6 +93,37 @@ impl ClipboardSync {
             })?;
         self.last_sent = Some(fingerprint);
         Ok(true)
+    }
+
+    /// Classifies a Windows copy for PC history recording and automatic push.
+    /// Copies marked as private by another app are never recorded, and are pushed
+    /// only when settings allow marked copies and that type.
+    pub(super) fn classify_windows(
+        &self,
+        copy: ClipboardCopy,
+        record_history: bool,
+    ) -> Option<WindowsAction> {
+        let (clip, kind) = match copy.content {
+            ClipboardRead::Text(text) => (Clip::Text(text), SyncKind::Text),
+            ClipboardRead::Png(bytes) => (
+                Clip::Image {
+                    bytes,
+                    uti: "public.png".to_owned(),
+                },
+                SyncKind::Image,
+            ),
+            ClipboardRead::Empty | ClipboardRead::Own => return None,
+        };
+        let record = record_history && !copy.marked;
+        let push = self.auto_push()
+            && self.settings.push_types.contains(&kind)
+            && (!copy.marked || self.settings.push_marked);
+        (record || push).then_some(WindowsAction {
+            clip,
+            kind,
+            record,
+            push,
+        })
     }
 
     /// A Windows copy to record or send. The flag is true for a copy another app marked
@@ -416,5 +454,37 @@ mod tests {
         assert!(superseded(7, 8));
         // Windows reported no sequence: nothing is known to be newer.
         assert!(!superseded(0, 8));
+    }
+
+    #[test]
+    fn pc_history_records_types_excluded_from_auto_push_but_skips_marked() {
+        let mut sync = ClipboardSync::new(
+            Settings {
+                push: true,
+                push_types: vec![SyncKind::Image],
+                pc_history: true,
+                ..Settings::default()
+            },
+            10,
+        );
+        sync.connected(true);
+
+        let excluded_text = sync
+            .classify_windows(copy(ClipboardRead::Text("local note".into()), false), true)
+            .expect("pc history should still record types excluded from auto-push");
+        assert_eq!(excluded_text.kind, SyncKind::Text);
+        assert!(excluded_text.record);
+        assert!(!excluded_text.push);
+
+        assert!(
+            sync.classify_windows(copy(ClipboardRead::Text("secret".into()), true), true)
+                .is_none()
+        );
+
+        let allowed_secret_image = sync
+            .classify_windows(copy(ClipboardRead::Png(vec![1, 2]), true), true)
+            .expect("marked image allowed by push_types/push_marked should push without recording");
+        assert!(!allowed_secret_image.record);
+        assert!(allowed_secret_image.push);
     }
 }

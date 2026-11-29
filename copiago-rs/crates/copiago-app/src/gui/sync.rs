@@ -229,19 +229,19 @@ impl Host<'_> {
                 StatusTone::Muted,
             );
         }
-        let Some((clip, kind, marked)) = self.clipboard_sync.read_windows(read) else {
+        let Some(action) = self.clipboard_sync.classify_windows(read, record) else {
             return;
         };
         // A password manager asked that its copies not be kept; send them only.
-        if record && !marked {
-            self.record_clip(Source::Pc, &clip);
+        if action.record {
+            self.record_clip(Source::Pc, &action.clip);
             if self.popup.visible() {
                 self.refresh_entries();
                 self.redraw(now);
             }
         }
-        if self.clipboard_sync.auto_push() {
-            self.push_clip(clip, kind, None);
+        if action.push {
+            self.push_clip(action.clip, action.kind, None);
         }
     }
 

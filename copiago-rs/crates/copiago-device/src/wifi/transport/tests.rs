@@ -296,3 +296,126 @@ async fn cancelled_write_buffer_flush_does_not_duplicate_bytes() {
         "cancelled flush must not transmit the same bytes twice"
     );
 }
+
+#[tokio::test]
+async fn stalled_connect_does_not_block_existing_stream() {
+    let (stream_end, mut peer) = duplex(65536);
+    let adapter = Adapter::new(
+        Box::new(stream_end),
+        Ipv6Addr::LOCALHOST.into(),
+        Ipv6Addr::LOCALHOST.into(),
+    )
+    .to_async_handle();
+
+    let mut connect_a = adapter.clone();
+    let task_a = tokio::spawn(async move { connect_a.connect(5000).await });
+
+    let syn_a = read_ip6_tcp(&mut peer).await;
+    assert_eq!(syn_a.destination_port, 5000);
+    let mut peer_seq_a = 2000u32;
+    let host_seq_a = syn_a.sequence_number.wrapping_add(1);
+    send_ip6_tcp(
+        &mut peer,
+        5000,
+        syn_a.source_port,
+        peer_seq_a,
+        host_seq_a,
+        TcpFlags {
+            syn: true,
+            ack: true,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await;
+    peer_seq_a = peer_seq_a.wrapping_add(1);
+    let ack_a = read_ip6_tcp(&mut peer).await;
+    assert!(ack_a.flags.ack);
+    let mut stream_a = task_a.await.unwrap().unwrap();
+
+    // Start a second connection whose peer never sends SYN-ACK.
+    let mut connect_b = adapter.clone();
+    let task_b = tokio::spawn(async move { connect_b.connect(5001).await });
+    let syn_b = read_ip6_tcp(&mut peer).await;
+    assert_eq!(syn_b.destination_port, 5001);
+
+    // Existing stream A must keep sending and receiving without waiting for B's 10s SYN timeout.
+    stream_a.write_all(b"ping").await.unwrap();
+    let data_a = loop {
+        let pkt = read_ip6_tcp(&mut peer).await;
+        if pkt.destination_port == 5000 && !pkt.payload.is_empty() {
+            break pkt;
+        }
+    };
+    assert_eq!(data_a.payload, b"ping");
+
+    send_ip6_tcp(
+        &mut peer,
+        5000,
+        syn_a.source_port,
+        peer_seq_a,
+        data_a.sequence_number.wrapping_add(4),
+        TcpFlags {
+            psh: true,
+            ack: true,
+            ..Default::default()
+        },
+        b"pong",
+    )
+    .await;
+    let mut buf = [0u8; 4];
+    timeout(Duration::from_secs(1), stream_a.read_exact(&mut buf))
+        .await
+        .expect("stream A read must not be blocked by pending connect B")
+        .unwrap();
+    assert_eq!(&buf, b"pong");
+
+    task_b.abort();
+}
+
+#[tokio::test]
+async fn cancelled_connect_closes_late_syn_ack_without_leaking() {
+    let (stream_end, mut peer) = duplex(65536);
+    let adapter = Adapter::new(
+        Box::new(stream_end),
+        Ipv6Addr::LOCALHOST.into(),
+        Ipv6Addr::LOCALHOST.into(),
+    )
+    .to_async_handle();
+
+    let mut pending = adapter.clone();
+    let task = tokio::spawn(async move { pending.connect(5002).await });
+
+    let syn = read_ip6_tcp(&mut peer).await;
+    assert_eq!(syn.destination_port, 5002);
+
+    // Cancel the connect caller (drops res_rx) before SYN-ACK arrives.
+    task.abort();
+    let _ = task.await;
+
+    // Peer responds with a late SYN-ACK; the adapter must immediately close the unwanted stream.
+    send_ip6_tcp(
+        &mut peer,
+        5002,
+        syn.source_port,
+        3000,
+        syn.sequence_number.wrapping_add(1),
+        TcpFlags {
+            syn: true,
+            ack: true,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await;
+
+    let mut saw_fin = false;
+    for _ in 0..4 {
+        let pkt = read_ip6_tcp(&mut peer).await;
+        if pkt.destination_port == 5002 && pkt.flags.fin {
+            saw_fin = true;
+            break;
+        }
+    }
+    assert!(saw_fin, "abandoned connect must send FIN on late SYN-ACK");
+}

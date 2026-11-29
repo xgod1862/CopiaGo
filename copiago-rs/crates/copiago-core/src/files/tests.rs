@@ -191,3 +191,24 @@ fn reopens_kept_transfers_only_by_a_plain_location() {
     assert!(!received_exists(root.path(), &location));
     assert!(open_received(root.path(), &location).is_err());
 }
+
+#[test]
+fn safe_name_bounds_extension_and_utf16_length_and_handles_empty_fallback() {
+    let root = TestDir::new();
+
+    let long_ext = format!("report.{}", "e".repeat(300));
+    let sanitized_ext = safe_name(&long_ext, "bin").unwrap();
+    assert_eq!(sanitized_ext, format!("report.{}", "e".repeat(32)));
+    assert!(sanitized_ext.encode_utf16().count() <= 255);
+    assert!(StagedFile::new(root.path(), sanitized_ext).is_ok());
+
+    let emoji_stem = format!("{}.{}", "😀".repeat(130), "x".repeat(32));
+    let sanitized_emoji = safe_name(&emoji_stem, "bin").unwrap();
+    assert!(sanitized_emoji.encode_utf16().count() <= 255);
+    assert_eq!(safe_name(&sanitized_emoji, "bin").as_deref(), Some(sanitized_emoji.as_str()));
+    assert!(StagedFile::new(root.path(), sanitized_emoji).is_ok());
+
+    let empty_fallback = safe_name("document", "").unwrap();
+    assert_eq!(empty_fallback, "document.bin");
+    assert!(StagedFile::new(root.path(), empty_fallback).is_ok());
+}

@@ -245,8 +245,7 @@ async fn signing_budget_is_isolated_from_install_timeout() {
                 let req = read_plist(&mut device).await;
                 assert_eq!(req["Command"].as_string(), Some("ReceiveBytes"));
                 send_plist(&mut device, fields([("Status", "ReceiveBytesAck".into())])).await;
-                let mut bytes =
-                    vec![0; req["ImageSize"].as_unsigned_integer().unwrap() as usize];
+                let mut bytes = vec![0; req["ImageSize"].as_unsigned_integer().unwrap() as usize];
                 device.read_exact(&mut bytes).await.unwrap();
                 assert_eq!(bytes, IMAGE);
                 send_plist(&mut device, fields([("Status", "Complete".into())])).await;

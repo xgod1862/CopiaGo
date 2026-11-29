@@ -120,15 +120,13 @@ fn take_bounded_utf16(
     max_utf16: usize,
 ) -> String {
     let mut out = String::new();
-    let mut char_count = 0;
     let mut utf16_count = 0;
-    for character in chars {
+    for character in chars.take(max_chars) {
         let units = character.len_utf16();
-        if char_count >= max_chars || utf16_count + units > max_utf16 {
+        if utf16_count + units > max_utf16 {
             break;
         }
         out.push(character);
-        char_count += 1;
         utf16_count += units;
     }
     out

@@ -472,7 +472,10 @@ impl Host<'_> {
                         self.history.add(Source::Phone, &clip, history_preview),
                         Ok(true)
                     );
-                self.set_status(clipboard_error(error, saved_to_history), StatusTone::Warning);
+                self.set_status(
+                    clipboard_error(error, saved_to_history),
+                    StatusTone::Warning,
+                );
             }
         }
     }

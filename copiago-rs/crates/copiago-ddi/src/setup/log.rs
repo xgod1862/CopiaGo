@@ -6,7 +6,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     path::Path,
     sync::Mutex,
-    time::Instant,
+    time::Duration,
 };
 
 use copiago_core::{
@@ -41,7 +41,7 @@ impl<'a> SetupLog<'a> {
     pub(super) fn finish<T>(
         &self,
         stage: DdiStage,
-        started: Instant,
+        elapsed: Duration,
         result: Result<T, StepError>,
         stats: Option<&DownloadStats>,
         log_success: bool,
@@ -52,7 +52,7 @@ impl<'a> SetupLog<'a> {
                     let _ = record(
                         self.data_root,
                         stage,
-                        started.elapsed().as_secs_f64(),
+                        elapsed.as_secs_f64(),
                         "ok",
                         None,
                         stats,
@@ -72,7 +72,7 @@ impl<'a> SetupLog<'a> {
             "event=setup_step_failed stage={stage:?} step={} error={} cause={cause:?} ms={}{detail}",
             self.step,
             error_label(&status),
-            started.elapsed().as_millis(),
+            elapsed.as_millis(),
         ));
         if status == StepError::DeveloperModeRequired {
             return Err(SetupError::DeveloperModeRequired);
@@ -83,7 +83,7 @@ impl<'a> SetupLog<'a> {
         let _ = record(
             self.data_root,
             stage,
-            started.elapsed().as_secs_f64(),
+            elapsed.as_secs_f64(),
             outcome,
             Some((self.step, status)),
             stats,

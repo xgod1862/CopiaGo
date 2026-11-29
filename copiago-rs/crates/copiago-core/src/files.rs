@@ -312,14 +312,17 @@ pub struct SyncedFile {
 
 impl SyncedFile {
     /// Makes the complete transfer visible under its timestamped name in one rename.
-    pub fn publish(mut self) -> io::Result<ReceivedFile> {
-        let now = SystemTime::now();
+    pub fn publish(self) -> io::Result<ReceivedFile> {
+        self.publish_at(SystemTime::now(), KEEP_BYTES)
+    }
+
+    fn publish_at(mut self, now: SystemTime, limit: u64) -> io::Result<ReceivedFile> {
         let root = self
             .final_directory
             .parent()
             .expect("transfer has a parent");
-        cleanup_at(root, now, KEEP_BYTES)?;
         set_modified(&self.directory.path, now)?;
+        cleanup_at(root, now, limit.saturating_sub(self.bytes))?;
         fs::rename(&self.directory.path, &self.final_directory)?;
         self.directory.path = self.final_directory;
         Ok(ReceivedFile {

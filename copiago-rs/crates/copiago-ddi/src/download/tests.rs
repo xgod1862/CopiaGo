@@ -346,6 +346,20 @@ fn interrupted_publication_leaves_no_manifest_and_reuses_verified_staging() {
     assert_eq!(run.stats.fetched, 0);
 }
 
+#[test]
+fn corrupted_same_length_cache_is_redownloaded() {
+    let fixture = Fixture::new();
+    let folder = fixture.installed();
+    paths::ensure_data_dir(&folder).unwrap();
+    fs::write(folder.join(MANIFEST), PLIST).unwrap();
+    fs::write(folder.join(PAYLOAD), b"corrup").unwrap();
+
+    let source = Server::new([Reply::body(BODY)]);
+    let run = fixture.run(&[source.source("first")]);
+    fixture.assert_installed(run.result);
+    assert_eq!(run.stats.fetched, BODY.len() as u64);
+}
+
 struct Run {
     result: Result<PathBuf, DownloadError>,
     stats: DownloadStats,

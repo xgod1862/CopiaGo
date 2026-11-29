@@ -368,6 +368,26 @@ fn device_details_keep_wording_but_drop_identifiers() {
 }
 
 #[test]
+fn scrub_redacts_multiword_quotes_addresses_hex_and_bounds_single_token() {
+    assert_eq!(
+        log::scrub(
+            "Device \"Alice Bob Carol\" name='John Doe' host=my-phone-name \
+             doesn't pair with 192.168.1.50:8080 or [fe80::1%en0]:1234 or aa:bb:cc:dd:ee:ff \
+             tag DEADBEEFCAFE"
+        ),
+        "Device <text> <text> <text> <text> pair with <addr> or <addr> or <addr> tag #"
+    );
+    assert_eq!(
+        log::scrub("Peer fe80::1%en0 and 10.0.0.2, rejected."),
+        "Peer <addr> and <addr> rejected."
+    );
+    let long_token = "z".repeat(500);
+    let scrubbed_long = log::scrub(&long_token);
+    assert!(scrubbed_long.ends_with(" ..."));
+    assert!(scrubbed_long.len() <= 200);
+}
+
+#[test]
 fn failed_steps_map_to_actionable_causes() {
     use DdiStage::{Download, Install, Sign};
     let device = StepError::Device {

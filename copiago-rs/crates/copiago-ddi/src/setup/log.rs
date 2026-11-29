@@ -3,6 +3,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write as _},
     mem::MaybeUninit,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     path::Path,
     sync::Mutex,
     time::Instant,
@@ -172,25 +173,154 @@ const MAX_DETAIL: usize = 200;
 /// New iOS releases tend to change this wording, so it is the most useful clue in a report.
 pub(super) fn scrub(detail: &str) -> String {
     let mut out = String::new();
-    for token in detail.split_whitespace() {
-        if out.len() >= MAX_DETAIL {
-            out.push_str(" ...");
+    for token in split_scrub_tokens(detail) {
+        let piece = scrub_token(token);
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + piece.len() > MAX_DETAIL {
+            if out.is_empty() {
+                let keep = MAX_DETAIL.saturating_sub(4);
+                let end = piece
+                    .char_indices()
+                    .map(|(index, _)| index)
+                    .take_while(|&index| index <= keep)
+                    .last()
+                    .unwrap_or(0);
+                out.push_str(&piece[..end]);
+                out.push_str(" ...");
+            } else {
+                out.push_str(" ...");
+            }
             break;
         }
         if !out.is_empty() {
             out.push(' ');
         }
-        if token.contains(['/', '\\']) {
-            out.push_str("<path>");
-        } else if token.contains('@') {
-            out.push_str("<addr>");
-        } else if !token.is_ascii() || token.contains(['"', '\'', '`', '=']) {
-            out.push_str("<text>");
-        } else {
-            scrub_words(token, &mut out);
-        }
+        out.push_str(&piece);
     }
     out
+}
+
+/// Splits error details by whitespace while keeping quoted multi-word spans together.
+/// Mid-word apostrophes (e.g. `doesn't`) stay local to a single token.
+fn split_scrub_tokens(detail: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut chars = detail.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut end = detail.len();
+        let mut active_quote: Option<char> = None;
+        let mut prev: Option<char> = None;
+        for (idx, c) in chars.by_ref() {
+            if let Some(quote) = active_quote {
+                if c == quote {
+                    active_quote = None;
+                }
+                prev = Some(c);
+                continue;
+            }
+            if c.is_whitespace() {
+                end = idx;
+                break;
+            }
+            let opens_quote = matches!(c, '"' | '`')
+                || (c == '\''
+                    && matches!(prev, None | Some('=' | '(' | '[' | '{' | ',' | ':')));
+            if opens_quote {
+                active_quote = Some(c);
+            }
+            prev = Some(c);
+        }
+        tokens.push(&detail[start..end]);
+    }
+    tokens
+}
+
+fn scrub_token(token: &str) -> String {
+    if token.contains(['/', '\\']) {
+        return "<path>".to_owned();
+    }
+    if is_addr_token(token) {
+        return "<addr>".to_owned();
+    }
+    if !token.is_ascii() || token.contains(['"', '\'', '`', '=']) {
+        return "<text>".to_owned();
+    }
+    let mut piece = String::new();
+    scrub_words(token, &mut piece);
+    piece
+}
+
+fn trim_addr_punctuation(token: &str) -> &str {
+    let mut s = token.trim_start_matches(['(', '{', '<', '"', '\'', '`']);
+    s = s.trim_end_matches([',', ';', '.', '!', '?', ')', '}', '>', '"', '\'', '`']);
+    if !s.starts_with('[') {
+        s = s.trim_start_matches('[');
+        if !s.contains('[') {
+            s = s.trim_end_matches(']');
+        }
+    }
+    if s.ends_with(':') && !s.ends_with("::") {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn valid_zone(zone: &str) -> bool {
+    !zone.is_empty()
+        && zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_ipv6_with_zone(candidate: &str) -> bool {
+    if let Some(rest) = candidate.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+        if !port_ok {
+            return false;
+        }
+        return match host.split_once('%') {
+            Some((addr, zone)) => valid_zone(zone) && addr.parse::<Ipv6Addr>().is_ok(),
+            None => host.parse::<Ipv6Addr>().is_ok(),
+        };
+    }
+    if let Some((addr, zone)) = candidate.split_once('%') {
+        return valid_zone(zone) && addr.parse::<Ipv6Addr>().is_ok();
+    }
+    false
+}
+
+fn is_mac_addr(candidate: &str) -> bool {
+    [':', '-'].into_iter().any(|sep| {
+        let mut parts = candidate.split(sep);
+        let mut count = 0;
+        let all_hex = parts.all(|part| {
+            count += 1;
+            part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        all_hex && count == 6
+    })
+}
+
+fn is_addr_token(token: &str) -> bool {
+    let candidate = trim_addr_punctuation(token);
+    if candidate.is_empty() {
+        return false;
+    }
+    candidate.contains('@')
+        || candidate.parse::<Ipv4Addr>().is_ok()
+        || candidate.parse::<SocketAddrV4>().is_ok()
+        || candidate.parse::<Ipv6Addr>().is_ok()
+        || candidate.parse::<SocketAddrV6>().is_ok()
+        || is_ipv6_with_zone(candidate)
+        || is_mac_addr(candidate)
 }
 
 /// Replaces words that look like UDIDs, ECIDs, serials or hashes with `#`.
@@ -198,7 +328,8 @@ fn scrub_words(token: &str, out: &mut String) {
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
         let digits = word.bytes().filter(u8::is_ascii_digit).count();
-        if digits >= 4 || (digits > 0 && word.len() >= 8) {
+        let hex_only = word.len() >= 8 && word.bytes().all(|b| b.is_ascii_hexdigit());
+        if digits >= 4 || (digits > 0 && word.len() >= 8) || hex_only {
             out.push('#');
         } else {
             out.push_str(word);

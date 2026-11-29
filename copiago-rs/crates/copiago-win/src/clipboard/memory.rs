@@ -2,7 +2,9 @@ use std::io;
 use std::ptr::NonNull;
 use std::slice;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows_sys::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, GlobalFree, HGLOBAL, SetLastError,
+};
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
@@ -75,19 +77,35 @@ impl LockedMemory {
     /// by the caller or the open clipboard until this guard is dropped.
     pub(super) unsafe fn new(handle: HGLOBAL) -> io::Result<Self> {
         let len = retry(|| {
-            // SAFETY: The caller guarantees the handle is live.
-            let size = unsafe { GlobalSize(handle) };
-            if size == 0 {
-                Err(io::Error::last_os_error())
-            } else if size > isize::MAX as usize {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid clipboard buffer size",
-                ))
-            } else {
-                Ok(size)
+            // SAFETY: The caller guarantees the handle is live. Clear the last
+            // error first so a valid 0-byte HGLOBAL is not treated as failure.
+            unsafe {
+                SetLastError(ERROR_SUCCESS);
+                let size = GlobalSize(handle);
+                if size == 0 {
+                    let error = GetLastError();
+                    if error == ERROR_SUCCESS {
+                        Ok(0)
+                    } else {
+                        Err(io::Error::from_raw_os_error(error as i32))
+                    }
+                } else if size > isize::MAX as usize {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid clipboard buffer size",
+                    ))
+                } else {
+                    Ok(size)
+                }
             }
         })?;
+        if len == 0 {
+            return Ok(Self {
+                handle,
+                pointer: NonNull::dangling(),
+                len: 0,
+            });
+        }
         let pointer = retry(|| {
             // SAFETY: The caller guarantees the handle is live.
             NonNull::new(unsafe { GlobalLock(handle) }.cast()).ok_or_else(io::Error::last_os_error)
@@ -107,7 +125,9 @@ impl LockedMemory {
 
 impl Drop for LockedMemory {
     fn drop(&mut self) {
-        // SAFETY: This guard holds a matching GlobalLock on the still-live handle.
-        unsafe { GlobalUnlock(self.handle) };
+        if self.len > 0 {
+            // SAFETY: This guard holds a matching GlobalLock on the still-live handle.
+            unsafe { GlobalUnlock(self.handle) };
+        }
     }
 }

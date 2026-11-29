@@ -212,6 +212,18 @@ fn wic_applies_tiff_orientation_to_both_formats() {
         .unwrap();
 }
 
+#[test]
+fn png_for_device_preserves_exif_orientation_and_empty_hglobal_reads_cleanly() {
+    let tiff = tiff_with_orientation(5);
+    let converted = image::png_for_device(tiff).unwrap();
+    assert_png_pixels(&converted, &[3, 2, 1, 255, 6, 5, 4, 255]);
+
+    let memory = OwnedMemory::from_bytes(&[]).unwrap();
+    // SAFETY: `memory` owns a live 0-byte HGLOBAL handle for the duration of the lock.
+    let locked = unsafe { LockedMemory::new(memory.handle()) }.unwrap();
+    assert!(locked.bytes().is_empty());
+}
+
 // Two opaque RGB pixels in one row. Orientation 5 transposes the row to a column.
 fn tiff_with_orientation(orientation: u32) -> Vec<u8> {
     const TAG_COUNT: u16 = 11;

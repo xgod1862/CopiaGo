@@ -141,42 +141,131 @@ impl Clipboard {
     }
 
     /// Reads data eligible for PC history or phone sync. The registered PNG
-    /// format takes precedence over bitmaps and text.
+    /// format takes precedence over bitmaps and text, falling back to lower-priority
+    /// formats if a higher-priority payload is malformed or unreadable.
     pub fn read(&self) -> Result<ClipboardCopy> {
-        let mut marked = false;
-        let data = OpenClipboardGuard::run(self.owner, |clipboard| {
-            if clipboard.available(self.formats.owner) {
-                return Ok(ReadData::Own);
-            }
-            marked = self.formats.marked(clipboard)?;
-            if clipboard.available(self.formats.png) {
-                return clipboard.with_data(self.formats.png, |data| {
-                    Ok(ReadData::Png(image::png_payload(data)?.to_vec()))
-                });
-            }
-            if let Some(format) = clipboard.bitmap_format()? {
-                return clipboard.with_data(format, |data| {
-                    Ok(ReadData::Bitmap(image::dib_as_bmp(data)?))
-                });
-            }
-            if clipboard.available(CF_UNICODETEXT.into()) {
-                return clipboard.with_data(CF_UNICODETEXT.into(), read_text);
-            }
-            Ok(ReadData::Empty)
-        })?;
+        let mut min_tier = ReadTier::Png;
+        let mut first_error: Option<ClipboardError> = None;
 
-        // Decode or encode after closing the clipboard.
-        let content = match data {
-            ReadData::Empty => ClipboardRead::Empty,
-            ReadData::Own => ClipboardRead::Own,
-            ReadData::Text(text) => ClipboardRead::Text(text),
-            ReadData::Png(png) => {
-                image::validate_png(&png)?;
-                ClipboardRead::Png(png)
+        loop {
+            let mut marked = false;
+            let mut candidate_error: Option<ClipboardError> = None;
+            let data = OpenClipboardGuard::run(self.owner, |clipboard| {
+                if clipboard.available(self.formats.owner) {
+                    return Ok(Some(ReadData::Own));
+                }
+                marked = self.formats.marked(clipboard);
+                self.read_candidate(clipboard, min_tier, &mut candidate_error)
+            })?;
+
+            let Some(data) = data else {
+                return match first_error.or(candidate_error) {
+                    Some(error) => Err(error),
+                    None => Ok(ClipboardCopy {
+                        content: ClipboardRead::Empty,
+                        marked,
+                    }),
+                };
+            };
+            if first_error.is_none() {
+                first_error = candidate_error;
             }
-            ReadData::Bitmap(bmp) => ClipboardRead::Png(image::bmp_to_png(&bmp)?),
-        };
-        Ok(ClipboardCopy { content, marked })
+
+            // Decode or encode after closing the clipboard.
+            match data {
+                ReadData::Own => {
+                    return Ok(ClipboardCopy {
+                        content: ClipboardRead::Own,
+                        marked: false,
+                    });
+                }
+                ReadData::Empty => {
+                    return Ok(ClipboardCopy {
+                        content: ClipboardRead::Empty,
+                        marked,
+                    });
+                }
+                ReadData::Text(text) => {
+                    return Ok(ClipboardCopy {
+                        content: ClipboardRead::Text(text),
+                        marked,
+                    });
+                }
+                ReadData::Png(png) => match image::validate_png(&png) {
+                    Ok(()) => {
+                        return Ok(ClipboardCopy {
+                            content: ClipboardRead::Png(png),
+                            marked,
+                        });
+                    }
+                    Err(ImageError::ImageTooLarge) => return Err(ImageError::ImageTooLarge.into()),
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| error.into());
+                        min_tier = ReadTier::Bitmap;
+                    }
+                },
+                ReadData::Bitmap(bmp) => match image::bmp_to_png(&bmp) {
+                    Ok(png) => {
+                        return Ok(ClipboardCopy {
+                            content: ClipboardRead::Png(png),
+                            marked,
+                        });
+                    }
+                    Err(ImageError::ImageTooLarge) => return Err(ImageError::ImageTooLarge.into()),
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| error.into());
+                        min_tier = ReadTier::Text;
+                    }
+                },
+            }
+        }
+    }
+
+    fn read_candidate(
+        &self,
+        clipboard: &OpenClipboardGuard,
+        min_tier: ReadTier,
+        first_error: &mut Option<ClipboardError>,
+    ) -> Result<Option<ReadData>> {
+        if min_tier <= ReadTier::Png && clipboard.available(self.formats.png) {
+            match clipboard.with_data(self.formats.png, |data| {
+                Ok(ReadData::Png(image::png_payload(data)?.to_vec()))
+            }) {
+                Ok(data) => return Ok(Some(data)),
+                Err(error @ ClipboardError::ImageTooLarge) => return Err(error),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if min_tier <= ReadTier::Bitmap {
+            match clipboard.bitmap_format() {
+                Ok(Some(format)) => {
+                    match clipboard.with_data(format, |data| {
+                        Ok(ReadData::Bitmap(image::dib_as_bmp(data)?))
+                    }) {
+                        Ok(data) => return Ok(Some(data)),
+                        Err(error @ ClipboardError::ImageTooLarge) => return Err(error),
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert_with(|| error.into());
+                }
+            }
+        }
+        if min_tier <= ReadTier::Text && clipboard.available(CF_UNICODETEXT.into()) {
+            match clipboard.with_data(CF_UNICODETEXT.into(), read_text) {
+                Ok(data) => return Ok(Some(data)),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn write_text(&self, text: &str) -> Result<()> {
@@ -271,19 +360,30 @@ impl Formats {
 
     /// Whether another app, typically a password manager, asked clipboard monitors,
     /// history or cloud sync to leave this copy alone.
-    fn marked(&self, clipboard: &OpenClipboardGuard) -> Result<bool> {
+    fn marked(&self, clipboard: &OpenClipboardGuard) -> bool {
         if clipboard.available(self.excluded) || clipboard.available(self.viewer_ignore) {
-            return Ok(true);
+            return true;
         }
         for flag in [self.history, self.cloud] {
             if clipboard.available(flag)
-                && clipboard.with_data(flag, |data| Ok(data.starts_with(&[0; 4])))?
+                // Treat unreadable privacy markers fail-safe as marked so reads still succeed
+                // without risking recording or syncing a password manager entry.
+                && clipboard
+                    .with_data(flag, |data| Ok(data.starts_with(&[0; 4])))
+                    .unwrap_or(true)
             {
-                return Ok(true);
+                return true;
             }
         }
-        Ok(false)
+        false
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadTier {
+    Png = 0,
+    Bitmap = 1,
+    Text = 2,
 }
 
 enum ReadData {
@@ -413,8 +513,9 @@ impl OpenClipboardGuard {
         })?;
         let mut clipboard = Self { needs_close: true };
         let result = operation(&clipboard);
+        // close_clipboard already retried across contention; do not retry again on drop.
+        clipboard.needs_close = false;
         let close = close_clipboard();
-        clipboard.needs_close = close.is_err();
         let value = result?;
         close?;
         Ok(value)

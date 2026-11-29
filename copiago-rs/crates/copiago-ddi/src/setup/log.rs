@@ -226,8 +226,7 @@ fn split_scrub_tokens(detail: &str) -> Vec<&str> {
                 break;
             }
             let opens_quote = matches!(c, '"' | '`')
-                || (c == '\''
-                    && matches!(prev, None | Some('=' | '(' | '[' | '{' | ',' | ':')));
+                || (c == '\'' && matches!(prev, None | Some('=' | '(' | '[' | '{' | ',' | ':')));
             if opens_quote {
                 active_quote = Some(c);
             }

@@ -311,7 +311,7 @@ impl<'ui> PopupHost<'ui> {
     }
 
     pub fn activate(&self) -> Result<()> {
-        if self.visible.is_some() {
+        if self.visible.is_some() && self.closing_until.is_none() {
             self.windows.show(true)?;
         }
         Ok(())
@@ -363,6 +363,7 @@ impl<'ui> PopupHost<'ui> {
             }
             DPI_CHANGED => {
                 if let Some((dpi, position)) = self.windows.take_dpi_change()
+                    && self.closing_until.is_none()
                     && let Some(visible) = self.visible.as_ref()
                 {
                     let bounds = visible.placement.bounds;

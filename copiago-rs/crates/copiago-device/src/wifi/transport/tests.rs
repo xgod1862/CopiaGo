@@ -116,33 +116,29 @@ async fn syn_advertises_an_mss_only_when_requested() {
 #[derive(Debug)]
 struct StallableTransport {
     inner: DuplexStream,
+    control: StallControl,
+}
+
+#[derive(Clone, Debug)]
+struct StallControl {
     stall_write: Arc<AtomicBool>,
     stall_entered: Arc<Notify>,
     write_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl StallableTransport {
-    fn new(
-        inner: DuplexStream,
-    ) -> (
-        Self,
-        Arc<AtomicBool>,
-        Arc<Notify>,
-        Arc<Mutex<Option<Waker>>>,
-    ) {
-        let stall_write = Arc::new(AtomicBool::new(false));
-        let stall_entered = Arc::new(Notify::new());
-        let write_waker = Arc::new(Mutex::new(None));
+    fn new(inner: DuplexStream) -> (Self, StallControl) {
+        let control = StallControl {
+            stall_write: Arc::new(AtomicBool::new(false)),
+            stall_entered: Arc::new(Notify::new()),
+            write_waker: Arc::new(Mutex::new(None)),
+        };
         (
             Self {
                 inner,
-                stall_write: Arc::clone(&stall_write),
-                stall_entered: Arc::clone(&stall_entered),
-                write_waker: Arc::clone(&write_waker),
+                control: control.clone(),
             },
-            stall_write,
-            stall_entered,
-            write_waker,
+            control,
         )
     }
 }
@@ -163,18 +159,18 @@ impl AsyncWrite for StallableTransport {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.stall_write.load(Ordering::Acquire) {
-            *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
-            self.stall_entered.notify_one();
+        if self.control.stall_write.load(Ordering::Acquire) {
+            *self.control.write_waker.lock().unwrap() = Some(cx.waker().clone());
+            self.control.stall_entered.notify_one();
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.stall_write.load(Ordering::Acquire) {
-            *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
-            self.stall_entered.notify_one();
+        if self.control.stall_write.load(Ordering::Acquire) {
+            *self.control.write_waker.lock().unwrap() = Some(cx.waker().clone());
+            self.control.stall_entered.notify_one();
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_flush(cx)
@@ -236,7 +232,7 @@ async fn send_ip6_tcp(
 #[tokio::test]
 async fn cancelled_write_buffer_flush_does_not_duplicate_bytes() {
     let (stream_end, mut peer) = duplex(65536);
-    let (transport, stall_write, stall_entered, write_waker) = StallableTransport::new(stream_end);
+    let (transport, control) = StallableTransport::new(stream_end);
     let mut adapter = Adapter::new(
         Box::new(transport),
         Ipv6Addr::LOCALHOST.into(),
@@ -270,14 +266,14 @@ async fn cancelled_write_buffer_flush_does_not_duplicate_bytes() {
     let mut stream = AdapterStream::connect(&mut adapter, 5000).await.unwrap();
     let (mut peer, host_port, expected_host_seq) = handshake.await.unwrap();
 
-    stall_write.store(true, Ordering::Release);
+    control.stall_write.store(true, Ordering::Release);
     tokio::select! {
         result = stream.psh(b"ABCD") => panic!("stalled write unexpectedly completed: {result:?}"),
-        _ = stall_entered.notified() => {}
+        _ = control.stall_entered.notified() => {}
     }
 
-    stall_write.store(false, Ordering::Release);
-    if let Some(waker) = write_waker.lock().unwrap().take() {
+    control.stall_write.store(false, Ordering::Release);
+    if let Some(waker) = control.write_waker.lock().unwrap().take() {
         waker.wake();
     }
     stream.psh(&[]).await.unwrap();

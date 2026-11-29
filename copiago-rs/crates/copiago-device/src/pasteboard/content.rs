@@ -11,7 +11,8 @@ use tokio::time::timeout;
 use crate::DeviceEvent;
 
 use super::{
-    MAX_ALTERNATE_IMAGE_BYTES, PasteboardBackend, PasteboardError, PullPolicy, file_offer, pull,
+    MAX_ALTERNATE_IMAGE_BYTES, PasteboardBackend, PasteboardError, PullPolicy, PullReply,
+    file_offer, pull,
 };
 
 pub(super) const INLINE_TEXT: [&str; 3] =
@@ -453,13 +454,16 @@ pub(super) async fn read_clip(
         return match pull(backend, PullPolicy::Threshold(DESCRIPTION_BYTES)).await {
             // Remember the listing's ID so the next poll can discover the
             // newer change and fetch its own description.
-            Ok(described) if listing.has_different_change(&described) => Ok(listing.skip()),
-            Ok(described) => {
+            Ok(PullReply::Snapshot(described)) if listing.has_different_change(&described) => {
+                Ok(listing.skip())
+            }
+            Ok(PullReply::Snapshot(described)) => {
                 let mut listing = listing;
                 let offer = file_offer::describe(described, uti, listing.change.take(), language);
                 listing.change.clone_from(&offer.change);
                 Ok(listing.into_update(Some(Clip::File(offer))))
             }
+            Ok(PullReply::TooLarge) => Ok(listing.read_failed("file description too large", false)),
             Err(PasteboardError::RequestTimeout) => Ok(listing.timed_out()),
             Err(error) => Err(error),
         };
@@ -470,10 +474,18 @@ pub(super) async fn read_clip(
     }
 
     let mut secondary = match pull(backend, PullPolicy::PromiseSecondary).await {
-        Ok(snapshot) => snapshot,
+        Ok(PullReply::Snapshot(snapshot)) => snapshot,
+        Ok(PullReply::TooLarge) => {
+            return Ok(listing.read_failed("pull secondary too large", false));
+        }
         Err(PasteboardError::RequestTimeout) => return Ok(listing.timed_out()),
         Err(error) => return Err(error),
     };
+    if file_offer::content_type(&secondary).is_some() {
+        // The phone switched to a Files copy between AllPromised and PromiseSecondary;
+        // skip so the next poll handles it via Threshold(DESCRIPTION_BYTES).
+        return Ok(listing.skip());
+    }
     if let Some((index, mut image)) = secondary.take_image() {
         if matches!(&image, Clip::Image { uti, .. } if uti == HEIC_UTI)
             && let Some(change) = secondary.change.as_ref()
@@ -489,11 +501,18 @@ pub(super) async fn read_clip(
     // fails, keep the previous Windows clipboard even if text was inline.
     if secondary.declares_image() {
         return match pull(backend, PullPolicy::AllResolved).await {
-            Ok(mut resolved) => match resolved.take_image() {
+            Ok(PullReply::Snapshot(resolved))
+                if secondary.has_different_change(&resolved)
+                    || file_offer::content_type(&resolved).is_some() =>
+            {
+                Ok(secondary.skip())
+            }
+            Ok(PullReply::Snapshot(mut resolved)) => match resolved.take_image() {
                 Some((_, image)) => Ok(resolved.into_update(Some(image))),
                 // Declared as an image but no bytes: not an unsupported format.
                 None => Ok(resolved.read_failed("image unavailable", false)),
             },
+            Ok(PullReply::TooLarge) => Ok(secondary.read_failed("pull resolved too large", false)),
             Err(PasteboardError::RequestTimeout) => Ok(secondary.timed_out()),
             Err(error) => Err(error),
         };

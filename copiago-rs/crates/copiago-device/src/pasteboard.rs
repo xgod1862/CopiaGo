@@ -85,13 +85,18 @@ enum PullPolicy {
     Threshold(i64),
 }
 
+enum PullReply {
+    Snapshot(Snapshot),
+    TooLarge,
+}
+
 trait PasteboardBackend {
     /// Another handle to the same pasteboard whose requests may run concurrently
     /// with this one's. Reading, writing and file downloads each use their own.
     fn fork(&self) -> Self
     where
         Self: Sized;
-    async fn pull(&mut self, policy: PullPolicy) -> Result<Snapshot, PasteboardError>;
+    async fn pull(&mut self, policy: PullPolicy) -> Result<PullReply, PasteboardError>;
     async fn alternate_listing(&mut self) -> Result<Snapshot, PasteboardError>;
     async fn resolve_alternate(
         &mut self,
@@ -173,7 +178,7 @@ impl PasteboardState {
 async fn pull(
     backend: &mut impl PasteboardBackend,
     policy: PullPolicy,
-) -> Result<Snapshot, PasteboardError> {
+) -> Result<PullReply, PasteboardError> {
     let deadline = match policy {
         PullPolicy::AllPromised => METADATA_TIMEOUT,
         PullPolicy::PromiseSecondary => Duration::from_secs(15),
@@ -182,6 +187,16 @@ async fn pull(
     timeout(deadline, backend.pull(policy))
         .await
         .map_err(|_| PasteboardError::RequestTimeout)?
+}
+
+async fn pull_snapshot(
+    backend: &mut impl PasteboardBackend,
+    policy: PullPolicy,
+) -> Result<Snapshot, PasteboardError> {
+    match pull(backend, policy).await? {
+        PullReply::Snapshot(snapshot) => Ok(snapshot),
+        PullReply::TooLarge => Err(PasteboardError::RequestFailed),
+    }
 }
 
 async fn watch(
@@ -223,7 +238,9 @@ async fn watch_updates(
     mut next_command: impl AsyncFnMut() -> Option<DeviceCommand>,
     mut emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
-    let initial = pull(backend, PullPolicy::AllPromised).await?.change;
+    let initial = pull_snapshot(backend, PullPolicy::AllPromised)
+        .await?
+        .change;
     copiago_core::diagnostic::event(format_args!("monitor_ready"));
     let mut stale = state.reconnect(initial);
     if stale {
@@ -431,8 +448,10 @@ async fn read_lane<B: PasteboardBackend>(
     language: &impl Fn() -> Language,
 ) -> (B, ReadOutcome) {
     let outcome = match job {
-        ReadJob::Poll => ReadOutcome::Polled(pull(&mut lane, PullPolicy::AllPromised).await),
-        ReadJob::Changed(last) => match pull(&mut lane, PullPolicy::AllPromised).await {
+        ReadJob::Poll => {
+            ReadOutcome::Polled(pull_snapshot(&mut lane, PullPolicy::AllPromised).await)
+        }
+        ReadJob::Changed(last) => match pull_snapshot(&mut lane, PullPolicy::AllPromised).await {
             Err(PasteboardError::RequestTimeout) => ReadOutcome::ListingTimedOut,
             Err(error) => ReadOutcome::Read(Err(error)),
             Ok(listing) if already_seen(listing.change.as_ref(), last.as_ref()) => {

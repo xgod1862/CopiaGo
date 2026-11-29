@@ -87,6 +87,61 @@ enum HandleMessage {
     Die,
 }
 
+type ConnectResult = Result<
+    (
+        u16,
+        mpsc::UnboundedReceiver<Result<Vec<u8>, std::io::Error>>,
+    ),
+    std::io::Error,
+>;
+
+/// Finish or reap in-flight `ConnectToPort` requests without blocking the adapter loop.
+async fn deliver_connects(
+    adapter: &mut crate::adapter::Adapter,
+    handles: &mut HashMap<u16, mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>>,
+    pending_connects: &mut HashMap<u16, oneshot::Sender<ConnectResult>>,
+) {
+    let ports: Vec<u16> = pending_connects.keys().copied().collect();
+    for hp in ports {
+        let abandoned = pending_connects
+            .get(&hp)
+            .is_some_and(oneshot::Sender::is_closed);
+        if abandoned {
+            pending_connects.remove(&hp);
+            if matches!(adapter.get_status(hp), Ok(ConnectionStatus::Connected)) {
+                let _ = adapter.close(hp).await;
+            } else {
+                adapter.discard(hp);
+            }
+            continue;
+        }
+        match adapter.get_status(hp) {
+            Ok(ConnectionStatus::WaitingForSyn) => {}
+            Ok(ConnectionStatus::Connected) => {
+                if let Some(res) = pending_connects.remove(&hp) {
+                    let (ptx, prx) = mpsc::unbounded_channel();
+                    if res.send(Ok((hp, prx))).is_ok() {
+                        handles.insert(hp, ptx);
+                    } else {
+                        let _ = adapter.close(hp).await;
+                    }
+                }
+            }
+            Ok(ConnectionStatus::Error(kind)) => {
+                adapter.discard(hp);
+                if let Some(res) = pending_connects.remove(&hp) {
+                    let _ = res.send(Err(std::io::Error::new(kind, "failed to connect")));
+                }
+            }
+            Err(e) => {
+                if let Some(res) = pending_connects.remove(&hp) {
+                    let _ = res.send(Err(e));
+                }
+            }
+        }
+    }
+}
+
 /// Push newly received bytes to each connection's channel, and close the ones
 /// that died, passing any error other than a clean EOF on to the reader.
 async fn deliver(
@@ -150,6 +205,7 @@ impl AdapterHandle {
         crate::spawn(async move {
             let mut handles: HashMap<u16, mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>> =
                 HashMap::new();
+            let mut pending_connects: HashMap<u16, oneshot::Sender<ConnectResult>> = HashMap::new();
             let mut udp_handles: HashMap<u16, mpsc::UnboundedSender<UdpDatagram>> = HashMap::new();
 
             loop {
@@ -161,15 +217,16 @@ impl AdapterHandle {
                         match msg {
                             Some(m) => match m {
                                 HandleMessage::ConnectToPort { target, res } => {
-                                    let connect_response = match adapter.connect(target).await {
-                                        Ok(c) => {
-                                            let (ptx, prx) = mpsc::unbounded_channel();
-                                            handles.insert(c, ptx);
-                                            Ok((c, prx))
+                                    if !res.is_closed() {
+                                        match adapter.start_connect(target).await {
+                                            Ok(hp) => {
+                                                pending_connects.insert(hp, res);
+                                            }
+                                            Err(e) => {
+                                                let _ = res.send(Err(e));
+                                            }
                                         }
-                                        Err(e) => Err(e),
-                                    };
-                                    res.send(connect_response).ok();
+                                    }
                                 }
                                 HandleMessage::Close { host_port } => {
                                     handles.remove(&host_port);
@@ -227,7 +284,11 @@ impl AdapterHandle {
 
                     r = adapter.process_tcp_packet() => {
                         if let Err(e) = r {
-                            // propagate error to all streams; close them
+                            // propagate error to all streams and pending connects; close them
+                            for (hp, res) in pending_connects.drain() {
+                                let _ = res.send(Err(e.kind().into()));
+                                adapter.discard(hp);
+                            }
                             for (hp, tx) in handles.drain() {
                                 let _ = tx.send(Err(e.kind().into())); // or clone/convert
                                 let _ = adapter.close(hp).await;
@@ -254,6 +315,7 @@ impl AdapterHandle {
                     }
                 }
 
+                deliver_connects(&mut adapter, &mut handles, &mut pending_connects).await;
                 deliver(&mut adapter, &mut handles).await;
             }
         });

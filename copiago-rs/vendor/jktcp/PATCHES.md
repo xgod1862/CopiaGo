@@ -11,6 +11,11 @@ Unmodified crates.io `jktcp` 0.1.8 (MIT, Jackson Coxson) except:
   pushes into `outbox` before awaiting `flush_outbox()`, so cancelling a flush mid-write
   previously left those bytes in `write_buffer` and sent them a second time under a
   newer sequence number.
+- `AdapterHandle` drives `ConnectToPort` non-blockingly via `Adapter::start_connect` /
+  `check_pending_connects` / `deliver_connects`, so a slow or stalled handshake no
+  longer freezes all other open streams on the tunnel for up to 10 s, and timed-out or
+  cancelled `AdapterHandle::connect` calls clean up or close the stream instead of
+  leaking it. `allocate_host_port` also skips ephemeral port `0`.
 
 CopiaGo opts in for the USB tunnel only (MTU minus 60 bytes). On 2026-11-28, 100 MiB
 over USB took 2.94–3.10 s with it and 3.29–3.44 s with 1.3.1. Over the Wi-Fi tunnel

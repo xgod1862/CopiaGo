@@ -17,7 +17,7 @@ use tracing::{Dispatch, instrument::WithSubscriber};
 use crate::FileProgress;
 
 use super::{
-    METADATA_TIMEOUT, PullPolicy,
+    MAX_ALTERNATE_IMAGE_BYTES, METADATA_TIMEOUT, PullPolicy,
     content::{DESCRIPTION_BYTES, Snapshot},
     file_offer,
     rsd::{GENERAL_PASTEBOARD, pull_request},
@@ -32,6 +32,7 @@ use reply::{Destination, FileOutput};
 
 const MIB: u64 = 1024 * 1024;
 const MAX_METADATA_BODY: u64 = 2 * MIB;
+const MAX_CONTENT_BODY: u64 = MAX_ALTERNATE_IMAGE_BYTES as u64 + MAX_METADATA_BODY;
 
 /// Pasteboard request used to fetch the file bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +264,26 @@ async fn resolve_image_on_stream(
     Ok(bytes)
 }
 
+pub(super) async fn pull_policy(
+    adapter: &mut AdapterHandle,
+    port: u16,
+    policy: PullPolicy,
+) -> Result<Snapshot, FileTransferError> {
+    let max_body = match policy {
+        PullPolicy::AllPromised | PullPolicy::Threshold(_) => MAX_METADATA_BODY,
+        PullPolicy::PromiseSecondary | PullPolicy::AllResolved => MAX_CONTENT_BODY,
+    };
+    async {
+        let mut stream = adapter
+            .connect(port)
+            .await
+            .map_err(|_| FileTransferError::Request)?;
+        pull_on_stream(&mut stream, policy, max_body).await
+    }
+    .with_subscriber(Dispatch::none())
+    .await
+}
+
 async fn small_pull(
     adapter: &mut AdapterHandle,
     port: u16,
@@ -274,34 +295,41 @@ async fn small_pull(
             .connect(port)
             .await
             .map_err(|_| FileTransferError::Request)?;
-        send(&mut stream, pull_request(policy)).await?;
-        let mut frames = ReplyFrames::new(&mut stream);
-        loop {
-            let size = frames.wrapper_size(MAX_METADATA_BODY).await?;
-            if size == 0 {
-                continue;
-            }
-            let mut body = vec![0; size as usize];
-            // Decode the small XPC body with idevice, keeping the same plist
-            // representation and change-ID handling as the normal watcher.
-            frames.read(&mut body).await?;
-            let value = reply::decode_small(&body)?;
-            let fields = value
-                .as_dictionary()
-                .ok_or(FileTransferError::InvalidReply)?;
-            if fields.is_empty() {
-                continue;
-            }
-            if fields.get("command").and_then(XPCObject::as_string) != Some("PULL_REPLY") {
-                return Err(FileTransferError::InvalidReply);
-            }
-            return Snapshot::from_reply(value.to_plist())
-                .map_err(|_| FileTransferError::InvalidReply);
-        }
+        pull_on_stream(&mut stream, policy, MAX_METADATA_BODY).await
     })
     .with_subscriber(Dispatch::none())
     .await
     .map_err(|_| FileTransferError::TimedOut)?
+}
+
+async fn pull_on_stream(
+    stream: &mut impl ReadWrite,
+    policy: PullPolicy,
+    max_body: u64,
+) -> Result<Snapshot, FileTransferError> {
+    send(stream, pull_request(policy)).await?;
+    let mut frames = ReplyFrames::new(stream);
+    loop {
+        let size = frames.wrapper_size(max_body).await?;
+        if size == 0 {
+            continue;
+        }
+        let mut body = vec![0; size as usize];
+        // Decode the XPC body with idevice after checking the outer length,
+        // keeping the same plist representation and change-ID handling.
+        frames.read(&mut body).await?;
+        let value = reply::decode_small(&body)?;
+        let fields = value
+            .as_dictionary()
+            .ok_or(FileTransferError::InvalidReply)?;
+        if fields.is_empty() {
+            continue;
+        }
+        if fields.get("command").and_then(XPCObject::as_string) != Some("PULL_REPLY") {
+            return Err(FileTransferError::InvalidReply);
+        }
+        return Snapshot::from_reply(value.to_plist()).map_err(|_| FileTransferError::InvalidReply);
+    }
 }
 
 fn transfer_timeout(expected: Option<u64>) -> Duration {

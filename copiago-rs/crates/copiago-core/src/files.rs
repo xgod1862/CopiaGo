@@ -107,19 +107,67 @@ pub fn restore_received(data_dir: &Path, name: &str, bytes: &[u8]) -> io::Result
     staged.sync(bytes.len() as u64)?.publish()
 }
 
-/// Preserves the original suffix, substituting the file type's extension when missing.
-pub fn safe_name(name: &str, fallback_extension: &str) -> Option<String> {
-    let cleaned = name.replace(
+fn sanitize_filename_chars(raw: &str) -> String {
+    raw.replace(
         |character: char| character <= '\u{1f}' || "<>:\"/\\|?*".contains(character),
         "_",
-    );
+    )
+}
+
+fn take_bounded_utf16(
+    chars: impl Iterator<Item = char>,
+    max_chars: usize,
+    max_utf16: usize,
+) -> String {
+    let mut out = String::new();
+    let mut char_count = 0;
+    let mut utf16_count = 0;
+    for character in chars {
+        let units = character.len_utf16();
+        if char_count >= max_chars || utf16_count + units > max_utf16 {
+            break;
+        }
+        out.push(character);
+        char_count += 1;
+        utf16_count += units;
+    }
+    out
+}
+
+/// Preserves the original suffix, substituting the file type's extension when missing.
+pub fn safe_name(name: &str, fallback_extension: &str) -> Option<String> {
+    const MAX_EXT_UTF16: usize = 32;
+    const MAX_STEM_CHARS: usize = 120;
+    const MAX_NAME_UTF16: usize = 255;
+
+    let cleaned = sanitize_filename_chars(name);
     let cleaned = cleaned.trim_matches([' ', '.']);
-    let (stem, extension) = cleaned
-        .rsplit_once('.')
-        .unwrap_or((cleaned, fallback_extension));
+    let (stem, raw_ext) = cleaned.rsplit_once('.').unwrap_or((cleaned, ""));
     if stem.is_empty() {
         return None;
     }
+
+    let cleaned_fallback = sanitize_filename_chars(fallback_extension);
+    let fallback = take_bounded_utf16(
+        cleaned_fallback.trim_matches([' ', '.']).chars(),
+        MAX_EXT_UTF16,
+        MAX_EXT_UTF16,
+    );
+    let fallback = fallback.trim_end_matches([' ', '.']);
+    let fallback = if fallback.is_empty() { "bin" } else { fallback };
+
+    let bounded_ext = take_bounded_utf16(
+        raw_ext.trim_matches([' ', '.']).chars(),
+        MAX_EXT_UTF16,
+        MAX_EXT_UTF16,
+    );
+    let trimmed_ext = bounded_ext.trim_end_matches([' ', '.']);
+    let extension = if trimmed_ext.is_empty() {
+        fallback
+    } else {
+        trimmed_ext
+    };
+
     // The component before the first dot is also checked for DOS device names.
     let device = stem
         .split('.')
@@ -138,12 +186,17 @@ pub fn safe_name(name: &str, fallback_extension: &str) -> Option<String> {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
         });
-    let stem: String = reserved
-        .then_some('_')
-        .into_iter()
-        .chain(stem.chars())
-        .take(120)
-        .collect();
+    let max_stem_utf16 = MAX_NAME_UTF16
+        .saturating_sub(1)
+        .saturating_sub(extension.encode_utf16().count());
+    let stem = take_bounded_utf16(
+        reserved.then_some('_').into_iter().chain(stem.chars()),
+        MAX_STEM_CHARS,
+        max_stem_utf16,
+    );
+    if stem.is_empty() {
+        return None;
+    }
     Some(format!("{stem}.{extension}"))
 }
 

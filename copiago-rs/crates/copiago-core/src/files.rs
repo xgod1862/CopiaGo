@@ -107,11 +107,49 @@ pub fn restore_received(data_dir: &Path, name: &str, bytes: &[u8]) -> io::Result
     staged.sync(bytes.len() as u64)?.publish()
 }
 
+fn is_invalid_filename_char(character: char) -> bool {
+    character <= '\u{1f}' || "<>:\"/\\|?*".contains(character)
+}
+
 fn sanitize_filename_chars(raw: &str) -> String {
-    raw.replace(
-        |character: char| character <= '\u{1f}' || "<>:\"/\\|?*".contains(character),
-        "_",
-    )
+    raw.replace(is_invalid_filename_char, "_")
+}
+
+fn is_reserved_dos_name(stem: &str) -> bool {
+    let Some(device) = stem.split('.').next() else {
+        return false;
+    };
+    let device = device.trim_end_matches(' ').to_ascii_uppercase();
+    matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || device
+        .strip_prefix("COM")
+        .or_else(|| device.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+/// Validates an already-stored received filename without applying the truncation
+/// rules used when generating new names (so pre-upgrade files with longer suffixes remain readable).
+fn is_valid_received_name(name: &str) -> bool {
+    const MAX_NAME_UTF16: usize = 255;
+
+    if name.is_empty()
+        || name.encode_utf16().count() > MAX_NAME_UTF16
+        || name.chars().any(is_invalid_filename_char)
+        || name.trim_matches([' ', '.']) != name
+    {
+        return false;
+    }
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && !extension.is_empty() && !is_reserved_dos_name(stem)
 }
 
 fn take_bounded_utf16(
@@ -167,23 +205,7 @@ pub fn safe_name(name: &str, fallback_extension: &str) -> Option<String> {
     };
 
     // The component before the first dot is also checked for DOS device names.
-    let device = stem
-        .split('.')
-        .next()?
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let reserved = matches!(
-        device.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || device
-        .strip_prefix("COM")
-        .or_else(|| device.strip_prefix("LPT"))
-        .is_some_and(|number| {
-            matches!(
-                number,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        });
+    let reserved = is_reserved_dos_name(stem);
     let max_stem_utf16 = MAX_NAME_UTF16
         .saturating_sub(1)
         .saturating_sub(extension.encode_utf16().count());
@@ -393,7 +415,7 @@ fn received_path(data_dir: &Path, location: &str) -> io::Result<(PathBuf, PathBu
         && !title.starts_with('.')
         && !title.contains(['/', '\\', ':'])
         && !title.starts_with(STAGING_PREFIX);
-    if !plain_title || safe_name(name, "bin").as_deref() != Some(name) {
+    if !plain_title || !is_valid_received_name(name) {
         return Err(invalid());
     }
     let root = path::absolute(data_dir)?.join(RECEIVED);

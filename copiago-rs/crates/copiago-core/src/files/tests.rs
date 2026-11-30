@@ -242,3 +242,42 @@ fn publish_accounts_for_incoming_file_size_in_retention_budget() {
     assert!(second.exists());
     assert!(third.exists());
 }
+
+#[test]
+fn existing_received_files_with_long_suffix_or_stem_remain_readable() {
+    let root = TestDir::new();
+    let received_dir = root.path().join(RECEIVED);
+
+    let legacy_long_ext = format!("report.{}", "e".repeat(33));
+    let legacy_long_stem = format!("{}.bin", "a".repeat(130));
+
+    for (idx, name) in [&legacy_long_ext, &legacy_long_stem]
+        .into_iter()
+        .enumerate()
+    {
+        let title = format!("20260101-120000-1-{idx}");
+        let dir = received_dir.join(&title);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join(name);
+        fs::write(&file_path, b"legacy-payload").unwrap();
+
+        let location = format!("{title}/{name}");
+        assert!(received_exists(root.path(), &location), "{location}");
+        let reopened = open_received(root.path(), &location).unwrap();
+        assert_eq!(reopened.path(), file_path.as_path());
+        assert_eq!(reopened.bytes(), b"legacy-payload".len() as u64);
+    }
+
+    let too_long_utf16 = format!("report.{}.bin", "a".repeat(250));
+    for invalid in [
+        "20260101-120000-1-0/NUL.tar.gz".to_owned(),
+        "20260101-120000-1-0/noext".to_owned(),
+        "20260101-120000-1-0/file.pdf. ".to_owned(),
+        format!("20260101-120000-1-0/{too_long_utf16}"),
+        "20260101-120000-1-0/../secret.bin".to_owned(),
+    ] {
+        assert!(!is_valid_received_name(invalid.split_once('/').unwrap().1));
+        assert!(!received_exists(root.path(), &invalid), "{invalid}");
+        assert!(open_received(root.path(), &invalid).is_err(), "{invalid}");
+    }
+}

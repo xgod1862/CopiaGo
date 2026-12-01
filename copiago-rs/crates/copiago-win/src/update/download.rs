@@ -58,7 +58,8 @@ pub struct UpdateDownload {
 }
 
 impl UpdateDownload {
-    /// Downloads to `destination` through a sibling `.part` file. The worker invokes `wake`
+    /// Downloads to `destination` through a sibling `.part` file unique to this job. The
+    /// worker invokes `wake`
     /// at most every 200 ms while bytes arrive and once on completion; it should post a
     /// message and return promptly.
     pub fn start(
@@ -164,15 +165,27 @@ fn run(
     stall_timeout: Duration,
     wake: &dyn Fn(),
 ) -> Result<(), DownloadError> {
-    let mut part = OsString::from(target.destination.as_os_str());
-    part.push(".part");
-    let part = PathBuf::from(part);
+    let part = part_path(target.destination);
     let outcome = transfer(&target, &part, received, cancel, stall_timeout, wake)
         .and_then(|()| fs::rename(&part, target.destination).map_err(|_| DownloadError::Storage));
     if outcome.is_err() {
         let _ = fs::remove_file(&part);
     }
     outcome
+}
+
+/// A temporary name of its own for each job. Dropping a job does not wait for its worker, so
+/// a retry right after a cancel can overlap with the old worker's cleanup; separate files keep
+/// that cleanup from deleting or interleaving with the new download.
+fn part_path(destination: &Path) -> PathBuf {
+    static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
+    let mut part = OsString::from(destination.as_os_str());
+    part.push(format!(
+        ".{}-{}.part",
+        std::process::id(),
+        NEXT_JOB.fetch_add(1, Ordering::Relaxed)
+    ));
+    PathBuf::from(part)
 }
 
 fn transfer(

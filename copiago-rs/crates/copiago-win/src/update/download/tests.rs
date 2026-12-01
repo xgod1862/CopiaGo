@@ -88,8 +88,32 @@ fn download(
     }
 }
 
-fn part(destination: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.part", destination.display()))
+fn no_part_files(dir: &TempDir) -> bool {
+    !fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+}
+
+#[test]
+fn retry_right_after_cancel_uses_its_own_temporary_file() {
+    let dir = TempDir::new();
+    let destination = dir.0.join("CopiaGo-Setup-2.0.0-x64.exe");
+    // The canceled job holds a connection that never finishes its body.
+    let (stalled, hold) = serve("200 OK", b"part".to_vec(), 100);
+    let canceled =
+        UpdateDownload::start_from(stalled, 100, [0; 32], destination.clone(), || {}, TEST_WAIT)
+            .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    drop(canceled);
+    let body = vec![3u8; 200 * 1024];
+    let (url, _serving) = serve("200 OK", body.clone(), body.len());
+    download(url, body.len() as u64, digest(&body), &destination).unwrap();
+    drop(hold);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(fs::read(&destination).unwrap(), body);
+    assert!(no_part_files(&dir));
+    assert_ne!(part_path(&destination), part_path(&destination));
 }
 
 #[test]
@@ -101,7 +125,7 @@ fn verified_download_replaces_the_destination_and_leaves_no_part_file() {
     let (url, _hold) = serve("200 OK", body.clone(), body.len());
     download(url, body.len() as u64, digest(&body), &destination).unwrap();
     assert_eq!(fs::read(&destination).unwrap(), body);
-    assert!(!part(&destination).exists());
+    assert!(no_part_files(&dir));
 }
 
 #[test]
@@ -148,7 +172,7 @@ fn rejects_wrong_digest_short_long_and_failed_responses() {
         let (url, _hold) = serve(status, served, length);
         assert_eq!(download(url, size, sha256, &destination), Err(expected));
         assert!(!destination.exists(), "{status} {expected:?}");
-        assert!(!part(&destination).exists(), "{status} {expected:?}");
+        assert!(no_part_files(&dir), "{status} {expected:?}");
     }
 }
 
@@ -163,7 +187,7 @@ fn stalled_download_fails_and_dropping_cancels_without_waking() {
         Err(DownloadError::Network)
     );
     drop(hold);
-    assert!(!part(&destination).exists());
+    assert!(no_part_files(&dir));
 
     let (url, hold) = serve("200 OK", b"part".to_vec(), 100);
     let job = UpdateDownload::start_from(

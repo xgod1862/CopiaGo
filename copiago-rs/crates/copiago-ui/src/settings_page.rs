@@ -14,7 +14,9 @@ use copiago_core::{
     settings::{FILE_ASK_MB_CHOICES, PULL_TYPES, PUSH_TYPES, Settings, SettingsChange, SyncKind},
 };
 
+mod update;
 mod view;
+pub use update::{UpdatePackage, UpdateStage, UpdateState, format_size};
 pub use view::{ControlInfo, ControlRole, SettingsLayout, SettingsScreen, SettingsView};
 
 const FORGET_WINDOW: Duration = Duration::from_secs(3);
@@ -66,7 +68,19 @@ pub enum SettingsAction {
     InstallDriver,
     OpenAppleDevicesStore,
     FinishPairing,
+    /// Open the release page in the browser.
     OpenUpdate,
+    /// Start downloading the package, or retry after a failure.
+    DownloadUpdate,
+    /// Cancel the download or the install confirmation.
+    CancelUpdate,
+    /// Ask to confirm that CopiaGo may close for the installer.
+    InstallUpdate,
+    ConfirmInstall,
+    /// Show the saved portable ZIP in File Explorer.
+    RevealUpdate,
+    /// Exit so the portable files can be replaced.
+    QuitForUpdate,
     /// Copy a diagnostic report to the clipboard without syncing it to the iPhone.
     CopyDiagnostics,
     /// Copy the report and open a prefilled GitHub issue form.
@@ -93,6 +107,12 @@ pub enum SettingsEffect {
     ShowHistory,
     ShowPairingGuide,
     OpenUpdate,
+    DownloadUpdate,
+    CancelUpdate,
+    InstallUpdate,
+    ConfirmInstall,
+    RevealUpdate,
+    QuitForUpdate,
     CopyDiagnostics,
     ReportIssue,
     ShowSettings,
@@ -244,7 +264,7 @@ pub struct SettingsState {
     data_dir: PathBuf,
     settings: Settings,
     version: String,
-    available_version: Option<String>,
+    update: Option<UpdateState>,
     connection: ConnectionState,
     startup: StartupState,
     retry_hint: Option<Message>,
@@ -264,7 +284,7 @@ impl SettingsState {
             settings: Settings::load(&data_dir),
             data_dir,
             version: version.into(),
-            available_version: None,
+            update: None,
             connection: ConnectionState::default(),
             startup: StartupState::default(),
             retry_hint: None,
@@ -285,7 +305,7 @@ impl SettingsState {
     pub fn reload(&mut self) {
         self.settings = Settings::load(&self.data_dir);
         if !self.settings.update_check {
-            self.available_version = None;
+            self.update = None;
         }
     }
 
@@ -324,12 +344,16 @@ impl SettingsState {
     }
 
     pub fn available_version(&self) -> Option<&str> {
-        self.available_version.as_deref()
+        self.update.as_ref().map(|update| update.version.as_str())
     }
 
-    pub fn set_available_version(&mut self, version: Option<String>) {
-        // A result from a cancelled check must not bring the update link back.
-        self.available_version = version.filter(|_| self.settings.update_check);
+    pub fn update(&self) -> Option<&UpdateState> {
+        self.update.as_ref()
+    }
+
+    pub fn set_update(&mut self, update: Option<UpdateState>) {
+        // A result from a cancelled check must not bring the update card back.
+        self.update = update.filter(|_| self.settings.update_check);
     }
 
     pub fn notice(&self) -> Option<&Message> {
@@ -507,7 +531,16 @@ impl SettingsState {
                     | DriverState::UsbDriver
             ),
             SettingsAction::FinishPairing => self.connection.pairing_complete(),
-            SettingsAction::OpenUpdate => self.available_version.is_some(),
+            SettingsAction::OpenUpdate => self.update.is_some(),
+            SettingsAction::DownloadUpdate
+            | SettingsAction::CancelUpdate
+            | SettingsAction::InstallUpdate
+            | SettingsAction::ConfirmInstall
+            | SettingsAction::RevealUpdate
+            | SettingsAction::QuitForUpdate => self
+                .update
+                .as_ref()
+                .is_some_and(|update| update_allows(update, action)),
             _ => true,
         }
     }
@@ -604,6 +637,12 @@ impl SettingsState {
                 SettingsEffect::ShowHistory
             }
             SettingsAction::OpenUpdate => SettingsEffect::OpenUpdate,
+            SettingsAction::DownloadUpdate => SettingsEffect::DownloadUpdate,
+            SettingsAction::CancelUpdate => SettingsEffect::CancelUpdate,
+            SettingsAction::InstallUpdate => SettingsEffect::InstallUpdate,
+            SettingsAction::ConfirmInstall => SettingsEffect::ConfirmInstall,
+            SettingsAction::RevealUpdate => SettingsEffect::RevealUpdate,
+            SettingsAction::QuitForUpdate => SettingsEffect::QuitForUpdate,
             SettingsAction::CopyDiagnostics => SettingsEffect::CopyDiagnostics,
             SettingsAction::ReportIssue => SettingsEffect::ReportIssue,
             SettingsAction::OpenSettings => {
@@ -638,7 +677,7 @@ impl SettingsState {
             Ok(settings) => {
                 self.settings = settings;
                 if !self.settings.update_check {
-                    self.available_version = None;
+                    self.update = None;
                 }
                 Some(SettingsEffect::SettingChanged(change))
             }
@@ -653,6 +692,26 @@ impl SettingsState {
                 None
             }
         }
+    }
+}
+
+/// The update card offers each action only in the stages where it does something.
+fn update_allows(update: &UpdateState, action: SettingsAction) -> bool {
+    match (&update.stage, action) {
+        (UpdateStage::Available | UpdateStage::Failed(_), SettingsAction::DownloadUpdate) => {
+            update.package != UpdatePackage::Page
+        }
+        (
+            UpdateStage::Downloading { .. } | UpdateStage::Confirming,
+            SettingsAction::CancelUpdate,
+        )
+        | (UpdateStage::Ready, SettingsAction::InstallUpdate)
+        | (UpdateStage::Confirming, SettingsAction::ConfirmInstall)
+        | (
+            UpdateStage::Saved { .. },
+            SettingsAction::RevealUpdate | SettingsAction::QuitForUpdate,
+        ) => true,
+        _ => false,
     }
 }
 

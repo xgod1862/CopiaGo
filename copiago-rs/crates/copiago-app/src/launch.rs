@@ -35,11 +35,16 @@ impl Launch {
         }))
     }
 
-    pub fn data_dir(&self, headless: bool) -> io::Result<PathBuf> {
-        let portable = env::current_exe()
+    /// A portable copy has a `portable-data` marker file next to the executable.
+    pub fn portable() -> bool {
+        env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join("portable-data")))
-            .is_some_and(|marker| marker.is_file());
+            .is_some_and(|marker| marker.is_file())
+    }
+
+    pub fn data_dir(&self, headless: bool) -> io::Result<PathBuf> {
+        let portable = Self::portable();
         let mode = if portable || (!headless && !cfg!(debug_assertions)) {
             RunMode::Packaged
         } else {

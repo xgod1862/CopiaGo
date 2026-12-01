@@ -7,6 +7,7 @@ mod popup;
 mod report;
 mod status;
 mod sync;
+mod updater;
 
 use std::{cell::OnceCell, io, path::PathBuf, time::Instant};
 
@@ -25,7 +26,6 @@ use copiago_win::{
     clipboard::Clipboard,
     startup,
     tray::{NotificationKind, Tray, TrayAction, TrayMenuLabels},
-    update::UpdateCheck,
 };
 
 use self::{
@@ -33,6 +33,7 @@ use self::{
     popup::{Input, Models, Popup, Screen, Target},
     status::ConnectionFeedback,
     sync::{FileUi, PushTracker},
+    updater::{Channel, UpdateEvent, Updater},
 };
 use crate::{
     VERSION,
@@ -106,10 +107,20 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         ..DeviceRunOptions::default()
     };
     let worker = DeviceWorker::start(data_dir.clone(), device_options, window.waker())?;
-    let waker = window.waker();
-    let update = UpdateCheck::start(VERSION, settings.settings().update_check, move || {
-        waker.update()
-    });
+    let channel = if launch.isolated {
+        // A test instance must never replace the real installation.
+        Channel::PageOnly
+    } else if Launch::portable() {
+        Channel::Portable
+    } else {
+        Channel::Installer
+    };
+    let updater = Updater::start(
+        &data_dir,
+        channel,
+        settings.settings().update_check,
+        window.waker(),
+    );
     let composition = OnceCell::new();
     let mut host = Host {
         history: History::new(&data_dir),
@@ -120,7 +131,8 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         ),
         clipboard,
         tray,
-        update,
+        updater,
+        quit: false,
         history_page: HistoryPage::new(language),
         settings,
         worker: &worker,
@@ -155,7 +167,8 @@ struct Host<'a> {
     clipboard: Clipboard,
     clipboard_sync: ClipboardSync,
     tray: Tray,
-    update: UpdateCheck,
+    updater: Updater,
+    quit: bool,
     settings: SettingsState,
     history: History,
     history_page: HistoryPage,
@@ -179,6 +192,12 @@ impl Host<'_> {
         activation: windows_sys::Win32::Foundation::HANDLE,
     ) -> io::Result<()> {
         loop {
+            if self.quit {
+                // The installer is replacing this executable, or the user is about to
+                // replace the portable files.
+                diagnostic::event(format_args!("event=update_exit"));
+                break;
+            }
             let now = Instant::now();
             self.tick(now);
             if let Some(event) = window.take_event() {
@@ -213,7 +232,7 @@ impl Host<'_> {
                     WindowEvent::WorkerExited => {
                         return Err(io::Error::other("device thread exited"));
                     }
-                    WindowEvent::Update => self.show_release(now),
+                    WindowEvent::Update => self.update_event(now),
                     WindowEvent::FileAnswer => {}
                 }
                 continue;
@@ -466,14 +485,28 @@ impl Host<'_> {
             .notify(&message.render(self.settings.language()), kind);
     }
 
-    fn show_release(&mut self, now: Instant) {
-        let version = self
-            .update
-            .release()
-            .map(|release| release.version().to_owned());
-        self.settings.set_available_version(version.clone());
-        self.history_page.set_update(version);
+    /// A release check, the Save As dialog or a download made progress.
+    fn update_event(&mut self, now: Instant) {
+        let event = self.updater.poll();
+        self.publish_update();
+        match event {
+            Some(UpdateEvent::DialogClosed) => {
+                // The dialog took focus and dismissed the popup; bring the card back.
+                self.show(Screen::Settings, now);
+                return;
+            }
+            Some(UpdateEvent::Finished(notice)) if !self.popup.visible() => {
+                self.notify(&notice, false, NotificationKind::Standard);
+            }
+            _ => {}
+        }
         self.redraw(now);
+    }
+
+    fn publish_update(&mut self) {
+        let update = self.updater.state();
+        self.history_page.set_update(update.as_ref());
+        self.settings.set_update(update);
     }
 }
 

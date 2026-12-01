@@ -316,3 +316,36 @@ iPhone 上的图片读取超时，未同步到电脑。请保持手机解锁后�
 这台 iPhone 的系统版本过低。CopiaGo 需要 iOS 17.4 或更高版本，请在 iPhone「设置 → 通用 → 软件更新」中更新后再连接。	This iPhone’s iOS is too old. CopiaGo needs iOS 17.4 or later. Update it in Settings → General → Software Update on your iPhone, then connect again.
 同步密码管理器复制的内容	Send copies from password managers
 Windows 剪贴板被其他程序占用，未能写入。请稍后在手机上重新复制一次	Another app is using the Windows clipboard, so the item was not written. Copy it on your iPhone again later.
+安装包 {size}，下载后即可安装	Installer, {size}. Install it after downloading.
+便携版压缩包 {size}，下载时可以选择保存位置	Portable ZIP, {size}. You choose where to save it.
+请在 GitHub 下载这个版本	Download this version from GitHub.
+请在弹出的窗口中选择保存位置…	Choose where to save it in the dialog…
+正在下载 {received} / {total}	Downloading {received} of {total}
+已下载并校验通过，可以安装	Downloaded and verified. Ready to install.
+安装时 CopiaGo 会先关闭，安装完成后会自动重新打开。	CopiaGo will close while it installs and reopen when setup finishes.
+正在启动安装程序…	Starting setup…
+已保存到 {path}。退出 CopiaGo 后，把压缩包中的文件解压覆盖到当前文件夹，数据会保留。	Saved to {path}. Quit CopiaGo, then extract the ZIP over the current folder. Your data is kept.
+下载	Download
+更新说明	Release notes
+取消下载	Cancel download
+安装	Install
+继续安装	Install now
+取消	Cancel
+在文件夹中显示	Show in folder
+退出 CopiaGo	Quit CopiaGo
+重试	Retry
+在 GitHub 下载	Download on GitHub
+下载失败，请检查网络后重试	Download failed. Check your network and try again.
+下载的文件校验失败，请重试	The downloaded file failed verification. Try again.
+无法保存下载的文件	Could not save the downloaded file.
+安装包校验失败，请重新下载	The installer failed verification. Download it again.
+无法启动安装程序	Could not start setup.
+无法打开文件夹	Could not open the folder.
+正在下载新版本 {version}，点击查看	Downloading version {version}. Click to view.
+新版本 {version} 已下载，点击安装	Version {version} is downloaded. Click to install.
+新版本 {version} 已保存，点击查看	Version {version} is saved. Click to view.
+保存 CopiaGo 新版本	Save the new version of CopiaGo
+ZIP 压缩包	ZIP archive
+CopiaGo {version} 已下载，打开设置即可安装	CopiaGo {version} is downloaded. Open Settings to install it.
+CopiaGo {version} 已保存，打开设置查看下一步	CopiaGo {version} is saved. Open Settings for the next step.
+CopiaGo 新版本下载失败	Could not download the new version of CopiaGo.

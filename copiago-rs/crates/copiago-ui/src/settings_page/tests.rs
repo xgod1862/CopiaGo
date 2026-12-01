@@ -308,15 +308,120 @@ fn startup_and_update_feed_back_through_host_without_changing_actual_registry() 
     );
     assert!(!fixture.path().join("settings.json").exists());
 
-    state.set_available_version(Some("2.0.1".into()));
+    state.set_update(Some(UpdateState::available(
+        "2.0.1",
+        UpdatePackage::Installer,
+        1,
+    )));
     assert_eq!(
         state.activate(SettingsAction::OpenUpdate, now),
         Some(SettingsEffect::OpenUpdate)
     );
     state.activate(SettingsAction::Toggle(SettingSwitch::UpdateCheck), now);
-    state.set_available_version(Some("2.0.1".into()));
+    state.set_update(Some(UpdateState::available(
+        "2.0.1",
+        UpdatePackage::Installer,
+        1,
+    )));
     assert!(state.available_version().is_none());
     assert_eq!(state.activate(SettingsAction::OpenUpdate, now), None);
+}
+
+#[test]
+fn update_card_offers_each_step_only_its_own_actions() {
+    use SettingsAction::*;
+    let fixture = Fixture::new();
+    let mut state = SettingsState::load(fixture.path(), "1.0.0");
+    let now = Instant::now();
+    let actions = [
+        DownloadUpdate,
+        CancelUpdate,
+        InstallUpdate,
+        ConfirmInstall,
+        RevealUpdate,
+        QuitForUpdate,
+    ];
+    for action in actions {
+        assert!(!state.can_activate(action), "{action:?} without an update");
+    }
+    for (package, stage, allowed) in [
+        (
+            UpdatePackage::Installer,
+            UpdateStage::Available,
+            &[DownloadUpdate][..],
+        ),
+        (
+            UpdatePackage::Portable,
+            UpdateStage::Available,
+            &[DownloadUpdate],
+        ),
+        (UpdatePackage::Page, UpdateStage::Available, &[]),
+        (UpdatePackage::Portable, UpdateStage::Choosing, &[]),
+        (
+            UpdatePackage::Installer,
+            UpdateStage::Downloading { received: 5 },
+            &[CancelUpdate],
+        ),
+        (
+            UpdatePackage::Installer,
+            UpdateStage::Ready,
+            &[InstallUpdate],
+        ),
+        (
+            UpdatePackage::Installer,
+            UpdateStage::Confirming,
+            &[CancelUpdate, ConfirmInstall],
+        ),
+        (UpdatePackage::Installer, UpdateStage::Installing, &[]),
+        (
+            UpdatePackage::Portable,
+            UpdateStage::Saved {
+                path: "C:\\a.zip".into(),
+            },
+            &[RevealUpdate, QuitForUpdate],
+        ),
+        (
+            UpdatePackage::Installer,
+            UpdateStage::Failed(message!("下载失败，请检查网络后重试")),
+            &[DownloadUpdate],
+        ),
+    ] {
+        let mut update = UpdateState::available("2.0.0", package, 10);
+        update.stage = stage;
+        state.set_update(Some(update.clone()));
+        assert!(state.can_activate(OpenUpdate));
+        for action in actions {
+            assert_eq!(
+                state.can_activate(action),
+                allowed.contains(&action),
+                "{action:?} in {update:?}"
+            );
+        }
+    }
+    let mut update = UpdateState::available("2.0.0", UpdatePackage::Installer, 10);
+    update.stage = UpdateStage::Confirming;
+    state.set_update(Some(update));
+    assert_eq!(
+        state.activate(ConfirmInstall, now),
+        Some(SettingsEffect::ConfirmInstall)
+    );
+    assert_eq!(
+        state.activate(CancelUpdate, now),
+        Some(SettingsEffect::CancelUpdate)
+    );
+}
+
+#[test]
+fn update_progress_does_not_change_the_layout_key() {
+    let mut update = UpdateState::available("2.0.0", UpdatePackage::Installer, 1000);
+    update.stage = UpdateStage::Downloading { received: 250 };
+    assert_eq!(update.progress(), Some(0.25));
+    let mut later = update.clone();
+    later.stage = UpdateStage::Downloading { received: 900 };
+    assert_eq!(update.layout_key(), later.layout_key());
+    assert_ne!(update, later);
+    assert_eq!(format_size(3_767_400), "3.6 MB");
+    assert_eq!(format_size(1), "1 KB");
 }
 
 #[test]

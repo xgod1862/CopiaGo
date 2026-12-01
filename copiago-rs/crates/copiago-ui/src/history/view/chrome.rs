@@ -38,7 +38,7 @@ pub(super) struct ChromeState {
     offer: Option<HistoryOffer>,
     offer_lines: Vec<String>,
     footer_lines: Vec<String>,
-    update: Option<String>,
+    update: Option<crate::settings_page::UpdateState>,
 }
 
 impl ChromeState {
@@ -143,12 +143,8 @@ impl ChromeState {
     fn footer_note(&self) -> Cow<'_, str> {
         let language = self.language;
         let count = self.count(self.tab);
-        if let Some(version) = &self.update {
-            tr!(
-                language,
-                "发现新版本 {version}，点击查看",
-                version = version
-            )
+        if let Some(update) = &self.update {
+            crate::history::update_note(language, update)
         } else if self.enabled && count != 0 {
             tr!(language, "{count} 条 · 加密保存在本机", count = count)
         } else if self.enabled {
@@ -468,14 +464,13 @@ impl Chrome {
                     },
                     HistoryTarget::Row(_) => unreachable!("rows are published by the history view"),
                 };
-                let label = if control.target == HistoryTarget::Action(HistoryAction::OpenUpdate) {
-                    tr!(
-                        language,
-                        source,
-                        version = self.state.update.as_deref().unwrap_or_default()
-                    )
-                } else {
-                    tr!(language, source)
+                let label = match &self.state.update {
+                    Some(update)
+                        if control.target == HistoryTarget::Action(HistoryAction::OpenUpdate) =>
+                    {
+                        crate::history::update_note(language, update)
+                    }
+                    _ => tr!(language, source),
                 };
                 let bounds = if control.clipped {
                     scroll

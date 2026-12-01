@@ -229,19 +229,19 @@ impl Host<'_> {
                 StatusTone::Muted,
             );
         }
-        let Some((clip, kind, marked)) = self.clipboard_sync.read_windows(read) else {
+        let Some(action) = self.clipboard_sync.classify_windows(read, record) else {
             return;
         };
         // A password manager asked that its copies not be kept; send them only.
-        if record && !marked {
-            self.record_clip(Source::Pc, &clip);
+        if action.record {
+            self.record_clip(Source::Pc, &action.clip);
             if self.popup.visible() {
                 self.refresh_entries();
                 self.redraw(now);
             }
         }
-        if self.clipboard_sync.auto_push() {
-            self.push_clip(clip, kind, None);
+        if action.push {
+            self.push_clip(action.clip, action.kind, None);
         }
     }
 
@@ -413,7 +413,16 @@ impl Host<'_> {
                         "event=pull_failed kind={} bytes={bytes} error={error}",
                         kind.as_str()
                     ));
-                    let notice = clipboard_error(error);
+                    let saved_to_history = matches!(error, ClipboardError::Win32(_))
+                        && self.settings.settings().history
+                        && matches!(
+                            self.history.add(Source::Phone, &clip, history_preview),
+                            Ok(true)
+                        );
+                    if saved_to_history && self.popup.visible() {
+                        self.refresh_entries();
+                    }
+                    let notice = clipboard_error(error, saved_to_history);
                     self.notify(&notice, true, NotificationKind::Standard);
                     self.set_status(notice, StatusTone::Warning);
                     return;
@@ -456,7 +465,18 @@ impl Host<'_> {
                     StatusTone::Success,
                 );
             }
-            Err(error) => self.set_status(clipboard_error(error), StatusTone::Warning),
+            Err(error) => {
+                let saved_to_history = matches!(error, ClipboardError::Win32(_))
+                    && self.settings.settings().history
+                    && matches!(
+                        self.history.add(Source::Phone, &clip, history_preview),
+                        Ok(true)
+                    );
+                self.set_status(
+                    clipboard_error(error, saved_to_history),
+                    StatusTone::Warning,
+                );
+            }
         }
     }
 
@@ -893,7 +913,7 @@ fn history_note(result: io::Result<bool>) -> Message {
 
 /// Writing a phone copy to Windows failed. Each cause names its own remedy; the
 /// HRESULT or Win32 error is recorded in the `pull_failed` diagnostic event.
-fn clipboard_error(error: ClipboardError) -> Message {
+fn clipboard_error(error: ClipboardError, saved_to_history: bool) -> Message {
     Message::new(match error {
         ClipboardError::ImageTooLarge => "图片过大，未同步到电脑",
         _ if error.is_missing_codec() => {
@@ -902,8 +922,11 @@ fn clipboard_error(error: ClipboardError) -> Message {
         ClipboardError::ImageCodec(_) | ClipboardError::InvalidImage => {
             "图片格式无法在电脑上解码，未同步。可在 iPhone 上截图后复制截图，或在「照片」中将图片导出为 JPEG 后再复制"
         }
-        ClipboardError::Win32(_) => {
+        ClipboardError::Win32(_) if saved_to_history => {
             "Windows 剪贴板被其他程序占用，未能写入。请稍后在历史中重新复制"
+        }
+        ClipboardError::Win32(_) => {
+            "Windows 剪贴板被其他程序占用，未能写入。请稍后在手机上重新复制一次"
         }
         ClipboardError::InvalidText | ClipboardError::InvalidFileList => {
             "内容格式无效，未能写入 Windows 剪贴板。请在手机上重新复制一次"
@@ -1093,5 +1116,29 @@ mod tests {
 
         retire_forgotten_session(&mut clipboard, &mut file, &mut pushes, true);
         assert!(!clipboard.has_pending());
+    }
+
+    #[test]
+    fn clipboard_error_message_matches_whether_history_saved_the_clip() {
+        let win32_err = || ClipboardError::Win32(io::Error::other("busy"));
+        let saved = clipboard_error(win32_err(), true);
+        assert_eq!(
+            saved.render(Language::ZhCn),
+            "Windows 剪贴板被其他程序占用，未能写入。请稍后在历史中重新复制"
+        );
+        assert_eq!(
+            saved.render(Language::En),
+            "Another app is using the Windows clipboard, so it was not written. Copy it again from history later."
+        );
+
+        let unsaved = clipboard_error(win32_err(), false);
+        assert_eq!(
+            unsaved.render(Language::ZhCn),
+            "Windows 剪贴板被其他程序占用，未能写入。请稍后在手机上重新复制一次"
+        );
+        assert_eq!(
+            unsaved.render(Language::En),
+            "Another app is using the Windows clipboard, so the item was not written. Copy it on your iPhone again later."
+        );
     }
 }

@@ -368,7 +368,8 @@ pub(crate) fn png_payload(data: &[u8]) -> Result<&[u8]> {
     }
 }
 
-/// Reuse a PNG from PC history or convert an older encoded image for SET.
+/// Reuse a PNG from PC history or convert an older encoded image for SET,
+/// applying any EXIF orientation transform so the phone sees the expected layout.
 pub fn png_for_device(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.starts_with(PNG_SIGNATURE) {
         let length = png_payload(&bytes)?.len();
@@ -377,7 +378,9 @@ pub fn png_for_device(bytes: Vec<u8>) -> Result<Vec<u8>> {
         bytes.truncate(length);
         return Ok(bytes);
     }
-    encode_png(&decode_scaled(&bytes, u32::MAX, u32::MAX)?)
+    with_clipboard_source(&bytes, |factory, source, size, _| {
+        encode_source_png(factory, source, size)
+    })?
 }
 
 pub(crate) fn validate_png(png: &[u8]) -> Result<()> {

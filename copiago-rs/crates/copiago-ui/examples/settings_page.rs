@@ -27,7 +27,7 @@ mod preview {
         settings_page::{
             ConnectionPhase, ConnectionState, DriverState, SettingSwitch, SettingsAction,
             SettingsEffect, SettingsLayout, SettingsScreen, SettingsState, SettingsView,
-            StartupState,
+            StartupState, UpdatePackage, UpdateStage, UpdateState,
         },
     };
     use windows::{
@@ -51,6 +51,31 @@ mod preview {
     use windows_numerics::Vector2;
 
     const TIMER: usize = 1;
+
+    /// COPIAGO_SHOT_UPDATE picks the update card step to preview: available (default),
+    /// portable, page, downloading, ready, confirming, saved or failed.
+    fn update_fixture() -> UpdateState {
+        let shot = env::var("COPIAGO_SHOT_UPDATE").unwrap_or_default();
+        let package = match shot.as_str() {
+            "portable" | "saved" => UpdatePackage::Portable,
+            "page" => UpdatePackage::Page,
+            _ => UpdatePackage::Installer,
+        };
+        let mut update = UpdateState::available("2.0.1", package, 3_767_400);
+        update.stage = match shot.as_str() {
+            "downloading" => UpdateStage::Downloading {
+                received: 1_400_000,
+            },
+            "ready" => UpdateStage::Ready,
+            "confirming" => UpdateStage::Confirming,
+            "saved" => UpdateStage::Saved {
+                path: r"C:\Users\me\Downloads\CopiaGo-Portable-2.0.1-x64.zip".into(),
+            },
+            "failed" => UpdateStage::Failed(message!("下载失败，请检查网络后重试")),
+            _ => UpdateStage::Available,
+        };
+        update
+    }
 
     struct Preview {
         animator: Animator,
@@ -160,7 +185,7 @@ mod preview {
         }
         state.set_startup(StartupState::Available { enabled: false });
         if !shot_guide {
-            state.set_available_version(Some("2.0.1".into()));
+            state.set_update(Some(update_fixture()));
         }
         state.set_connection(if shot_guide {
             ConnectionState::default()

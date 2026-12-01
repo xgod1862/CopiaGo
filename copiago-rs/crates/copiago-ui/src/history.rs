@@ -14,8 +14,39 @@ use copiago_core::{
 };
 
 use crate::components::{ProgressState, Status};
+use crate::settings_page::{UpdateStage, UpdateState};
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The footer link for the current update step.
+fn update_note(language: Language, update: &UpdateState) -> std::borrow::Cow<'static, str> {
+    let version = update.version.as_str();
+    match update.stage {
+        UpdateStage::Downloading { .. } => copiago_core::i18n::tr!(
+            language,
+            "正在下载新版本 {version}，点击查看",
+            version = version
+        ),
+        UpdateStage::Ready | UpdateStage::Confirming => copiago_core::i18n::tr!(
+            language,
+            "新版本 {version} 已下载，点击安装",
+            version = version
+        ),
+        UpdateStage::Saved { .. } => copiago_core::i18n::tr!(
+            language,
+            "新版本 {version} 已保存，点击查看",
+            version = version
+        ),
+        UpdateStage::Installing => copiago_core::i18n::tr!(language, "正在启动安装程序…"),
+        UpdateStage::Available | UpdateStage::Choosing | UpdateStage::Failed(_) => {
+            copiago_core::i18n::tr!(
+                language,
+                "发现新版本 {version}，点击查看",
+                version = version
+            )
+        }
+    }
+}
 
 /// Newest-first entries from one source. Disabling recording keeps old entries visible.
 #[derive(Default)]
@@ -132,7 +163,7 @@ pub struct HistoryPage {
     sent: Option<(HistoryRowId, u64, SendMark)>,
     status: HistoryStatus,
     offer: Option<HistoryOffer>,
-    update: Option<String>,
+    update: Option<UpdateState>,
 }
 
 impl HistoryPage {
@@ -180,8 +211,10 @@ impl HistoryPage {
         self.offer = offer;
     }
 
-    pub fn set_update(&mut self, version: Option<String>) {
-        self.update = version;
+    /// The footer names the update step; clicking it opens the update card in Settings.
+    pub fn set_update(&mut self, update: Option<&UpdateState>) {
+        // The footer does not show byte counts, so progress must not rebuild the page.
+        self.update = update.map(UpdateState::layout_key);
     }
 
     pub fn set_entries(&mut self, phone: HistoryList, pc: HistoryList) {

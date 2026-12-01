@@ -299,6 +299,7 @@ name = "copiago-win"
 version = "1.3.5"
 dependencies = [
  "serde_json",
+ "sha2",
  "windows",
  "windows-sys 0.59.0",
 ]

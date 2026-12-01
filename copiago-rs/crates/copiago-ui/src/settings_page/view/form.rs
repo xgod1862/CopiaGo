@@ -88,6 +88,10 @@ impl Builder<'_> {
         self.body.pill = Some(pill);
 
         let mut y = start + 4.0;
+        let state = self.state;
+        if let Some(update) = state.update() {
+            y = self.update_card(update, y)? + 14.0;
+        }
         if let Some(device) = &self.state.connection().device {
             y = self.device_card(device, y, confirming)? + 14.0;
         }
@@ -377,39 +381,17 @@ impl Builder<'_> {
         )
     }
 
+    /// The update card at the top of the page holds any available update and its actions.
     fn settings_footer(&mut self, bottom: f32) -> Result<()> {
-        let (scene, language) = (self.scene, self.language);
-        let y = bottom - 50.0;
-        let version = version_label(self.state.version());
-        if let Some(available) = self.state.available_version() {
-            let update = tr!(language, "发现新版本 {version}", version = available);
-            let title = format!("{version} · {update}");
-            let button = Button::text(
-                scene,
-                Rect::new(PAD, y, INNER, 26.0),
-                ButtonStyle::Tinted,
-                &title,
-                &THEME,
-            )?;
-            self.add_button(
-                button,
-                title,
-                SettingsAction::OpenUpdate,
-                false,
-                ControlRole::Button,
-            )?;
-        } else {
-            label(
-                scene,
-                self.target(false),
-                &version,
-                Rect::new(PAD + 4.0, y, INNER - 8.0, 26.0),
-                Font::Regular,
-                12.0,
-                THEME.muted,
-            )?;
-        }
-        Ok(())
+        label(
+            self.scene,
+            self.target(false),
+            &version_label(self.state.version()),
+            Rect::new(PAD + 4.0, bottom - 50.0, INNER - 8.0, 26.0),
+            Font::Regular,
+            12.0,
+            THEME.muted,
+        )
     }
 }
 

@@ -13,6 +13,7 @@ use windows_numerics::Vector2;
 
 use super::{
     ConnectionPhase, DriverState, SettingSwitch, SettingsAction, SettingsState, StartupState,
+    UpdateState,
 };
 use crate::{
     animation::{Animator, MotionPolicy, Tween},
@@ -27,6 +28,7 @@ mod feedback;
 pub use feedback::SettingsLayout;
 mod form;
 mod guide;
+mod update_card;
 
 const WIDTH: f32 = 392.0;
 const HEIGHT: f32 = 478.0;
@@ -207,6 +209,18 @@ impl SettingsView {
                 .is_some_and(|until| now < until);
             bar.set_state(animator, progress_state(state, complete))?;
         }
+        if let Some(update) = state.update() {
+            // Download progress changes only these two visuals, never the page layout.
+            if let Some(bar) = self.body.update_progress.as_mut() {
+                let progress = update
+                    .progress()
+                    .map_or(ProgressState::Indeterminate, ProgressState::Determinate);
+                bar.set_state(animator, progress)?;
+            }
+            if let Some(label) = self.body.update_detail.as_mut() {
+                label.set(scene, &update_card::detail(language, update))?;
+            }
+        }
         for control in &mut self.body.controls {
             if let SettingsAction::Toggle(setting) = control.action
                 && let Input::Toggle { toggle, .. } = &mut control.input
@@ -307,7 +321,7 @@ enum ContentKey {
         pull_types: Vec<SyncKind>,
         push_types: Vec<SyncKind>,
         file_ask_mb: u8,
-        update: Option<String>,
+        update: Option<Box<UpdateState>>,
     },
     Guide {
         phase: ConnectionPhase,
@@ -330,7 +344,7 @@ impl LayoutKey {
                 pull_types: settings.pull_types.clone(),
                 push_types: settings.push_types.clone(),
                 file_ask_mb: settings.file_ask_mb,
-                update: state.available_version().map(str::to_owned),
+                update: state.update().map(|update| Box::new(update.layout_key())),
             },
             SettingsScreen::PairingGuide => ContentKey::Guide {
                 phase: connection.phase,
@@ -354,6 +368,8 @@ struct Body {
     pill: Option<StatusPill>,
     live_lines: Vec<LiveLabel>,
     live_activity: Option<LiveLabel>,
+    update_progress: Option<ProgressBar>,
+    update_detail: Option<LiveLabel>,
 }
 
 impl Body {
@@ -375,6 +391,8 @@ impl Body {
             pill: None,
             live_lines: Vec::new(),
             live_activity: None,
+            update_progress: None,
+            update_detail: None,
         };
         body.visual.Children()?.InsertAtTop(body.scroll.visual())?;
         let mut build = Builder {

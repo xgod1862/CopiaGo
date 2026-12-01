@@ -109,6 +109,102 @@ fn validates_release_destination_before_constructing_notice() {
     }
 }
 
+const DIGEST: &str = "9605e63a9bba65f5546eccb9d8f6bba5123111eacb3478ab13048ec4e9691e12";
+
+fn asset(name: &str, url: &str) -> Value {
+    json!({
+        "name": name,
+        "browser_download_url": url,
+        "size": 3_767_400,
+        "digest": format!("sha256:{DIGEST}"),
+    })
+}
+
+fn download_url(name: &str) -> String {
+    format!("https://github.com/xgod1862/CopiaGo/releases/download/v1.2.0/{name}")
+}
+
+fn with_assets(assets: Vec<Value>) -> Option<Release> {
+    let mut release = payload("v1.2.0", PAGE);
+    release["assets"] = Value::Array(assets);
+    newer_release(CURRENT, &release)
+}
+
+#[test]
+fn reads_the_packages_for_this_architecture_with_their_digest() {
+    let setup = format!("CopiaGo-Setup-1.2.0-{PACKAGE_ARCH}.exe");
+    let portable = format!("CopiaGo-Portable-1.2.0-{PACKAGE_ARCH}.zip");
+    let release = with_assets(vec![
+        asset(
+            "CopiaGo-Setup-1.2.0-other.exe",
+            &download_url("CopiaGo-Setup-1.2.0-other.exe"),
+        ),
+        asset(&setup, &download_url(&setup)),
+        asset(&portable, &download_url(&portable)),
+    ])
+    .unwrap();
+    let installer = release.installer().unwrap();
+    assert_eq!(installer.name(), setup);
+    assert_eq!(installer.size(), 3_767_400);
+    assert_eq!(installer.url, download_url(&setup));
+    assert_eq!(installer.sha256[..2], [0x96, 0x05]);
+    assert_eq!(installer.sha256[31], 0x12);
+    assert_eq!(release.portable().unwrap().name(), portable);
+
+    // A release without assets still offers its page.
+    let bare = found().unwrap();
+    assert_eq!((bare.installer(), bare.portable()), (None, None));
+}
+
+#[test]
+fn rejects_assets_that_point_elsewhere_or_lack_a_digest() {
+    let name = format!("CopiaGo-Setup-1.2.0-{PACKAGE_ARCH}.exe");
+    let url = download_url(&name);
+    let mut cases = Vec::new();
+    for other in [
+        format!("https://github.com/other/CopiaGo/releases/download/v1.2.0/{name}"),
+        format!("https://github.com/xgod1862/CopiaGo/releases/download/v1.1.0/{name}"),
+        format!("https://example.com/xgod1862/CopiaGo/releases/download/v1.2.0/{name}"),
+        format!("http://github.com/xgod1862/CopiaGo/releases/download/v1.2.0/{name}"),
+        format!("{url}?x"),
+    ] {
+        cases.push(asset(&name, &other));
+    }
+    for (field, value) in [
+        ("digest", json!(null)),
+        ("digest", json!(format!("sha1:{DIGEST}"))),
+        ("digest", json!("sha256:1234")),
+        (
+            "digest",
+            json!(format!("sha256:{}", DIGEST.replace('9', "g"))),
+        ),
+        ("size", json!(0)),
+        ("size", json!(-1)),
+        ("size", json!(MAX_ASSET_BYTES + 1)),
+        ("size", json!("3767400")),
+    ] {
+        let mut bad = asset(&name, &url);
+        bad[field] = value;
+        cases.push(bad);
+    }
+    for case in cases {
+        let release = with_assets(vec![case.clone()]).unwrap();
+        assert_eq!(release.installer(), None, "{case}");
+    }
+    // A tag with characters that change the URL path never yields a download.
+    let mut release = payload("v1.2.0", PAGE);
+    release["assets"] = json!([asset(&name, &url)]);
+    assert!(release_asset("v1.2.0/../x", &name, release["assets"].as_array().unwrap()).is_none());
+}
+
+#[test]
+fn newer_compares_plain_versions_only() {
+    assert!(is_newer("1.3.6", "1.3.5"));
+    assert!(!is_newer("1.3.5", "1.3.5"));
+    assert!(!is_newer("1.3.4", "1.3.5"));
+    assert!(!is_newer("1.3.6.part", "1.3.5"));
+}
+
 #[test]
 fn startup_schedules_one_check_and_never_while_disabled() {
     let (send, wake) = mpsc::channel();

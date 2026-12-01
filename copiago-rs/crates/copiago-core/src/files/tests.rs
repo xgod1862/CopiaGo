@@ -191,3 +191,93 @@ fn reopens_kept_transfers_only_by_a_plain_location() {
     assert!(!received_exists(root.path(), &location));
     assert!(open_received(root.path(), &location).is_err());
 }
+
+#[test]
+fn safe_name_bounds_extension_and_utf16_length_and_handles_empty_fallback() {
+    let root = TestDir::new();
+
+    let long_ext = format!("report.{}", "e".repeat(300));
+    let sanitized_ext = safe_name(&long_ext, "bin").unwrap();
+    assert_eq!(sanitized_ext, format!("report.{}", "e".repeat(32)));
+    assert!(sanitized_ext.encode_utf16().count() <= 255);
+    assert!(StagedFile::new(root.path(), sanitized_ext).is_ok());
+
+    let emoji_stem = format!("{}.{}", "😀".repeat(130), "x".repeat(32));
+    let sanitized_emoji = safe_name(&emoji_stem, "bin").unwrap();
+    assert!(sanitized_emoji.encode_utf16().count() <= 255);
+    assert_eq!(
+        safe_name(&sanitized_emoji, "bin").as_deref(),
+        Some(sanitized_emoji.as_str())
+    );
+    assert!(StagedFile::new(root.path(), sanitized_emoji).is_ok());
+
+    let empty_fallback = safe_name("document", "").unwrap();
+    assert_eq!(empty_fallback, "document.bin");
+    assert!(StagedFile::new(root.path(), empty_fallback).is_ok());
+}
+
+#[test]
+fn publish_accounts_for_incoming_file_size_in_retention_budget() {
+    let root = TestDir::new();
+    let now = SystemTime::now();
+
+    let stage_and_publish = |name: &str, payload: &[u8], when: SystemTime| {
+        let mut file = StagedFile::new(root.path(), name.to_owned()).unwrap();
+        file.writer().write_all(payload).unwrap();
+        let received = file
+            .sync(payload.len() as u64)
+            .unwrap()
+            .publish_at(when, 10)
+            .unwrap();
+        let path = received.path().to_path_buf();
+        received.keep();
+        path
+    };
+
+    let first = stage_and_publish("first.bin", b"1234", now - Duration::from_secs(20));
+    let second = stage_and_publish("second.bin", b"5678", now - Duration::from_secs(10));
+    let third = stage_and_publish("third.bin", b"abcdef", now);
+
+    assert!(!first.exists());
+    assert!(second.exists());
+    assert!(third.exists());
+}
+
+#[test]
+fn existing_received_files_with_long_suffix_or_stem_remain_readable() {
+    let root = TestDir::new();
+    let received_dir = root.path().join(RECEIVED);
+
+    let legacy_long_ext = format!("report.{}", "e".repeat(33));
+    let legacy_long_stem = format!("{}.bin", "a".repeat(130));
+
+    for (idx, name) in [&legacy_long_ext, &legacy_long_stem]
+        .into_iter()
+        .enumerate()
+    {
+        let title = format!("20260101-120000-1-{idx}");
+        let dir = received_dir.join(&title);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join(name);
+        fs::write(&file_path, b"legacy-payload").unwrap();
+
+        let location = format!("{title}/{name}");
+        assert!(received_exists(root.path(), &location), "{location}");
+        let reopened = open_received(root.path(), &location).unwrap();
+        assert_eq!(reopened.path(), file_path.as_path());
+        assert_eq!(reopened.bytes(), b"legacy-payload".len() as u64);
+    }
+
+    let too_long_utf16 = format!("report.{}.bin", "a".repeat(250));
+    for invalid in [
+        "20260101-120000-1-0/NUL.tar.gz".to_owned(),
+        "20260101-120000-1-0/noext".to_owned(),
+        "20260101-120000-1-0/file.pdf. ".to_owned(),
+        format!("20260101-120000-1-0/{too_long_utf16}"),
+        "20260101-120000-1-0/../secret.bin".to_owned(),
+    ] {
+        assert!(!is_valid_received_name(invalid.split_once('/').unwrap().1));
+        assert!(!received_exists(root.path(), &invalid), "{invalid}");
+        assert!(open_received(root.path(), &invalid).is_err(), "{invalid}");
+    }
+}

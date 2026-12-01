@@ -107,26 +107,20 @@ pub fn restore_received(data_dir: &Path, name: &str, bytes: &[u8]) -> io::Result
     staged.sync(bytes.len() as u64)?.publish()
 }
 
-/// Preserves the original suffix, substituting the file type's extension when missing.
-pub fn safe_name(name: &str, fallback_extension: &str) -> Option<String> {
-    let cleaned = name.replace(
-        |character: char| character <= '\u{1f}' || "<>:\"/\\|?*".contains(character),
-        "_",
-    );
-    let cleaned = cleaned.trim_matches([' ', '.']);
-    let (stem, extension) = cleaned
-        .rsplit_once('.')
-        .unwrap_or((cleaned, fallback_extension));
-    if stem.is_empty() {
-        return None;
-    }
-    // The component before the first dot is also checked for DOS device names.
-    let device = stem
-        .split('.')
-        .next()?
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let reserved = matches!(
+fn is_invalid_filename_char(character: char) -> bool {
+    character <= '\u{1f}' || "<>:\"/\\|?*".contains(character)
+}
+
+fn sanitize_filename_chars(raw: &str) -> String {
+    raw.replace(is_invalid_filename_char, "_")
+}
+
+fn is_reserved_dos_name(stem: &str) -> bool {
+    let Some(device) = stem.split('.').next() else {
+        return false;
+    };
+    let device = device.trim_end_matches(' ').to_ascii_uppercase();
+    matches!(
         device.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || device
@@ -137,13 +131,92 @@ pub fn safe_name(name: &str, fallback_extension: &str) -> Option<String> {
                 number,
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
-        });
-    let stem: String = reserved
-        .then_some('_')
-        .into_iter()
-        .chain(stem.chars())
-        .take(120)
-        .collect();
+        })
+}
+
+/// Validates an already-stored received filename without applying the truncation
+/// rules used when generating new names (so pre-upgrade files with longer suffixes remain readable).
+fn is_valid_received_name(name: &str) -> bool {
+    const MAX_NAME_UTF16: usize = 255;
+
+    if name.is_empty()
+        || name.encode_utf16().count() > MAX_NAME_UTF16
+        || name.chars().any(is_invalid_filename_char)
+        || name.trim_matches([' ', '.']) != name
+    {
+        return false;
+    }
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && !extension.is_empty() && !is_reserved_dos_name(stem)
+}
+
+fn take_bounded_utf16(
+    chars: impl Iterator<Item = char>,
+    max_chars: usize,
+    max_utf16: usize,
+) -> String {
+    let mut out = String::new();
+    let mut utf16_count = 0;
+    for character in chars.take(max_chars) {
+        let units = character.len_utf16();
+        if utf16_count + units > max_utf16 {
+            break;
+        }
+        out.push(character);
+        utf16_count += units;
+    }
+    out
+}
+
+/// Preserves the original suffix, substituting the file type's extension when missing.
+pub fn safe_name(name: &str, fallback_extension: &str) -> Option<String> {
+    const MAX_EXT_UTF16: usize = 32;
+    const MAX_STEM_CHARS: usize = 120;
+    const MAX_NAME_UTF16: usize = 255;
+
+    let cleaned = sanitize_filename_chars(name);
+    let cleaned = cleaned.trim_matches([' ', '.']);
+    let (stem, raw_ext) = cleaned.rsplit_once('.').unwrap_or((cleaned, ""));
+    if stem.is_empty() {
+        return None;
+    }
+
+    let cleaned_fallback = sanitize_filename_chars(fallback_extension);
+    let fallback = take_bounded_utf16(
+        cleaned_fallback.trim_matches([' ', '.']).chars(),
+        MAX_EXT_UTF16,
+        MAX_EXT_UTF16,
+    );
+    let fallback = fallback.trim_end_matches([' ', '.']);
+    let fallback = if fallback.is_empty() { "bin" } else { fallback };
+
+    let bounded_ext = take_bounded_utf16(
+        raw_ext.trim_matches([' ', '.']).chars(),
+        MAX_EXT_UTF16,
+        MAX_EXT_UTF16,
+    );
+    let trimmed_ext = bounded_ext.trim_end_matches([' ', '.']);
+    let extension = if trimmed_ext.is_empty() {
+        fallback
+    } else {
+        trimmed_ext
+    };
+
+    // The component before the first dot is also checked for DOS device names.
+    let reserved = is_reserved_dos_name(stem);
+    let max_stem_utf16 = MAX_NAME_UTF16
+        .saturating_sub(1)
+        .saturating_sub(extension.encode_utf16().count());
+    let stem = take_bounded_utf16(
+        reserved.then_some('_').into_iter().chain(stem.chars()),
+        MAX_STEM_CHARS,
+        max_stem_utf16,
+    );
+    if stem.is_empty() {
+        return None;
+    }
     Some(format!("{stem}.{extension}"))
 }
 
@@ -259,14 +332,17 @@ pub struct SyncedFile {
 
 impl SyncedFile {
     /// Makes the complete transfer visible under its timestamped name in one rename.
-    pub fn publish(mut self) -> io::Result<ReceivedFile> {
-        let now = SystemTime::now();
+    pub fn publish(self) -> io::Result<ReceivedFile> {
+        self.publish_at(SystemTime::now(), KEEP_BYTES)
+    }
+
+    fn publish_at(mut self, now: SystemTime, limit: u64) -> io::Result<ReceivedFile> {
         let root = self
             .final_directory
             .parent()
             .expect("transfer has a parent");
-        cleanup_at(root, now, KEEP_BYTES)?;
         set_modified(&self.directory.path, now)?;
+        cleanup_at(root, now, limit.saturating_sub(self.bytes))?;
         fs::rename(&self.directory.path, &self.final_directory)?;
         self.directory.path = self.final_directory;
         Ok(ReceivedFile {
@@ -339,7 +415,7 @@ fn received_path(data_dir: &Path, location: &str) -> io::Result<(PathBuf, PathBu
         && !title.starts_with('.')
         && !title.contains(['/', '\\', ':'])
         && !title.starts_with(STAGING_PREFIX);
-    if !plain_title || safe_name(name, "bin").as_deref() != Some(name) {
+    if !plain_title || !is_valid_received_name(name) {
         return Err(invalid());
     }
     let root = path::absolute(data_dir)?.join(RECEIVED);

@@ -1,8 +1,8 @@
-use chrono::NaiveDate;
+use chrono::{FixedOffset, Local, NaiveDate};
 use copiago_core::i18n::message;
 
 use super::{
-    text::{fit, human_size, short_time, wrap},
+    text::{fit, human_size, short_time, short_time_in, wrap},
     *,
 };
 
@@ -163,7 +163,20 @@ fn time_uses_local_calendar_dates_and_bilingual_yesterday() {
     assert_eq!(zh("2026-01-04T12:45"), "01-04");
     assert_eq!(zh("2025-12-30T11:08"), "2025-12-30");
     assert_eq!(zh("2026-02-30T05:45"), "");
-    assert_eq!(zh("2026-01-01T09:47:51+08:00"), "09:47");
+    let utc_plus_8 = FixedOffset::east_opt(8 * 3600).unwrap();
+    let zh_plus_8 = |created| short_time_in(created, today, Language::ZhCn, &utc_plus_8);
+    assert_eq!(zh_plus_8("2026-01-01T09:47:51+08:00"), "09:47");
+    assert_eq!(zh_plus_8("2026-01-01T01:47:51Z"), "09:47");
+    assert_eq!(zh_plus_8("2025-12-31T20:00:00Z"), "04:00");
+    assert_eq!(zh_plus_8("2025-12-31T10:00:00-05:00"), "昨天 23:00");
+    let shifted_local = today
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(Local)
+        .unwrap()
+        .with_timezone(&FixedOffset::east_opt(-5 * 3600).unwrap())
+        .to_rfc3339();
+    assert_eq!(zh(&shifted_local), "12:00");
     assert_eq!(
         short_time("2025-12-31T22:37", today, Language::En),
         "Yesterday 22:37"

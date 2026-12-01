@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use copiago_core::i18n::{Language, tr};
 use windows::core::Result;
 
@@ -6,13 +6,22 @@ const CLOSING: &str = "，。、；：！？）」』”’…》";
 const ELLIPSIS: char = '…';
 
 pub(super) fn short_time(created: &str, today: NaiveDate, language: Language) -> String {
+    short_time_in(created, today, language, &Local)
+}
+
+pub(super) fn short_time_in<Tz: TimeZone>(
+    created: &str,
+    today: NaiveDate,
+    language: Language,
+    timezone: &Tz,
+) -> String {
     let parsed = ["%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S%.f"]
         .into_iter()
         .find_map(|format| NaiveDateTime::parse_from_str(created, format).ok())
         .or_else(|| {
             DateTime::parse_from_rfc3339(created)
                 .ok()
-                .map(|stamp| stamp.naive_local())
+                .map(|stamp| stamp.with_timezone(timezone).naive_local())
         })
         .or_else(|| {
             NaiveDate::parse_from_str(created, "%Y-%m-%d")

@@ -102,6 +102,7 @@ impl Tooltip {
         };
         let target = Vector3::new(x, y.round(), 0.0);
         tip.visual.StopAnimation(h!("Offset"))?;
+        tip.visual.StopAnimation(h!("Opacity"))?;
         tip.visual
             .SetOffset(Vector3::new(x, target.Y + rise, 0.0))?;
         tip.visual.SetOpacity(0.0)?;

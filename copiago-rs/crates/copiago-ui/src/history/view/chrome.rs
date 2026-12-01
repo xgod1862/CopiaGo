@@ -393,8 +393,22 @@ impl Chrome {
         target: Option<HistoryTarget>,
         clipped: bool,
     ) -> Result<()> {
-        let root = if clipped { &self.scrolled } else { &self.frame };
-        root.Children()?.InsertAtTop(button.visual())?;
+        let parent = if clipped {
+            self.scrolled.clone()
+        } else {
+            self.frame.clone()
+        };
+        self.button_in(&parent, button, target, clipped)
+    }
+
+    fn button_in(
+        &mut self,
+        parent: &ContainerVisual,
+        button: Button,
+        target: Option<HistoryTarget>,
+        clipped: bool,
+    ) -> Result<()> {
+        parent.Children()?.InsertAtTop(button.visual())?;
         if let Some(target) = target {
             self.controls.push(Control {
                 target,
@@ -743,7 +757,7 @@ impl Chrome {
                 id: offer.id,
                 accept,
             };
-            self.button(button, Some(HistoryTarget::Action(action)), true)?;
+            self.button_in(&card, button, Some(HistoryTarget::Action(action)), true)?;
             right -= width + 8.0;
         }
         Ok(())

@@ -21,6 +21,7 @@ const DOWNLOAD: Failure = Failure::setup(DdiStage::Download);
 enum Session {
     Failure(Failure),
     Connected,
+    WifiDrop,
     Opening,
     SlowPull,
     SlowSet,
@@ -49,6 +50,7 @@ struct FakePhone {
     renew_result: Cell<Result<(), PairingError>>,
     record: Cell<Result<&'static str, WifiProbeError>>,
     attached: Cell<Option<&'static str>>,
+    usb_device_id: Cell<u32>,
     sessions: RefCell<VecDeque<Session>>,
     calls: RefCell<Vec<(Instant, Call)>>,
     pairings: RefCell<VecDeque<Pairing>>,
@@ -69,6 +71,7 @@ impl FakePhone {
             renew_result: Cell::new(Ok(())),
             record: Cell::new(Ok(PHONE)),
             attached: Cell::new(attached),
+            usb_device_id: Cell::new(USB_ID),
             sessions: RefCell::new(sessions.into_iter().collect()),
             calls: RefCell::new(Vec::new()),
             pairings: RefCell::new(VecDeque::new()),
@@ -147,7 +150,8 @@ impl Backend for FakePhone {
 
     async fn usb_id(&self, device: &PairedDevice) -> Result<Option<u32>, UsbProbeError> {
         self.record_call(Call::UsbList);
-        Ok((self.attached.get() == Some(device.serial.as_str())).then_some(USB_ID))
+        Ok((self.attached.get() == Some(device.serial.as_str()))
+            .then_some(self.usb_device_id.get()))
     }
 
     async fn advertisement(&self, _device: &PairedDevice) {
@@ -191,6 +195,16 @@ impl Backend for FakePhone {
             .expect("extra connection");
         match session {
             Session::Failure(error) => Err(error),
+            Session::WifiDrop => {
+                let connected = ConnState::Connected {
+                    wireless: transport == Transport::Wifi,
+                };
+                if emit(DeviceEvent::Status(connected, message!(""))).is_break() {
+                    return Ok(());
+                }
+                self.pause_request().await;
+                Err(Failure::Session)
+            }
             Session::Connected | Session::SlowPull | Session::SlowSet | Session::SlowFetch => {
                 let connected = ConnState::Connected {
                     wireless: transport == Transport::Wifi,
@@ -1371,4 +1385,46 @@ async fn network_change_keeps_a_ready_session_whose_path_is_intact() {
     // Hosts keep their connected state for the kept session; status events cover a reconnect.
     assert!(!HostSignal::NetworkChanged.ends_session());
     assert!(HostSignal::Resumed.ends_session());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unplugged_cable_during_wifi_is_not_retried_over_usb() {
+    let phone = FakePhone::new(Some(PHONE), [Session::WifiDrop]);
+    let (send, mut commands) = mpsc::channel(8);
+    let mut inputs = rig(&mut commands, (), None);
+    let (events, mut statuses) = mpsc::unbounded_channel();
+    let emit = collect_status(events);
+    let verify = async {
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connected { wireless: true }).await;
+        phone.request_started.notified().await;
+        phone.attached.set(None);
+        phone.release_request.notify_one();
+        status(&mut statuses, ConnState::Waiting).await;
+        send.send(DeviceCommand::Shutdown).await.unwrap();
+    };
+    tokio::join!(run(&phone, &mut inputs, &emit), verify);
+    assert_eq!(phone.attempts(), [Transport::Wifi]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replugged_cable_during_wifi_uses_fresh_usb_device_id() {
+    let new_id = USB_ID + 1;
+    let phone = FakePhone::new(Some(PHONE), [Session::WifiDrop, Session::Connected]);
+    let (send, mut commands) = mpsc::channel(8);
+    let mut inputs = rig(&mut commands, (), None);
+    let (events, mut statuses) = mpsc::unbounded_channel();
+    let emit = collect_status(events);
+    let verify = async {
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connected { wireless: true }).await;
+        phone.request_started.notified().await;
+        phone.usb_device_id.set(new_id);
+        phone.release_request.notify_one();
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connected { wireless: false }).await;
+        send.send(DeviceCommand::Shutdown).await.unwrap();
+    };
+    tokio::join!(run(&phone, &mut inputs, &emit), verify);
+    assert_eq!(phone.attempts(), [Transport::Wifi, Transport::Usb(new_id)]);
 }

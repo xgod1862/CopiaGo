@@ -723,15 +723,11 @@ async fn connect_cycle(
     if !wifi.allows_usb() {
         return Ok(wifi);
     }
-    let cable = match cable {
-        Ok(Some(id)) => Ok(Some(id)),
-        // The cable may have been plugged in during the Wi-Fi attempt.
-        _ => {
-            inputs
-                .drive(backend.usb_id(device), Phase::Lookup, emit)
-                .await?
-        }
-    };
+    // Re-query USB state after Wi-Fi ends: the cable may have been unplugged, plugged in,
+    // or re-enumerated under a new usbmuxd device ID while the Wi-Fi session ran.
+    let cable = inputs
+        .drive(backend.usb_id(device), Phase::Lookup, emit)
+        .await?;
     let mut id = match cable {
         Ok(Some(id)) => id,
         _ if wifi.requires_developer_mode() => return Ok(Failure::DeveloperModeOffline),

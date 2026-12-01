@@ -478,3 +478,26 @@ async fn targeted_image_checks_payload_and_wrapper_limits_before_reading_data() 
         assert_eq!(result, expected);
     }
 }
+
+#[tokio::test]
+async fn pull_on_stream_rejects_oversized_content_reply_before_reading_body() {
+    use super::super::{MAX_CONTENT_BODY, pull_on_stream};
+    use crate::pasteboard::{PullPolicy, rsd::pull_request};
+
+    let (oversized_payload, _) = envelope(Method::Threshold, MAX_CONTENT_BODY);
+    let mut oversized_wrapper = oversized_payload[..24].to_vec();
+    oversized_wrapper[8..16].copy_from_slice(&(MAX_CONTENT_BODY + 1).to_le_bytes());
+
+    let (mut client, mut server) = duplex(4096);
+    let client = pull_on_stream(&mut client, PullPolicy::PromiseSecondary, MAX_CONTENT_BODY);
+    let server = async {
+        Peer::handshake(&mut server, pull_request(PullPolicy::PromiseSecondary))
+            .await
+            .unwrap();
+        write_frame(&mut server, 0, 1, REPLY, &oversized_wrapper)
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(client, server);
+    assert!(matches!(result, Err(Error::TooLarge)));
+}

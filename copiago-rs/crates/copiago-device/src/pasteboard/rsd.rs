@@ -21,11 +21,11 @@ use crate::{DeviceCommand, DeviceEvent, FileProgress};
 
 use super::{
     FileTransferError, METADATA_TIMEOUT, NOTIFICATIONS, PasteboardBackend, PasteboardError,
-    PasteboardState, PullPolicy, SetItem,
+    PasteboardState, PullPolicy, PullReply, SetItem,
     content::{INLINE_TEXT, PNG_UTI, Snapshot, change_id},
     file_receive,
     file_transfer::{self, Method},
-    pull, watch,
+    pull_snapshot, watch,
 };
 
 #[cfg(test)]
@@ -45,7 +45,7 @@ pub(crate) async fn read_rsd_types(
         port,
         data_dir,
     };
-    let snapshot = pull(&mut backend, PullPolicy::AllPromised).await?;
+    let snapshot = pull_snapshot(&mut backend, PullPolicy::AllPromised).await?;
     Ok(snapshot.into_item_types())
 }
 
@@ -162,19 +162,15 @@ impl PasteboardBackend for RsdPasteboard<'_> {
         }
     }
 
-    async fn pull(&mut self, policy: PullPolicy) -> Result<Snapshot, PasteboardError> {
-        if matches!(policy, PullPolicy::Threshold(_)) {
-            return file_transfer::describe_snapshot(&mut self.adapter, self.port)
-                .await
-                .map_err(|error| match error {
-                    FileTransferError::TimedOut => PasteboardError::RequestTimeout,
-                    _ => PasteboardError::RequestFailed,
-                });
+    async fn pull(&mut self, policy: PullPolicy) -> Result<PullReply, PasteboardError> {
+        // Bound every reply body before decoding so oversized pasteboard items
+        // cannot allocate unbounded memory.
+        match file_transfer::pull_policy(&mut self.adapter, self.port, policy).await {
+            Ok(snapshot) => Ok(PullReply::Snapshot(snapshot)),
+            Err(FileTransferError::TooLarge) => Ok(PullReply::TooLarge),
+            Err(FileTransferError::TimedOut) => Err(PasteboardError::RequestTimeout),
+            Err(_) => Err(PasteboardError::RequestFailed),
         }
-        // The typed client does not expose the nonce. Read the raw reply so
-        // a daemon restart can be distinguished from a repeated change count.
-        let reply = self.request(pull_request(policy)).await?;
-        Snapshot::from_reply(reply)
     }
 
     async fn alternate_listing(&mut self) -> Result<Snapshot, PasteboardError> {
@@ -286,7 +282,7 @@ fn set_reply(reply: &Value) -> Result<Option<PasteboardChange>, PasteboardError>
 mod tests {
     use super::*;
     use crate::pasteboard::{
-        SET_TIMEOUT, pull, read_clip,
+        SET_TIMEOUT, pull_snapshot, read_clip,
         tests::{PUSH_TEXT, push_png},
     };
     use copiago_core::clip::Clip;
@@ -486,7 +482,7 @@ mod tests {
     }
 
     async fn read_back_matches(backend: &mut RsdPasteboard<'_>, expected: &Clip) -> bool {
-        let Ok(listing) = pull(backend, PullPolicy::AllPromised).await else {
+        let Ok(listing) = pull_snapshot(backend, PullPolicy::AllPromised).await else {
             return false;
         };
         let Ok(update) = read_clip(backend, listing, || Language::ZhCn).await else {

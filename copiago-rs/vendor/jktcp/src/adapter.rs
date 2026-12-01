@@ -93,6 +93,8 @@ struct ConnectionState {
     bytes_in_flight: usize,
     peer_window: u32,
     peer_wscale: Option<u8>,
+    syn_started_at: Instant,
+    syn_last_sent: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,6 +106,7 @@ pub(crate) enum ConnectionStatus {
 
 impl ConnectionState {
     fn new(host_port: u16, peer_port: u16) -> Self {
+        let now = Instant::now();
         Self {
             seq: rand::random(),
             ack: 0,
@@ -116,6 +119,8 @@ impl ConnectionState {
             bytes_in_flight: 0,
             peer_window: 0,
             peer_wscale: None,
+            syn_started_at: now,
+            syn_last_sent: now,
         }
     }
 }
@@ -244,24 +249,41 @@ impl Adapter {
     // Public API
     // -----------------------------------------------------------------------
 
-    pub(crate) async fn connect(&mut self, port: u16) -> Result<u16, std::io::Error> {
-        let host_port = loop {
+    fn allocate_host_port(&self) -> u16 {
+        loop {
             let p: u16 = rand::random();
-            if !self.states.contains_key(&p) {
-                break p;
+            if p != 0 && !self.states.contains_key(&p) {
+                return p;
             }
-        };
-        let state = ConnectionState::new(host_port, port);
-        self.states.insert(host_port, state);
+        }
+    }
 
-        // Send initial SYN.
-        self.send_syn(host_port).await?;
+    pub(crate) async fn start_connect(&mut self, port: u16) -> Result<u16, std::io::Error> {
+        let host_port = self.allocate_host_port();
+        self.states
+            .insert(host_port, ConnectionState::new(host_port, port));
+        if let Err(e) = self.send_syn(host_port).await {
+            self.states.remove(&host_port);
+            return Err(e);
+        }
+        Ok(host_port)
+    }
+
+    pub(crate) fn discard(&mut self, host_port: u16) {
+        self.states.remove(&host_port);
+    }
+
+    pub(crate) async fn connect(&mut self, port: u16) -> Result<u16, std::io::Error> {
+        let host_port = self.start_connect(port).await?;
 
         // Wait for SYN-ACK, retransmitting the SYN on timeout.
         let start = Instant::now();
         let mut last_syn = Instant::now();
         loop {
-            self.process_tcp_packet().await?;
+            if let Err(e) = self.process_tcp_packet().await {
+                self.states.remove(&host_port);
+                return Err(e);
+            }
 
             if let Some(s) = self.states.get(&host_port) {
                 match s.status {
@@ -278,7 +300,10 @@ impl Adapter {
                         // Retransmit SYN every INITIAL_RTO_MS * 2^retry ms.
                         if last_syn.elapsed() >= std::time::Duration::from_millis(INITIAL_RTO_MS) {
                             debug!("retransmitting SYN for port {host_port}");
-                            self.send_syn(host_port).await?;
+                            if let Err(e) = self.send_syn(host_port).await {
+                                self.states.remove(&host_port);
+                                return Err(e);
+                            }
                             last_syn = Instant::now();
                         }
                     }
@@ -484,6 +509,8 @@ impl Adapter {
     pub(crate) async fn write_buffer_flush(&mut self) -> Result<(), std::io::Error> {
         // Finish writing anything a cancelled flush left behind first.
         self.flush_outbox().await?;
+        // Drive non-blocking connects (SYN retries and 10s timeout) alongside data.
+        self.check_pending_connects().await?;
         // Check retransmissions first so a timed-out connection is marked before
         // we attempt to send new data on it.
         self.check_retransmissions().await?;
@@ -494,7 +521,7 @@ impl Adapter {
             // write buffer is empty or the window is full.
             loop {
                 let chunk: Arc<[u8]> = {
-                    let Some(state) = self.states.get(&hp) else {
+                    let Some(state) = self.states.get_mut(&hp) else {
                         break;
                     };
                     if state.write_buffer.is_empty() {
@@ -509,16 +536,16 @@ impl Adapter {
                     if n == 0 {
                         break;
                     }
-                    let v: Vec<u8> = state.write_buffer.iter().take(n).copied().collect();
+                    // CopiaGo patch: drain before calling `psh`, because `psh`
+                    // advances `seq` and queues the segment into `outbox` before
+                    // its `await`. A cancelled flush must not leave these bytes
+                    // in `write_buffer` to be sent again under a newer `seq`.
+                    let v: Vec<u8> = state.write_buffer.drain(..n).collect();
                     Arc::from(v)
                 };
 
-                let chunk_len = chunk.len();
                 if self.psh(chunk, hp).await.is_err() {
                     break;
-                }
-                if let Some(state) = self.states.get_mut(&hp) {
-                    state.write_buffer.drain(..chunk_len);
                 }
             }
         }
@@ -531,6 +558,47 @@ impl Adapter {
             }
         }
 
+        Ok(())
+    }
+
+    async fn check_pending_connects(&mut self) -> Result<(), std::io::Error> {
+        let host_ports: Vec<u16> = self.states.keys().copied().collect();
+        for hp in host_ports {
+            enum SynAction {
+                Timeout,
+                Retransmit,
+                None,
+            }
+            let action = match self.states.get(&hp) {
+                Some(state) if matches!(state.status, ConnectionStatus::WaitingForSyn) => {
+                    if state.syn_started_at.elapsed() > std::time::Duration::from_secs(10) {
+                        SynAction::Timeout
+                    } else if state.syn_last_sent.elapsed()
+                        >= std::time::Duration::from_millis(INITIAL_RTO_MS)
+                    {
+                        SynAction::Retransmit
+                    } else {
+                        SynAction::None
+                    }
+                }
+                _ => SynAction::None,
+            };
+            match action {
+                SynAction::Timeout => {
+                    if let Some(state) = self.states.get_mut(&hp) {
+                        state.status = ConnectionStatus::Error(ErrorKind::TimedOut);
+                    }
+                }
+                SynAction::Retransmit => {
+                    if let Some(state) = self.states.get_mut(&hp) {
+                        state.syn_last_sent = Instant::now();
+                    }
+                    debug!("retransmitting SYN for port {hp}");
+                    self.send_syn(hp).await?;
+                }
+                SynAction::None => {}
+            }
+        }
         Ok(())
     }
 

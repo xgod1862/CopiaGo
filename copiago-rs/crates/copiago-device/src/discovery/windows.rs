@@ -1,6 +1,6 @@
 //! Owns the native requests and copies callback data before handing it to Tokio.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
@@ -8,8 +8,10 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::ptr::{null, null_mut, without_provenance_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
+use tokio::time::Instant;
 use windows_sys::Win32::Foundation::{
     DNS_REQUEST_PENDING, ERROR_BUFFER_OVERFLOW, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_SUCCESS,
 };
@@ -30,6 +32,8 @@ use windows_sys::core::PCWSTR;
 use super::Advertisement;
 
 const SERVICE: &str = "_remotepairing._tcp.local";
+const MAX_IN_FLIGHT_RESOLVES: usize = 64;
+const RESOLVE_COOLDOWN: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 struct Interface {
@@ -37,26 +41,72 @@ struct Interface {
     ipv6_index: u32,
 }
 
-pub(super) struct Scan {
-    sender: Sender<Event>,
-    receiver: Receiver<Event>,
-    browsers: Vec<Query>,
-    resolves: BTreeMap<usize, (Query, String)>,
-    seen: HashSet<(u32, String)>,
+#[derive(Default)]
+struct ResolveTracker {
+    in_flight: HashSet<(u32, String)>,
+    cooldown: HashMap<(u32, String), Instant>,
 }
 
-enum Event {
-    Browse(Interface, String),
-    Resolve(usize, Option<Advertisement>),
+impl ResolveTracker {
+    fn should_start(&mut self, iface: u32, key: &str, now: Instant) -> bool {
+        if self.cooldown.len() > MAX_IN_FLIGHT_RESOLVES {
+            self.cooldown.retain(|_, expiry| *expiry > now);
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT_RESOLVES {
+            return false;
+        }
+        let entry = (iface, key.to_owned());
+        if self.in_flight.contains(&entry) {
+            return false;
+        }
+        if self
+            .cooldown
+            .get(&entry)
+            .is_some_and(|expiry| now < *expiry)
+        {
+            return false;
+        }
+        self.in_flight.insert(entry);
+        true
+    }
+
+    fn finish(&mut self, iface: u32, key: String, had_usable_address: bool, now: Instant) {
+        let entry = (iface, key);
+        self.in_flight.remove(&entry);
+        if had_usable_address {
+            self.cooldown.insert(entry, now + RESOLVE_COOLDOWN);
+        } else {
+            self.cooldown.remove(&entry);
+        }
+    }
+
+    fn abort(&mut self, iface: u32, key: &str) {
+        self.in_flight.remove(&(iface, key.to_owned()));
+    }
+}
+
+pub(super) struct Scan {
+    browse_rx: Receiver<(Interface, String)>,
+    resolve_tx: UnboundedSender<(usize, Option<Advertisement>)>,
+    resolve_rx: UnboundedReceiver<(usize, Option<Advertisement>)>,
+    browsers: Vec<Query>,
+    resolves: BTreeMap<usize, (Query, String)>,
+    tracker: ResolveTracker,
 }
 
 impl Scan {
     pub(super) fn start() -> io::Result<Self> {
-        let (sender, receiver) = mpsc::channel(64);
+        let (browse_tx, browse_rx) = mpsc::channel(64);
+        let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
         let mut browsers = Vec::new();
         let mut first_error = None;
         for interface in ipv4_interfaces()? {
-            match Query::start(Kind::Browse, interface, SERVICE, &sender) {
+            match Query::start(
+                Kind::Browse,
+                interface,
+                SERVICE,
+                CallbackTarget::Browse(browse_tx.clone()),
+            ) {
                 Ok(query) => browsers.push(query),
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -69,11 +119,12 @@ impl Scan {
             return Err(error);
         }
         Ok(Self {
-            sender,
-            receiver,
+            browse_rx,
+            resolve_tx,
+            resolve_rx,
             browsers,
             resolves: BTreeMap::new(),
-            seen: HashSet::new(),
+            tracker: ResolveTracker::default(),
         })
     }
 
@@ -81,34 +132,44 @@ impl Scan {
         if self.browsers.is_empty() {
             return None;
         }
-        while let Some(event) = self.receiver.recv().await {
-            match event {
-                Event::Browse(interface, name) => {
-                    let key = name.trim_end_matches('.').to_ascii_lowercase();
-                    if self.seen.insert((interface.ipv4_index, key.clone())) {
-                        match Query::start(Kind::Resolve, interface, &name, &self.sender) {
-                            Ok(query) => {
-                                self.resolves.insert(query.id, (query, key));
-                            }
-                            Err(_) => {
-                                self.seen.remove(&(interface.ipv4_index, key));
-                            }
-                        }
-                    }
-                }
-                Event::Resolve(id, result) => {
-                    if let Some((query, key)) = self.resolves.remove(&id)
-                        && result.is_none()
-                    {
-                        self.seen.remove(&(query.interface.ipv4_index, key));
+        loop {
+            tokio::select! {
+                biased;
+                resolve = self.resolve_rx.recv() => {
+                    let (id, result) = resolve?;
+                    if let Some((query, key)) = self.resolves.remove(&id) {
+                        self.tracker.finish(
+                            query.interface.ipv4_index,
+                            key,
+                            result.is_some(),
+                            Instant::now(),
+                        );
                     }
                     if result.is_some() {
                         return result;
                     }
                 }
+                browse = self.browse_rx.recv() => {
+                    let (interface, name) = browse?;
+                    let key = name.trim_end_matches('.').to_ascii_lowercase();
+                    if self.tracker.should_start(interface.ipv4_index, &key, Instant::now()) {
+                        match Query::start(
+                            Kind::Resolve,
+                            interface,
+                            &name,
+                            CallbackTarget::Resolve(self.resolve_tx.clone()),
+                        ) {
+                            Ok(query) => {
+                                self.resolves.insert(query.id, (query, key));
+                            }
+                            Err(_) => {
+                                self.tracker.abort(interface.ipv4_index, &key);
+                            }
+                        }
+                    }
+                }
             }
         }
-        None
     }
 }
 
@@ -133,9 +194,15 @@ struct Query {
 unsafe impl Send for Query {}
 
 #[derive(Clone)]
+enum CallbackTarget {
+    Browse(Sender<(Interface, String)>),
+    Resolve(UnboundedSender<(usize, Option<Advertisement>)>),
+}
+
+#[derive(Clone)]
 struct Callback {
     interface: Interface,
-    sender: Sender<Event>,
+    target: CallbackTarget,
 }
 
 // The opaque context is a number, never a dereferenced pointer. A callback
@@ -149,7 +216,7 @@ impl Query {
         kind: Kind,
         interface: Interface,
         query_name: &str,
-        sender: &Sender<Event>,
+        target: CallbackTarget,
     ) -> io::Result<Self> {
         let id = NEXT_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -164,13 +231,10 @@ impl Query {
             name: query_name.encode_utf16().chain([0]).collect(),
             pending: false,
         };
-        CALLBACKS.lock().unwrap().insert(
-            id,
-            Callback {
-                interface,
-                sender: sender.clone(),
-            },
-        );
+        CALLBACKS
+            .lock()
+            .unwrap()
+            .insert(id, Callback { interface, target });
         let context = without_provenance_mut::<c_void>(id);
         // SAFETY: The request fields are valid for the call. The UTF-16 name and
         // boxed cancellation handle stay allocated for the operation. The
@@ -243,6 +307,7 @@ unsafe extern "system" fn browse_callback(
     };
     if status == ERROR_SUCCESS
         && let Some(callback) = callback
+        && let CallbackTarget::Browse(sender) = &callback.target
     {
         let mut next = records;
         // SAFETY: DNS-SD supplies a linked list valid for the callback.
@@ -254,9 +319,7 @@ unsafe extern "system" fn browse_callback(
                 if let Some(name) = unsafe { read_wide(record.Data.PTR.pNameHost) }
                     && is_service_instance(&name)
                 {
-                    let _ = callback
-                        .sender
-                        .try_send(Event::Browse(callback.interface, name));
+                    let _ = sender.try_send((callback.interface, name));
                 }
             }
         }
@@ -282,6 +345,7 @@ unsafe extern "system" fn resolve_callback(
             instance
                 .as_ref()
                 .map(|service| read_service(service, callback.interface))
+                .filter(|adv| adv.ipv4.is_some() || adv.ipv6.is_some())
         }
     } else {
         None
@@ -290,8 +354,10 @@ unsafe extern "system" fn resolve_callback(
         // SAFETY: The callback transferred ownership of this service instance.
         unsafe { DnsServiceFreeInstance(instance) };
     }
-    if let Some(callback) = callback {
-        let _ = callback.sender.try_send(Event::Resolve(id, result));
+    if let Some(callback) = callback
+        && let CallbackTarget::Resolve(sender) = callback.target
+    {
+        let _ = sender.send((id, result));
     }
 }
 
@@ -519,5 +585,40 @@ mod tests {
         assert_eq!(result.ipv6, Some("[fe80::123%7]:49152".parse().unwrap()));
         assert_eq!(result.identifier.as_deref(), Some("test-id"));
         assert_eq!(result.auth_tag.as_deref(), Some("test-tag"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_tracker_deduplicates_in_flight_and_allows_retries_after_cooldown() {
+        let mut tracker = ResolveTracker::default();
+        let t0 = Instant::now();
+
+        assert!(tracker.should_start(4, "phone._remotepairing._tcp.local", t0));
+        assert!(!tracker.should_start(4, "phone._remotepairing._tcp.local", t0));
+
+        // A failed or empty-address resolve clears in-flight without setting a cooldown.
+        tracker.finish(4, "phone._remotepairing._tcp.local".to_owned(), false, t0);
+        assert!(tracker.should_start(4, "phone._remotepairing._tcp.local", t0));
+
+        // A resolved address applies the short cooldown, then permits re-resolving.
+        tracker.finish(4, "phone._remotepairing._tcp.local".to_owned(), true, t0);
+        assert!(!tracker.should_start(
+            4,
+            "phone._remotepairing._tcp.local",
+            t0 + Duration::from_millis(500),
+        ));
+        assert!(tracker.should_start(4, "phone._remotepairing._tcp.local", t0 + RESOLVE_COOLDOWN,));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_tracker_caps_concurrent_resolves_and_releases_on_abort() {
+        let mut tracker = ResolveTracker::default();
+        let t0 = Instant::now();
+        for index in 0..MAX_IN_FLIGHT_RESOLVES {
+            assert!(tracker.should_start(1, &format!("dev-{index}"), t0));
+        }
+        assert!(!tracker.should_start(1, "overflow", t0));
+
+        tracker.abort(1, "dev-0");
+        assert!(tracker.should_start(1, "overflow", t0));
     }
 }

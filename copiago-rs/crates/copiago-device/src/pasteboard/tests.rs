@@ -30,7 +30,7 @@ enum Request {
     Pull {
         policy: PullPolicy,
         delay: Duration,
-        result: Result<Snapshot, PasteboardError>,
+        result: Result<PullReply, PasteboardError>,
     },
     AlternateListing {
         delay: Duration,
@@ -77,7 +77,7 @@ impl FakeBackend {
         self.push_back(Request::Pull {
             policy,
             delay: Duration::ZERO,
-            result: Ok(snapshot),
+            result: Ok(PullReply::Snapshot(snapshot)),
         })
     }
 
@@ -85,7 +85,15 @@ impl FakeBackend {
         self.push_back(Request::Pull {
             policy,
             delay: Duration::from_secs(seconds),
-            result: Ok(snapshot),
+            result: Ok(PullReply::Snapshot(snapshot)),
+        })
+    }
+
+    fn too_large(self, policy: PullPolicy) -> Self {
+        self.push_back(Request::Pull {
+            policy,
+            delay: Duration::ZERO,
+            result: Ok(PullReply::TooLarge),
         })
     }
 
@@ -155,7 +163,7 @@ impl PasteboardBackend for FakeBackend {
         Self(Rc::clone(&self.0))
     }
 
-    async fn pull(&mut self, policy: PullPolicy) -> Result<Snapshot, PasteboardError> {
+    async fn pull(&mut self, policy: PullPolicy) -> Result<PullReply, PasteboardError> {
         let Some(Request::Pull {
             policy: expected,
             delay,
@@ -313,7 +321,9 @@ fn text_at(count: i64, value: &str) -> Snapshot {
 }
 
 async fn next_update(mut backend: FakeBackend) -> Update {
-    let listing = pull(&mut backend, PullPolicy::AllPromised).await.unwrap();
+    let listing = pull_snapshot(&mut backend, PullPolicy::AllPromised)
+        .await
+        .unwrap();
     let update = read_clip(&mut backend, listing, || Language::ZhCn)
         .await
         .unwrap();
@@ -1807,4 +1817,85 @@ async fn a_download_does_not_hold_up_polls_or_pushes() {
     .unwrap();
     assert_eq!(pushed_at, Some(Duration::from_secs(1)));
     backend.verify();
+}
+
+#[tokio::test]
+async fn secondary_pull_becoming_a_file_offer_is_skipped_and_picked_up_next_poll() {
+    use super::content::DESCRIPTION_BYTES;
+
+    let file_snapshot = || {
+        snapshot(
+            2,
+            &[FILE_DESCRIPTOR, "com.adobe.pdf"],
+            [
+                (FILE_DESCRIPTOR, inline(b"not-a-plist")),
+                ("com.adobe.pdf", promised(1024)),
+            ],
+        )
+    };
+    let update = next_update(
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, &[TEXT], []))
+            .answer(PullPolicy::PromiseSecondary, file_snapshot()),
+    )
+    .await;
+    assert!(update.skipped);
+    assert!(update.event.is_none());
+    assert_eq!(update.change.unwrap().count, 1);
+
+    let follow_up = next_update(
+        FakeBackend::new()
+            .answer(
+                PullPolicy::AllPromised,
+                snapshot(2, &[FILE_DESCRIPTOR, "com.adobe.pdf"], []),
+            )
+            .answer(PullPolicy::Threshold(DESCRIPTION_BYTES), file_snapshot()),
+    )
+    .await;
+    assert!(!follow_up.skipped);
+    assert!(matches!(follow_up.event, Some(DeviceEvent::FileOffer(_))));
+}
+
+#[tokio::test]
+async fn all_resolved_change_mid_read_skips_instead_of_reporting_unavailable_image() {
+    let update = next_update(
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, &[PNG], []))
+            .answer(
+                PullPolicy::PromiseSecondary,
+                snapshot(1, &[PNG], [(PNG, promised(16))]),
+            )
+            .answer(PullPolicy::AllResolved, text_at(2, "newer text")),
+    )
+    .await;
+    assert!(update.skipped);
+    assert!(update.event.is_none());
+    assert_eq!(update.change.unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn oversized_pull_reply_reports_read_failed_without_dropping_session() {
+    for (policy, listing, extra) in [
+        (PullPolicy::PromiseSecondary, snapshot(1, &[TEXT], []), None),
+        (
+            PullPolicy::AllResolved,
+            snapshot(1, &[PNG], []),
+            Some(snapshot(1, &[PNG], [(PNG, promised(16))])),
+        ),
+    ] {
+        let mut backend = FakeBackend::new().answer(PullPolicy::AllPromised, listing);
+        if let Some(secondary) = extra {
+            backend = backend.answer(PullPolicy::PromiseSecondary, secondary);
+        }
+        let update = next_update(backend.too_large(policy)).await;
+        assert!(update.skipped);
+        assert_eq!(update.change.unwrap().count, 1);
+        assert!(matches!(
+            update.event,
+            Some(DeviceEvent::ReadFailed {
+                timed_out: false,
+                ..
+            })
+        ));
+    }
 }

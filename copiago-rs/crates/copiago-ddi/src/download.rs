@@ -243,7 +243,7 @@ impl<'a, F: FnMut(DownloadProgress)> Downloader<'a, F> {
         paths::ensure_data_dir(&device_dir)?;
         let _lock = self.lock(&device_dir)?;
         let folder = device_dir.join(package.folder);
-        if cache_valid(&folder, package) {
+        if self.cache_valid(&folder, package)? {
             self.check_active()?;
             return Ok(folder);
         }
@@ -514,6 +514,36 @@ impl<'a, F: FnMut(DownloadProgress)> Downloader<'a, F> {
         }
     }
 
+    fn cache_valid(&self, folder: &Path, package: &Package) -> Result<bool, DownloadError> {
+        let valid_manifest = plist::Value::from_file(folder.join(MANIFEST))
+            .ok()
+            .and_then(|value| value.into_dictionary())
+            .is_some_and(|manifest| {
+                manifest
+                    .get("ProductBuildVersion")
+                    .and_then(plist::Value::as_string)
+                    == Some(DDI_BUILD)
+            });
+        if !valid_manifest {
+            return Ok(false);
+        }
+        for pin in package.files {
+            if file_size(&folder.join(pin.local)).ok() != Some(Some(pin.bytes)) {
+                return Ok(false);
+            }
+            match self.hash_file(&folder.join(pin.local), pin.bytes) {
+                Ok((bytes, digest)) => {
+                    if bytes != pin.bytes || !digest_matches(digest, pin) {
+                        return Ok(false);
+                    }
+                }
+                Err(DownloadError::Io(_)) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
     fn report(&mut self, switching_source: bool) {
         let elapsed = self.started.elapsed().as_secs_f64();
         let stats = &self.stats;
@@ -592,22 +622,6 @@ fn part_path(ready: &Path) -> PathBuf {
     let mut part = ready.as_os_str().to_os_string();
     part.push(".part");
     PathBuf::from(part)
-}
-
-fn cache_valid(folder: &Path, package: &Package) -> bool {
-    package
-        .files
-        .iter()
-        .all(|pin| file_size(&folder.join(pin.local)).is_ok_and(|size| size == Some(pin.bytes)))
-        && plist::Value::from_file(folder.join(MANIFEST))
-            .ok()
-            .and_then(|value| value.into_dictionary())
-            .is_some_and(|manifest| {
-                manifest
-                    .get("ProductBuildVersion")
-                    .and_then(plist::Value::as_string)
-                    == Some(DDI_BUILD)
-            })
 }
 
 fn file_size(path: &Path) -> io::Result<Option<u64>> {

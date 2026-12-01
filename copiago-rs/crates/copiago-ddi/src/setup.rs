@@ -15,12 +15,16 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use copiago_core::ddi::{DdiCause, DdiStage};
 use idevice::{IdeviceError, provider::RsdProvider, rsd::RsdHandshake};
-use tokio::{sync::mpsc, task, time::timeout};
+use tokio::{
+    sync::mpsc,
+    task,
+    time::{Instant, timeout},
+};
 use tracing::{Dispatch, instrument::WithSubscriber};
 
 use crate::download::{DownloadProgress, DownloadStats, ImageKind, load_image};
@@ -134,7 +138,7 @@ async fn prepare(
         mount::check_device(provider, rsd, &mut log),
     )
     .await;
-    if log.finish(DdiStage::Install, started, checked, None, false)? {
+    if log.finish(DdiStage::Install, started.elapsed(), checked, None, false)? {
         return Ok(());
     }
 
@@ -165,34 +169,47 @@ async fn install_image(
 
     notify(&mut report, SetupUpdate::Preparing)?;
 
-    let started = Instant::now();
-    let finished = timeout(INSTALL_TIMEOUT, async {
-        let prepared = mount::prepare_image(provider, rsd, kind, folder, log).await;
-        let Some(mut mount) = log.finish(Install, started, prepared, None, false)? else {
-            return Ok(());
-        };
-        let ticket = match mount.take_cached_ticket() {
-            Some(ticket) => ticket,
-            None => {
-                let request = mount.signature_request(provider, rsd, log).await;
-                let request = log.finish(Install, started, request, None, false)?;
-                notify(&mut report, SetupUpdate::Signing)?;
-                log.step = "RequestSigningTicket";
-                let sign_started = Instant::now();
-                let signed = within(SIGN_TIMEOUT, request_ticket(request, kind)).await;
-                log.finish(Sign, sign_started, signed, None, true)?
-            }
-        };
-        notify(&mut report, SetupUpdate::Installing)?;
-        let mounted = mount.install(provider, rsd, ticket, log).await;
-        log.finish(Install, started, mounted, None, true)
-    })
+    let mut install_elapsed = Duration::ZERO;
+    let step_started = Instant::now();
+    let prepared = within(
+        INSTALL_TIMEOUT.saturating_sub(install_elapsed),
+        mount::prepare_image(provider, rsd, kind, folder, log),
+    )
     .await;
+    install_elapsed += step_started.elapsed();
+    let Some(mut mount) = log.finish(Install, install_elapsed, prepared, None, false)? else {
+        return Ok(());
+    };
 
-    match finished {
-        Ok(result) => result,
-        Err(_) => log.finish(Install, started, Err(StepError::Timeout), None, false),
-    }
+    let ticket = match mount.take_cached_ticket() {
+        Some(ticket) => ticket,
+        None => {
+            let step_started = Instant::now();
+            let request = within(
+                INSTALL_TIMEOUT.saturating_sub(install_elapsed),
+                mount.signature_request(provider, rsd, log),
+            )
+            .await;
+            install_elapsed += step_started.elapsed();
+            let request = log.finish(Install, install_elapsed, request, None, false)?;
+
+            notify(&mut report, SetupUpdate::Signing)?;
+            log.step = "RequestSigningTicket";
+            let sign_started = Instant::now();
+            let signed = within(SIGN_TIMEOUT, request_ticket(request, kind)).await;
+            log.finish(Sign, sign_started.elapsed(), signed, None, true)?
+        }
+    };
+
+    notify(&mut report, SetupUpdate::Installing)?;
+    let step_started = Instant::now();
+    let mounted = within(
+        INSTALL_TIMEOUT.saturating_sub(install_elapsed),
+        mount.install(provider, rsd, ticket, log),
+    )
+    .await;
+    install_elapsed += step_started.elapsed();
+    log.finish(Install, install_elapsed, mounted, None, true)
 }
 
 fn notify(
@@ -252,7 +269,7 @@ async fn download(
     };
     log.finish(
         DdiStage::Download,
-        started,
+        started.elapsed(),
         result,
         Some(&stats),
         stats.fetched != 0,

@@ -202,3 +202,35 @@ fn data_left_in_the_old_default_install_is_preferred_for_migration() {
     ensure_data_dir(&in_place).unwrap();
     assert_eq!(legacy_source(&in_place, local), local.join(LEGACY_DIR_NAME));
 }
+
+#[test]
+fn installed_upgrade_preserves_dotted_account_name_in_backup() {
+    let dir = TestDir::new();
+    let legacy = dir
+        .path()
+        .join("Programs")
+        .join(LEGACY_INSTALL_DIR_NAME)
+        .join("data")
+        .join("john.doe");
+    let target = dir
+        .path()
+        .join("Programs")
+        .join("CopiaGo")
+        .join("data")
+        .join("john.doe");
+    ensure_data_dir(&legacy).unwrap();
+    ensure_data_dir(&target).unwrap();
+    fs::write(legacy.join("settings.json"), br#"{"pull":true}"#).unwrap();
+
+    assert_eq!(
+        upgrade::prepare(target.clone(), legacy.clone()).unwrap(),
+        target
+    );
+    let expected_backup = legacy.with_added_extension("before-rust-upgrade");
+    assert_eq!(
+        expected_backup.file_name().and_then(|n| n.to_str()),
+        Some("john.doe.before-rust-upgrade")
+    );
+    assert!(expected_backup.is_dir());
+    assert!(!legacy.with_extension("before-rust-upgrade").exists());
+}

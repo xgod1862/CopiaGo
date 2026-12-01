@@ -47,7 +47,7 @@ fn prepare_with_legacy(target: &Path, legacy: &Path) -> io::Result<()> {
     published?;
 
     // Keep an inactive backup of the source after publishing the new directory.
-    let backup = legacy.with_extension("before-rust-upgrade");
+    let backup = legacy.with_added_extension("before-rust-upgrade");
     if !backup.exists() {
         let _ = fs::rename(legacy, backup);
     }

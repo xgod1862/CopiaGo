@@ -343,7 +343,7 @@ impl ListItem {
                 placeholder.Children()?.InsertAtBottom(&tile_fill.visual)?;
             }
             placeholder.Children()?.InsertAtTop(&icon.visual)?;
-            tile.Children()?.InsertAtBottom(&placeholder)?;
+            tile.Children()?.InsertAtTop(&placeholder)?;
             Some(ImageTile {
                 visual: tile,
                 placeholder,

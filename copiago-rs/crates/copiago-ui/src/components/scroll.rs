@@ -291,6 +291,7 @@ impl ScrollView {
     fn place_thumb(&self, offset: f32) -> Result<()> {
         if let Some(bounds) = self.layout.thumb(offset) {
             self.thumb.visual.SetIsVisible(true)?;
+            self.thumb.visual.SetSize(bounds.size())?;
             self.thumb.geometry.SetSize(bounds.size())?;
             self.thumb.visual.SetOffset(self.thumb_origin(bounds))
         } else {

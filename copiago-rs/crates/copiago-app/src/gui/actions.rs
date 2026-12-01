@@ -62,7 +62,8 @@ impl Host<'_> {
             HistoryAction::RespondToOffer { id, accept } => self.answer_file_offer(id, accept),
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
-            HistoryAction::OpenUpdate => self.open_update(),
+            // The footer link leads to the update card at the top of Settings.
+            HistoryAction::OpenUpdate => self.navigate(Screen::Settings, now),
         }
     }
 
@@ -113,6 +114,28 @@ impl Host<'_> {
                     return;
                 }
                 SettingsEffect::OpenUpdate => self.open_update(),
+                SettingsEffect::DownloadUpdate => {
+                    self.updater.download(self.settings.language());
+                    self.publish_update();
+                }
+                SettingsEffect::CancelUpdate => {
+                    self.updater.cancel();
+                    self.publish_update();
+                }
+                SettingsEffect::InstallUpdate => {
+                    self.updater.request_install();
+                    self.publish_update();
+                }
+                SettingsEffect::ConfirmInstall => {
+                    self.quit = self.updater.confirm_install();
+                    self.publish_update();
+                }
+                SettingsEffect::RevealUpdate => {
+                    if let Err(notice) = self.updater.reveal() {
+                        self.settings.set_notice(Some(notice));
+                    }
+                }
+                SettingsEffect::QuitForUpdate => self.quit = true,
                 SettingsEffect::CopyDiagnostics => self.copy_diagnostics(),
                 SettingsEffect::ReportIssue => self.report_issue(),
                 SettingsEffect::Close => {
@@ -143,8 +166,9 @@ impl Host<'_> {
             SettingsChange::History(_) | SettingsChange::PcHistory(_) => self.refresh_entries(),
             SettingsChange::Notifications(enabled) => self.tray.set_notifications_enabled(enabled),
             SettingsChange::UpdateCheck(enabled) => {
-                self.update.set_enabled(enabled);
-                self.show_release(now);
+                self.updater.set_enabled(enabled);
+                self.publish_update();
+                self.redraw(now);
             }
             _ => {}
         }
@@ -300,11 +324,7 @@ impl Host<'_> {
     }
 
     fn open_update(&mut self) {
-        if self
-            .update
-            .release()
-            .is_some_and(|release| release.open().is_err())
-        {
+        if self.updater.open_page().is_err() {
             let warning = message!("无法打开浏览器");
             self.settings.set_notice(Some(warning.clone()));
             self.set_status(warning, StatusTone::Warning);

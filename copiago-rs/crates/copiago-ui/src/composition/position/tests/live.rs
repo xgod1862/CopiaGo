@@ -281,7 +281,11 @@ fn small_work_areas_keep_real_windows_and_recovery_actions_reachable() -> Result
         can_retry: true,
         ..Default::default()
     });
-    page.set_update(Some("2.0".into()));
+    page.set_update(Some(&crate::settings_page::UpdateState::available(
+        "2.0",
+        crate::settings_page::UpdatePackage::Installer,
+        3_767_400,
+    )));
 
     // Supply physical work areas to the real presenter without changing any display settings.
     for (width, height, dpi) in [(1280, 720, 144), (1024, 600, 192), (1280, 480, 288)] {

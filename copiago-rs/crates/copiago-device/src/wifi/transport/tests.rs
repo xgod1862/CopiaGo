@@ -8,8 +8,8 @@ use std::{
 };
 
 use idevice::tcp::{
-    adapter::Adapter,
-    packets::{Ipv6Packet, ProtocolNumber, TcpFlags, TcpPacket},
+    adapter::{Adapter, TcpDiagnosticEvent},
+    packets::{Ipv6Packet, ProtocolNumber, TcpFlags, TcpPacket, icmpv6_packet_too_big, mss_option},
     stream::AdapterStream,
 };
 use tokio::{
@@ -414,4 +414,554 @@ async fn cancelled_connect_closes_late_syn_ack_without_leaking() {
         }
     }
     assert!(saw_fin, "abandoned connect must send FIN on late SYN-ACK");
+}
+
+const TEST_HOST_IP: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+const TEST_PEER_IP: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
+async fn read_ip6_raw(peer: &mut DuplexStream) -> Vec<u8> {
+    let mut header = [0u8; 40];
+    timeout(Duration::from_secs(5), peer.read_exact(&mut header))
+        .await
+        .expect("timed out waiting for IPv6 header")
+        .unwrap();
+    assert_eq!(header[0] >> 4, 6, "expected IPv6 packet");
+    let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    let mut full = Vec::with_capacity(40 + len);
+    full.extend_from_slice(&header);
+    full.resize(40 + len, 0);
+    timeout(Duration::from_secs(5), peer.read_exact(&mut full[40..]))
+        .await
+        .expect("timed out waiting for IPv6 payload")
+        .unwrap();
+    full
+}
+
+async fn send_peer_tcp(
+    peer: &mut DuplexStream,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: TcpFlags,
+    options: &[u8],
+) {
+    let tcp = TcpPacket::create(
+        IpAddr::V6(TEST_PEER_IP),
+        IpAddr::V6(TEST_HOST_IP),
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        65535,
+        options,
+        &[],
+    );
+    let ip = Ipv6Packet::create(TEST_PEER_IP, TEST_HOST_IP, ProtocolNumber::Tcp, 64, &tcp);
+    peer.write_all(&ip).await.unwrap();
+}
+
+/// Workspace-level regression test (executed by Windows CI) covering peer MSS
+/// negotiation on concurrent streams and handshake diagnostic recording.
+#[tokio::test(start_paused = true)]
+async fn upload_segments_respect_peer_and_tunnel_mss() {
+    let (stream_end, mut peer) = duplex(1 << 17);
+    let mut adapter = Adapter::new(
+        Box::new(stream_end),
+        TEST_HOST_IP.into(),
+        TEST_PEER_IP.into(),
+    );
+    adapter.set_mss(15_940).set_advertised_mss(Some(15_940));
+    let mut handle = adapter.to_async_handle();
+
+    let upload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+    let cases: [(&[u8], Option<u16>, usize, u16); 4] = [
+        (&[1, 3, 3, 8, 2, 4, 0x05, 0xa0], Some(1440), 1440, 5100),
+        (&[], None, 1220, 5101),
+        (&[2, 4, 0, 0], None, 1220, 5102),
+        (&[2, 4, 0x50, 0x00], Some(20_480), 15_940, 5103),
+    ];
+
+    let mut opened = Vec::new();
+    for (options, expected_adv, expected_limit, port) in cases {
+        let mut h = handle.clone();
+        let connect = tokio::spawn(async move { h.connect(port).await.unwrap() });
+        let syn_raw = read_ip6_raw(&mut peer).await;
+        let syn = TcpPacket::parse(&syn_raw[40..]).unwrap();
+        assert!(syn.flags.syn);
+        let base_seq = syn.sequence_number.wrapping_add(1);
+        send_peer_tcp(
+            &mut peer,
+            port,
+            syn.source_port,
+            1000,
+            base_seq,
+            TcpFlags {
+                syn: true,
+                ack: true,
+                ..Default::default()
+            },
+            options,
+        )
+        .await;
+        let ack_raw = read_ip6_raw(&mut peer).await;
+        assert!(TcpPacket::parse(&ack_raw[40..]).unwrap().flags.ack);
+        let stream = connect.await.unwrap();
+        let hs = handle.last_handshake().expect("handshake recorded");
+        assert_eq!(hs.advertised_peer_mss, expected_adv);
+        assert_eq!(hs.effective_mss, expected_limit);
+        opened.push((stream, port, syn.source_port, base_seq, expected_limit));
+    }
+
+    for (mut stream, port, hp, base_seq, limit) in opened {
+        stream.write_all(&upload).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut got = Vec::new();
+        let mut next_seq = base_seq;
+        while got.len() < upload.len() {
+            let raw = read_ip6_raw(&mut peer).await;
+            let pkt = TcpPacket::parse(&raw[40..]).unwrap();
+            if pkt.payload.is_empty() {
+                continue;
+            }
+            assert_eq!(pkt.source_port, hp);
+            assert_eq!(pkt.destination_port, port);
+            assert!(
+                pkt.payload.len() <= limit,
+                "segment {} exceeded negotiated limit {limit}",
+                pkt.payload.len()
+            );
+            assert_eq!(pkt.sequence_number, next_seq);
+            got.extend_from_slice(&pkt.payload);
+            next_seq = next_seq.wrapping_add(pkt.payload.len() as u32);
+            send_peer_tcp(
+                &mut peer,
+                port,
+                hp,
+                1001,
+                next_seq,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await;
+        }
+        assert_eq!(got, upload);
+        drop(stream);
+    }
+    let _ = handle.close().await;
+}
+
+/// Workspace-level regression test: ICMPv6 Packet Too Big shrinks an active upload's MSS
+/// and lets the transfer complete even when SYN-ACK advertised a larger MSS.
+#[tokio::test(start_paused = true)]
+async fn icmpv6_packet_too_big_shrinks_mss_and_recovers_upload() {
+    let (stream_end, mut peer) = duplex(1 << 17);
+    let mut adapter = Adapter::new(
+        Box::new(stream_end),
+        TEST_HOST_IP.into(),
+        TEST_PEER_IP.into(),
+    );
+    adapter.set_mss(15_940).set_advertised_mss(Some(15_940));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    adapter.set_diagnostic_hook(move |ev| events_cb.lock().unwrap().push(ev));
+    let mut handle = adapter.to_async_handle();
+
+    let mut h = handle.clone();
+    let connect = tokio::spawn(async move { h.connect(5200).await.unwrap() });
+    let syn_raw = read_ip6_raw(&mut peer).await;
+    let syn = TcpPacket::parse(&syn_raw[40..]).unwrap();
+    let base_seq = syn.sequence_number.wrapping_add(1);
+    let mss = mss_option(15_940);
+    send_peer_tcp(
+        &mut peer,
+        5200,
+        syn.source_port,
+        2000,
+        base_seq,
+        TcpFlags {
+            syn: true,
+            ack: true,
+            ..Default::default()
+        },
+        &mss,
+    )
+    .await;
+    let _ = read_ip6_raw(&mut peer).await;
+    let mut stream = connect.await.unwrap();
+
+    let upload: Vec<u8> = (0..20_000).map(|i| (i % 241) as u8).collect();
+    stream.write_all(&upload).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut received = Vec::new();
+    let mut next_seq = base_seq;
+    let mut sent_ptb = false;
+    while received.len() < upload.len() {
+        let raw = read_ip6_raw(&mut peer).await;
+        let pkt = TcpPacket::parse(&raw[40..]).unwrap();
+        if pkt.payload.is_empty() {
+            continue;
+        }
+        if raw.len() > 1500 {
+            if !sent_ptb {
+                // The outer sender can be a router. An earlier invalid report must
+                // neither lower the limit nor prevent the valid report from taking effect.
+                let router = "fd00::ab".parse().unwrap();
+                for (sender, mtu) in [(TEST_PEER_IP, 1279), (router, 1500)] {
+                    let ptb = icmpv6_packet_too_big(sender, TEST_HOST_IP, mtu, &raw);
+                    let ip =
+                        Ipv6Packet::create(sender, TEST_HOST_IP, ProtocolNumber::Icmpv6, 64, &ptb);
+                    peer.write_all(&ip).await.unwrap();
+                }
+                sent_ptb = true;
+            }
+            continue;
+        }
+        assert!(pkt.payload.len() <= 1440);
+        if pkt.sequence_number == next_seq {
+            received.extend_from_slice(&pkt.payload);
+            next_seq = next_seq.wrapping_add(pkt.payload.len() as u32);
+        }
+        send_peer_tcp(
+            &mut peer,
+            5200,
+            syn.source_port,
+            2001,
+            next_seq,
+            TcpFlags {
+                ack: true,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await;
+    }
+
+    assert_eq!(received, upload);
+    assert!(events.lock().unwrap().iter().any(|ev| matches!(
+        ev,
+        TcpDiagnosticEvent::PacketTooBig {
+            reported_mtu: 1500,
+            new_mss: 1440,
+            ..
+        }
+    )));
+    drop(stream);
+    let _ = handle.close().await;
+}
+
+/// Workspace-level regression test: a silent MTU black hole (dropping >1280 B IPv6 packets
+/// without ICMPv6 PTB) recovers automatically via baseline MSS fallback instead of timing out.
+#[tokio::test(start_paused = true)]
+async fn silent_mtu_blackhole_falls_back_to_ipv6_min_mss_and_recovers() {
+    let (stream_end, mut peer) = duplex(1 << 17);
+    let mut adapter = Adapter::new(
+        Box::new(stream_end),
+        TEST_HOST_IP.into(),
+        TEST_PEER_IP.into(),
+    );
+    adapter.set_mss(15_940).set_advertised_mss(Some(15_940));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    adapter.set_diagnostic_hook(move |ev| events_cb.lock().unwrap().push(ev));
+    let mut handle = adapter.to_async_handle();
+
+    let mut h = handle.clone();
+    let connect = tokio::spawn(async move { h.connect(5300).await.unwrap() });
+    let syn_raw = read_ip6_raw(&mut peer).await;
+    let syn = TcpPacket::parse(&syn_raw[40..]).unwrap();
+    let base_seq = syn.sequence_number.wrapping_add(1);
+    let mss = mss_option(15_940);
+    send_peer_tcp(
+        &mut peer,
+        5300,
+        syn.source_port,
+        3000,
+        base_seq,
+        TcpFlags {
+            syn: true,
+            ack: true,
+            ..Default::default()
+        },
+        &mss,
+    )
+    .await;
+    let _ = read_ip6_raw(&mut peer).await;
+    let mut stream = connect.await.unwrap();
+
+    let upload: Vec<u8> = (0..10_000).map(|i| (i % 239) as u8).collect();
+    stream.write_all(&upload).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut received = Vec::new();
+    let mut next_seq = base_seq;
+    while received.len() < upload.len() {
+        let raw = read_ip6_raw(&mut peer).await;
+        let pkt = TcpPacket::parse(&raw[40..]).unwrap();
+        if pkt.payload.is_empty() || raw.len() > 1280 {
+            continue;
+        }
+        assert!(pkt.payload.len() <= 1220);
+        if pkt.sequence_number == next_seq {
+            received.extend_from_slice(&pkt.payload);
+            next_seq = next_seq.wrapping_add(pkt.payload.len() as u32);
+        }
+        send_peer_tcp(
+            &mut peer,
+            5300,
+            syn.source_port,
+            3001,
+            next_seq,
+            TcpFlags {
+                ack: true,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await;
+    }
+
+    assert_eq!(received, upload);
+    assert!(events.lock().unwrap().iter().any(|ev| matches!(
+        ev,
+        TcpDiagnosticEvent::MssBlackholeFallback {
+            old_mss: 15_940,
+            new_mss: 1220,
+            ..
+        }
+    )));
+    drop(stream);
+    let _ = handle.close().await;
+}
+
+/// Workspace-level regression test: partial ACKs trim the head segment and complete upload;
+/// total loss emits a timeout diagnostic snapshot that survives connection cleanup.
+#[tokio::test(start_paused = true)]
+async fn partial_ack_recovers_and_total_timeout_preserves_diagnostic_snapshot() {
+    let (stream_end, mut peer) = duplex(1 << 17);
+    let mut adapter = Adapter::new(
+        Box::new(stream_end),
+        TEST_HOST_IP.into(),
+        TEST_PEER_IP.into(),
+    );
+    adapter.set_mss(15_940);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    adapter.set_diagnostic_hook(move |ev| events_cb.lock().unwrap().push(ev));
+    let mut handle = adapter.to_async_handle();
+
+    // Stream 1: partial ACK advances the head segment cleanly.
+    let mut h1 = handle.clone();
+    let c1 = tokio::spawn(async move { h1.connect_tracked(5400).await.unwrap() });
+    let syn1 = TcpPacket::parse(&read_ip6_raw(&mut peer).await[40..]).unwrap();
+    let seq1 = syn1.sequence_number.wrapping_add(1);
+    let mss = mss_option(15_940);
+    send_peer_tcp(
+        &mut peer,
+        5400,
+        syn1.source_port,
+        4000,
+        seq1,
+        TcpFlags {
+            syn: true,
+            ack: true,
+            ..Default::default()
+        },
+        &mss,
+    )
+    .await;
+    let _ = read_ip6_raw(&mut peer).await;
+    let (mut s1, first_receipt) = c1.await.unwrap();
+    s1.write_all(&[0x77; 2000]).await.unwrap();
+    s1.flush().await.unwrap();
+
+    let first = TcpPacket::parse(&read_ip6_raw(&mut peer).await[40..]).unwrap();
+    assert_eq!(first.payload.len(), 2000);
+    // Partially ACK 500 bytes, then expect retransmission of the remaining 1500 bytes.
+    send_peer_tcp(
+        &mut peer,
+        5400,
+        syn1.source_port,
+        4001,
+        seq1.wrapping_add(500),
+        TcpFlags {
+            ack: true,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await;
+    let tail = TcpPacket::parse(&read_ip6_raw(&mut peer).await[40..]).unwrap();
+    assert_eq!(tail.sequence_number, seq1.wrapping_add(500));
+    assert_eq!(tail.payload.len(), 1500);
+    // Acknowledge the full 2000 bytes alongside a 2-byte reply so reading it guarantees
+    // the adapter task has processed the ACK before we inspect the snapshot.
+    let done_tcp = TcpPacket::create(
+        IpAddr::V6(TEST_PEER_IP),
+        IpAddr::V6(TEST_HOST_IP),
+        5400,
+        syn1.source_port,
+        4001,
+        seq1.wrapping_add(2000),
+        TcpFlags {
+            psh: true,
+            ack: true,
+            ..Default::default()
+        },
+        65535,
+        &[],
+        b"ok",
+    );
+    let done_ip = Ipv6Packet::create(
+        TEST_PEER_IP,
+        TEST_HOST_IP,
+        ProtocolNumber::Tcp,
+        64,
+        &done_tcp,
+    );
+    peer.write_all(&done_ip).await.unwrap();
+    let mut ack_reply = [0u8; 2];
+    timeout(Duration::from_secs(5), s1.read_exact(&mut ack_reply))
+        .await
+        .expect("timed out waiting for peer ack reply")
+        .unwrap();
+    assert_eq!(&ack_reply, b"ok");
+    let partial_snap = handle.snapshot().await.expect("live snapshot");
+    assert_eq!(partial_snap.partial_acks, 1);
+    assert_eq!(partial_snap.bytes_acked, 2000);
+    drop(s1);
+    // Drain ACK for "ok" and FIN for stream 1 before starting stream 2.
+    loop {
+        let pkt = TcpPacket::parse(&read_ip6_raw(&mut peer).await[40..]).unwrap();
+        if pkt.destination_port == 5400 && pkt.flags.fin {
+            break;
+        }
+    }
+
+    // Stream 2: peer drops every data segment -> times out and preserves diagnostic snapshot.
+    let mut h2 = handle.clone();
+    let c2 = tokio::spawn(async move { h2.connect_tracked(5401).await.unwrap() });
+    let syn2 = TcpPacket::parse(&read_ip6_raw(&mut peer).await[40..]).unwrap();
+    let seq2 = syn2.sequence_number.wrapping_add(1);
+    send_peer_tcp(
+        &mut peer,
+        5401,
+        syn2.source_port,
+        5000,
+        seq2,
+        TcpFlags {
+            syn: true,
+            ack: true,
+            ..Default::default()
+        },
+        &mss,
+    )
+    .await;
+    let _ = read_ip6_raw(&mut peer).await;
+    let (mut s2, second_receipt) = c2.await.unwrap();
+    s2.write_all(&[0x99; 4000]).await.unwrap();
+    s2.flush().await.unwrap();
+
+    let drain = tokio::spawn(async move {
+        while timeout(Duration::from_secs(20), peer.read(&mut [0u8; 4096]))
+            .await
+            .is_ok_and(|res| res.is_ok_and(|n| n > 0))
+        {}
+    });
+    let mut buf = [0u8; 16];
+    let err = timeout(Duration::from_secs(20), s2.read(&mut buf))
+        .await
+        .expect("stream should fail on retransmit timeout")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    let timeout_snap = handle
+        .snapshot()
+        .await
+        .expect("timeout snapshot must be preserved");
+    // Read the first stream's receipt *after* the second stream failed. A tunnel-wide
+    // lookup here would silently attribute stream 2's timeout to stream 1.
+    let first = first_receipt.await.unwrap();
+    assert_eq!(first.bytes_acked, 2000);
+    assert_eq!(first.bytes_in_flight, 0);
+    assert_eq!(second_receipt.await.unwrap(), timeout_snap);
+    assert_eq!(timeout_snap.head_retries, 5);
+    assert!(timeout_snap.blackhole_fallback);
+    assert_eq!(timeout_snap.effective_mss, 1220);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, TcpDiagnosticEvent::RetransmitTimeout(_)))
+    );
+
+    let _ = handle.close().await;
+    drain.abort();
+}
+
+/// Reopening the image mounter replaces its receipt; opening a different service must not.
+#[tokio::test(start_paused = true)]
+async fn upload_snapshot_follows_mounter_reconnect_only() {
+    use crate::tcp_diag::upload::SetupTransport;
+    use idevice::{RsdService, mobile_image_mounter::ImageMounter, provider::RsdProvider, rsd};
+
+    let mounter = 5500;
+    let service = rsd::RsdService {
+        entitlement: String::new(),
+        port: mounter,
+        uses_remote_xpc: false,
+        features: None,
+        service_version: None,
+    };
+    let rsd = rsd::RsdHandshake {
+        services: [(ImageMounter::rsd_service_name().into_owned(), service)].into(),
+        protocol_version: 1,
+        properties: Default::default(),
+        uuid: String::new(),
+    };
+    let (end, mut peer) = duplex(8192);
+    let mut adapter =
+        Adapter::new(Box::new(end), TEST_HOST_IP.into(), TEST_PEER_IP.into()).to_async_handle();
+    let mut provider = SetupTransport::new(&mut adapter, &rsd);
+    assert!(provider.final_snapshot().await.is_none());
+    for (port, size) in [(mounter, 3), (mounter, 7), (5501, 15)] {
+        let (result, ()) = tokio::join!(provider.connect_to_service_port(port), async {
+            let syn = read_ip6_tcp(&mut peer).await;
+            send_peer_tcp(
+                &mut peer,
+                port,
+                syn.source_port,
+                100,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await;
+            assert!(read_ip6_tcp(&mut peer).await.flags.ack);
+        });
+        let mut stream = result.unwrap();
+        stream.write_all(&vec![0x55; size]).await.unwrap();
+        assert_eq!(read_ip6_tcp(&mut peer).await.payload.len(), size);
+        drop(stream);
+        assert!(read_ip6_tcp(&mut peer).await.flags.fin);
+    }
+    assert_eq!(
+        provider
+            .final_snapshot()
+            .await
+            .expect("reopened mounter")
+            .bytes_sent,
+        7
+    );
+    assert!(provider.final_snapshot().await.is_none());
 }

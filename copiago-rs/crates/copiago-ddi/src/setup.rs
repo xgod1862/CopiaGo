@@ -48,6 +48,8 @@ pub enum SetupError {
     Canceled,
     DeveloperModeRequired,
     Failed {
+        /// Fixed name of the operation that failed; never contains device-supplied data.
+        step: &'static str,
         stage: DdiStage,
         timed_out: bool,
         cause: DdiCause,

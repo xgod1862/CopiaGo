@@ -13,6 +13,8 @@ pub mod file_bench;
 #[cfg(windows)]
 mod pasteboard;
 #[cfg(windows)]
+mod tcp_diag;
+#[cfg(windows)]
 mod usb;
 #[cfg(windows)]
 mod wifi;

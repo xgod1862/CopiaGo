@@ -5,7 +5,10 @@ use std::{
     mem::MaybeUninit,
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     path::Path,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -24,10 +27,19 @@ const ROLLED_LOG: &str = "developer-setup.log.1";
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// Counts chunks accepted by the local writer. They may still be queued or unacknowledged.
+pub(super) struct UploadProgress {
+    pub image_bytes: usize,
+    pub ticket_bytes: usize,
+    pub total_chunks: usize,
+    pub chunks_queued: Arc<AtomicUsize>,
+}
+
 /// Per-attempt state so a deadline can report the operation it interrupted.
 pub(super) struct SetupLog<'a> {
     pub data_root: &'a Path,
     pub step: &'static str,
+    pub upload: Option<UploadProgress>,
 }
 
 impl<'a> SetupLog<'a> {
@@ -35,6 +47,7 @@ impl<'a> SetupLog<'a> {
         Self {
             data_root,
             step: "ConnectImageMounter",
+            upload: None,
         }
     }
 
@@ -68,8 +81,18 @@ impl<'a> SetupLog<'a> {
             StepError::Device { detail, .. } => format!(" detail=\"{detail}\""),
             _ => String::new(),
         };
+        let upload = match &self.upload {
+            Some(upload) if self.step == "UploadImage" => format!(
+                " image_bytes={} ticket_bytes={} chunks_queued={}/{}",
+                upload.image_bytes,
+                upload.ticket_bytes,
+                upload.chunks_queued.load(Ordering::Relaxed),
+                upload.total_chunks,
+            ),
+            _ => String::new(),
+        };
         diagnostic::event(format_args!(
-            "event=setup_step_failed stage={stage:?} step={} error={} cause={cause:?} ms={}{detail}",
+            "event=setup_step_failed stage={stage:?} step={} error={} cause={cause:?} ms={}{upload}{detail}",
             self.step,
             error_label(&status),
             elapsed.as_millis(),
@@ -89,6 +112,7 @@ impl<'a> SetupLog<'a> {
             stats,
         );
         Err(SetupError::Failed {
+            step: self.step,
             stage,
             timed_out,
             cause,

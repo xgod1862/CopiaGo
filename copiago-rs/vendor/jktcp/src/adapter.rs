@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::ErrorKind,
     net::IpAddr,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[cfg(feature = "pcap")]
@@ -45,6 +45,8 @@ const MAX_RETRIES: u32 = 5;
 const INITIAL_RTO_MS: u64 = 200;
 
 const OUR_WSCALE: u8 = 8;
+/// Raw window field used in every segment we send. Scaling starts after negotiation.
+const ADVERTISED_WINDOW: u16 = u16::MAX - 1;
 
 /// Default cap on bytes in flight per connection, in bytes. Overridden via
 /// [`Adapter::set_send_window`].
@@ -73,14 +75,100 @@ impl UnackedSegment {
     }
 }
 
+/// Negotiated parameters observed in the peer's SYN-ACK (no addresses or ports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeDiagnostic {
+    pub advertised_peer_mss: Option<u16>,
+    pub peer_mss: usize,
+    pub effective_mss: usize,
+    pub peer_wscale: Option<u8>,
+    pub peer_window: u32,
+}
+
+/// Per-connection counters and limits for diagnostics (no addresses, ports, or payloads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpDiagnosticSnapshot {
+    pub tunnel_mss: usize,
+    pub advertised_peer_mss: Option<u16>,
+    pub peer_mss: usize,
+    pub effective_mss: usize,
+    pub peer_window: u32,
+    pub peer_wscale: Option<u8>,
+    pub bytes_sent: u64,
+    pub bytes_acked: u64,
+    pub bytes_in_flight: usize,
+    pub write_buffered: usize,
+    pub head_segment_len: usize,
+    pub head_retries: u32,
+    pub retransmits: u32,
+    pub partial_acks: u32,
+    pub ptb_count: u32,
+    pub last_ptb_mtu: Option<u32>,
+    pub blackhole_fallback: bool,
+    pub other_proto_packets: u32,
+}
+
+/// Notable TCP recovery and failure events emitted to an optional diagnostic hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpDiagnosticEvent {
+    /// Peer replied with ICMPv6 Packet Too Big and the connection shrank its MSS.
+    PacketTooBig {
+        reported_mtu: u32,
+        old_mss: usize,
+        new_mss: usize,
+        bytes_in_flight: usize,
+    },
+    /// Repeated retransmission timeouts on an oversized segment triggered RFC minimum MSS fallback.
+    MssBlackholeFallback {
+        old_mss: usize,
+        new_mss: usize,
+        head_segment_len: usize,
+        bytes_in_flight: usize,
+        write_buffered: usize,
+    },
+    /// Connection exhausted MAX_RETRIES without ACK progress and was closed with TimedOut.
+    RetransmitTimeout(TcpDiagnosticSnapshot),
+    /// Peer reset the connection with RST.
+    Reset(TcpDiagnosticSnapshot),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TunnelDiagnosticState {
+    pub last_handshake: Option<HandshakeDiagnostic>,
+    pub last_error_snapshot: Option<TcpDiagnosticSnapshot>,
+    pub last_closed_snapshot: Option<TcpDiagnosticSnapshot>,
+}
+
+struct DiagnosticHook(Arc<dyn Fn(TcpDiagnosticEvent) + Send + Sync>);
+
+impl std::fmt::Debug for DiagnosticHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DiagnosticHook")
+    }
+}
+
+/// RFC 9293 §3.7.1 baseline MSS when SYN-ACK omits MSS or a path black-holes larger packets.
+fn baseline_mss(peer_ip: IpAddr) -> usize {
+    if peer_ip.is_ipv4() { 536 } else { 1220 }
+}
+
 // ---------------------------------------------------------------------------
 // Connection state
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+struct ReceivedIp {
+    source: IpAddr,
+    destination: IpAddr,
+    protocol: u8,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug)]
 struct ConnectionState {
     /// Next sequence number we will send.
     seq: u32,
+    /// Exclusive end of original transmissions. Re-segmentation rewinds only `seq`.
+    sent_end: u32,
     /// Next sequence number we expect from the peer (= what we put in ACK field).
     ack: u32,
     host_port: u16,
@@ -93,6 +181,19 @@ struct ConnectionState {
     bytes_in_flight: usize,
     peer_window: u32,
     peer_wscale: Option<u8>,
+    /// Raw usable MSS option advertised by the peer in SYN-ACK, if any.
+    advertised_peer_mss: Option<u16>,
+    /// Maximum TCP payload this peer accepts, independent of our advertised MSS.
+    peer_mss: usize,
+    bytes_sent: u64,
+    bytes_acked: u64,
+    retransmits: u32,
+    partial_acks: u32,
+    ptb_count: u32,
+    last_ptb_mtu: Option<u32>,
+    blackhole_fallback: bool,
+    /// Optional one-shot receipt for this connection only, even if its port is reused.
+    final_snapshot: Option<tokio::sync::oneshot::Sender<TcpDiagnosticSnapshot>>,
     syn_started_at: Instant,
     syn_last_sent: Instant,
 }
@@ -105,10 +206,12 @@ pub(crate) enum ConnectionStatus {
 }
 
 impl ConnectionState {
-    fn new(host_port: u16, peer_port: u16) -> Self {
+    fn new(host_port: u16, peer_port: u16, peer_ip: IpAddr) -> Self {
         let now = Instant::now();
+        let seq = rand::random();
         Self {
-            seq: rand::random(),
+            seq,
+            sent_end: seq,
             ack: 0,
             host_port,
             peer_port,
@@ -119,10 +222,88 @@ impl ConnectionState {
             bytes_in_flight: 0,
             peer_window: 0,
             peer_wscale: None,
+            advertised_peer_mss: None,
+            // RFC 9293 §3.7.1 defaults if the SYN-ACK omits a usable MSS.
+            peer_mss: baseline_mss(peer_ip),
+            bytes_sent: 0,
+            bytes_acked: 0,
+            retransmits: 0,
+            partial_acks: 0,
+            ptb_count: 0,
+            last_ptb_mtu: None,
+            blackhole_fallback: false,
+            final_snapshot: None,
             syn_started_at: now,
             syn_last_sent: now,
         }
     }
+
+    /// A retransmission can rewind the cursor and leave previously sent bytes queued again.
+    /// When the probe is fully acknowledged, the cursor is the first of those outstanding bytes.
+    fn has_outstanding_sequence(&self, seq: u32) -> bool {
+        let oldest = self.unacked.front().map_or(self.seq, |seg| seg.seq);
+        seq_lte(oldest, seq) && seq_lt(seq, self.sent_end)
+    }
+
+    fn snapshot(&self, tunnel_mss: usize, other_proto_packets: u32) -> TcpDiagnosticSnapshot {
+        let head = self.unacked.front();
+        TcpDiagnosticSnapshot {
+            tunnel_mss,
+            advertised_peer_mss: self.advertised_peer_mss,
+            peer_mss: self.peer_mss,
+            effective_mss: tunnel_mss.min(self.peer_mss),
+            peer_window: self.peer_window,
+            peer_wscale: self.peer_wscale,
+            bytes_sent: self.bytes_sent,
+            bytes_acked: self.bytes_acked,
+            bytes_in_flight: self.bytes_in_flight,
+            write_buffered: self.write_buffer.len(),
+            head_segment_len: head.map_or(0, |seg| seg.data.len()),
+            head_retries: head.map_or(0, |seg| seg.retries),
+            retransmits: self.retransmits,
+            partial_acks: self.partial_acks,
+            ptb_count: self.ptb_count,
+            last_ptb_mtu: self.last_ptb_mtu,
+            blackhole_fallback: self.blackhole_fallback,
+            other_proto_packets,
+        }
+    }
+}
+
+/// Shrink the head unacked segment to at most `new_mss` bytes and return all
+/// remaining in-flight bytes back to the front of `write_buffer` so they will
+/// be re-segmented under the smaller MSS once the head probe is acknowledged.
+fn resegment_unacked(state: &mut ConnectionState, new_mss: usize) -> Option<(u32, Arc<[u8]>)> {
+    if new_mss == 0 || !state.unacked.iter().any(|seg| seg.data.len() > new_mss) {
+        return None;
+    }
+    let first = state.unacked.pop_front()?;
+    let head_len = first.data.len().min(new_mss);
+    let mut requeued = Vec::with_capacity(state.bytes_in_flight.saturating_sub(head_len));
+    if head_len < first.data.len() {
+        requeued.extend_from_slice(&first.data[head_len..]);
+    }
+    while let Some(seg) = state.unacked.pop_front() {
+        requeued.extend_from_slice(&seg.data);
+    }
+    for byte in requeued.into_iter().rev() {
+        state.write_buffer.push_front(byte);
+    }
+    let head_data: Arc<[u8]> = if head_len == first.data.len() {
+        first.data
+    } else {
+        Arc::from(&first.data[..head_len])
+    };
+    let head_seq = first.seq;
+    state.seq = head_seq.wrapping_add(head_len as u32);
+    state.bytes_in_flight = head_len;
+    state.unacked.push_front(UnackedSegment {
+        seq: head_seq,
+        data: head_data.clone(),
+        sent_at: first.sent_at,
+        retries: first.retries,
+    });
+    Some((head_seq, head_data))
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +367,9 @@ pub struct Adapter {
     outbox: VecDeque<Vec<u8>>,
     /// How much of `outbox.front()` has already been written.
     outbox_offset: usize,
+    diagnostic_hook: Option<DiagnosticHook>,
+    diagnostics: Arc<Mutex<TunnelDiagnosticState>>,
+    other_proto_packets: u32,
 }
 
 impl Adapter {
@@ -205,10 +389,14 @@ impl Adapter {
             udp_sockets: HashMap::new(),
             outbox: VecDeque::new(),
             outbox_offset: 0,
+            diagnostic_hook: None,
+            diagnostics: Arc::new(Mutex::new(TunnelDiagnosticState::default())),
+            other_proto_packets: 0,
         }
     }
 
-    /// Set the Maximum Segment Size (MSS) for outbound TCP segments.
+    /// Set the tunnel's outbound Maximum Segment Size (MSS). Each connection also
+    /// respects the receive MSS in the peer's SYN-ACK.
     ///
     /// This should be `MTU - 40 (IPv6 header) - 20 (TCP header)` for the
     /// tunnel you are using. Defaults to 1220 (based on IPv6 min MTU 1280).
@@ -223,6 +411,61 @@ impl Adapter {
     pub fn set_advertised_mss(&mut self, mss: Option<u16>) -> &mut Self {
         self.advertised_mss = mss;
         self
+    }
+
+    /// CopiaGo patch: register a callback for notable TCP recovery and failure events
+    /// (ICMPv6 Packet Too Big, MTU black-hole fallback, retransmission timeout, RST).
+    pub fn set_diagnostic_hook(
+        &mut self,
+        hook: impl Fn(TcpDiagnosticEvent) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.diagnostic_hook = Some(DiagnosticHook(Arc::new(hook)));
+        self
+    }
+
+    pub(crate) fn shared_diagnostics(&self) -> Arc<Mutex<TunnelDiagnosticState>> {
+        Arc::clone(&self.diagnostics)
+    }
+
+    fn emit_diagnostic(&self, event: TcpDiagnosticEvent) {
+        if let Some(hook) = &self.diagnostic_hook {
+            (hook.0)(event);
+        }
+    }
+
+    /// Returns a snapshot of the connection most likely to explain an active stall,
+    /// or the last terminal error / closed connection on this tunnel.
+    pub fn snapshot(&self) -> Option<TcpDiagnosticSnapshot> {
+        if let Some(stalled) = self
+            .states
+            .values()
+            .filter(|s| s.bytes_in_flight > 0 || !s.write_buffer.is_empty())
+            .max_by_key(|s| {
+                (
+                    s.bytes_in_flight + s.write_buffer.len(),
+                    s.retransmits,
+                    s.bytes_sent,
+                )
+            })
+        {
+            return Some(stalled.snapshot(self.mss, self.other_proto_packets));
+        }
+        if let Ok(guard) = self.diagnostics.lock()
+            && let Some(error_snap) = guard.last_error_snapshot
+        {
+            return Some(error_snap);
+        }
+        if let Some(active) = self
+            .states
+            .values()
+            .max_by_key(|s| (s.retransmits, s.bytes_sent))
+        {
+            return Some(active.snapshot(self.mss, self.other_proto_packets));
+        }
+        self.diagnostics
+            .lock()
+            .ok()
+            .and_then(|guard| guard.last_closed_snapshot)
     }
 
     pub fn set_send_window(&mut self, window: usize) -> &mut Self {
@@ -260,13 +503,25 @@ impl Adapter {
 
     pub(crate) async fn start_connect(&mut self, port: u16) -> Result<u16, std::io::Error> {
         let host_port = self.allocate_host_port();
-        self.states
-            .insert(host_port, ConnectionState::new(host_port, port));
+        self.states.insert(
+            host_port,
+            ConnectionState::new(host_port, port, self.peer_ip),
+        );
         if let Err(e) = self.send_syn(host_port).await {
             self.states.remove(&host_port);
             return Err(e);
         }
         Ok(host_port)
+    }
+
+    pub(crate) fn track_close(
+        &mut self,
+        port: u16,
+        receipt: tokio::sync::oneshot::Sender<TcpDiagnosticSnapshot>,
+    ) {
+        if let Some(state) = self.states.get_mut(&port) {
+            state.final_snapshot = Some(receipt);
+        }
     }
 
     pub(crate) fn discard(&mut self, host_port: u16) {
@@ -329,7 +584,18 @@ impl Adapter {
     }
 
     pub(crate) async fn close(&mut self, host_port: u16) -> Result<(), std::io::Error> {
-        if let Some(state) = self.states.remove(&host_port) {
+        if let Some(mut state) = self.states.remove(&host_port) {
+            let snapshot = state.snapshot(self.mss, self.other_proto_packets);
+            if let Some(receipt) = state.final_snapshot.take() {
+                let _ = receipt.send(snapshot);
+            }
+            if !matches!(
+                state.status,
+                ConnectionStatus::Error(ErrorKind::TimedOut | ErrorKind::ConnectionReset)
+            ) && let Ok(mut guard) = self.diagnostics.lock()
+            {
+                guard.last_closed_snapshot = Some(snapshot);
+            }
             let tcp = TcpPacket::create(
                 self.host_ip,
                 self.peer_ip,
@@ -342,7 +608,7 @@ impl Adapter {
                     ack: true,
                     ..Default::default()
                 },
-                u16::MAX - 1,
+                ADVERTISED_WINDOW,
                 &[],
                 &[],
             );
@@ -527,12 +793,18 @@ impl Adapter {
                     if state.write_buffer.is_empty() {
                         break;
                     }
+                    // Hold new segments while the head segment is in timeout retransmission
+                    // (including an MTU black-hole probe) so we do not flood a stalled link.
+                    if state.unacked.front().is_some_and(|seg| seg.retries > 0) {
+                        break;
+                    }
                     let cap = self.send_window.min(state.peer_window as usize);
                     if state.bytes_in_flight >= cap {
                         break;
                     }
                     let remaining = cap - state.bytes_in_flight;
-                    let n = state.write_buffer.len().min(self.mss).min(remaining);
+                    let mss = self.mss.min(state.peer_mss);
+                    let n = state.write_buffer.len().min(mss).min(remaining);
                     if n == 0 {
                         break;
                     }
@@ -614,7 +886,7 @@ impl Adapter {
             // Decide what to do before borrowing mutably.
             enum Action {
                 Kill,
-                Retransmit { seq: u32, data: Arc<[u8]> },
+                Retransmit,
                 None,
             }
 
@@ -624,10 +896,7 @@ impl Adapter {
                         if seg.retries >= MAX_RETRIES {
                             Action::Kill
                         } else {
-                            Action::Retransmit {
-                                seq: seg.seq,
-                                data: seg.data.clone(),
-                            }
+                            Action::Retransmit
                         }
                     }
                     _ => Action::None,
@@ -638,7 +907,16 @@ impl Adapter {
             match action {
                 Action::Kill => {
                     warn!("hp={hp} timed out after {MAX_RETRIES} retransmissions; closing");
+                    let snapshot = self
+                        .states
+                        .get(&hp)
+                        .map(|state| state.snapshot(self.mss, self.other_proto_packets));
                     if let Some(state) = self.states.get_mut(&hp) {
+                        if let (Some(receipt), Some(snapshot)) =
+                            (state.final_snapshot.take(), snapshot)
+                        {
+                            let _ = receipt.send(snapshot);
+                        }
                         state.status = ConnectionStatus::Error(ErrorKind::TimedOut);
                         // Nothing will be sent on this connection again. Leaving the
                         // segments queued would kill it again on every check and keep
@@ -647,49 +925,95 @@ impl Adapter {
                         state.bytes_in_flight = 0;
                         state.write_buffer.clear();
                     }
-                }
-                Action::Retransmit { seq, data } => {
-                    debug!("retransmitting {} bytes for hp={hp}", data.len());
-
-                    // Bump retry counter before the await so it's visible even if we're cancelled.
-                    if let Some(state) = self.states.get_mut(&hp)
-                        && let Some(seg) = state.unacked.front_mut()
-                    {
-                        seg.retries += 1;
-                        seg.sent_at = Instant::now();
+                    if let Some(snapshot) = snapshot {
+                        if let Ok(mut guard) = self.diagnostics.lock() {
+                            guard.last_error_snapshot = Some(snapshot);
+                        }
+                        self.emit_diagnostic(TcpDiagnosticEvent::RetransmitTimeout(snapshot));
                     }
-
-                    let ip = {
-                        let Some(state) = self.states.get(&hp) else {
+                }
+                Action::Retransmit => {
+                    let base_mss = baseline_mss(self.peer_ip);
+                    let mut fallback_event = None;
+                    let (seq, data) = if let Some(state) = self.states.get_mut(&hp) {
+                        // Silent MTU black-hole recovery: if an oversized segment times out
+                        // twice in a row with no ACK progress, clamp to the RFC baseline MSS
+                        // and re-segment the unacked queue so a small probe goes out next.
+                        let trigger_fallback = state
+                            .unacked
+                            .front()
+                            .is_some_and(|seg| seg.retries >= 1 && seg.data.len() > base_mss);
+                        if trigger_fallback {
+                            let old_mss = self.mss.min(state.peer_mss);
+                            let head_segment_len =
+                                state.unacked.front().map_or(0, |seg| seg.data.len());
+                            state.peer_mss = state.peer_mss.min(base_mss);
+                            state.blackhole_fallback = true;
+                            let new_mss = self.mss.min(state.peer_mss);
+                            resegment_unacked(state, new_mss);
+                            fallback_event = Some(TcpDiagnosticEvent::MssBlackholeFallback {
+                                old_mss,
+                                new_mss,
+                                head_segment_len,
+                                bytes_in_flight: state.bytes_in_flight,
+                                write_buffered: state.write_buffer.len(),
+                            });
+                        }
+                        let Some(seg) = state.unacked.front_mut() else {
                             continue;
                         };
-                        let tcp = TcpPacket::create(
-                            self.host_ip,
-                            self.peer_ip,
-                            state.host_port,
-                            state.peer_port,
-                            seq,
-                            state.ack,
-                            TcpFlags {
-                                psh: true,
-                                ack: true,
-                                ..Default::default()
-                            },
-                            u16::MAX - 1,
-                            &[],
-                            &data,
-                        );
-                        self.ip_wrap(&tcp)
+                        // Bump retry counter before the await so it's visible even if we're cancelled.
+                        seg.retries += 1;
+                        seg.sent_at = Instant::now();
+                        state.retransmits = state.retransmits.saturating_add(1);
+                        (seg.seq, seg.data.clone())
+                    } else {
+                        continue;
                     };
 
-                    self.log_packet(&ip)?;
-                    self.send_packet(ip).await?;
+                    debug!("retransmitting {} bytes for hp={hp}", data.len());
+                    if let Some(event) = fallback_event {
+                        self.emit_diagnostic(event);
+                    }
+                    self.send_retransmit(hp, seq, &data).await?;
                 }
                 Action::None => {}
             }
         }
 
         Ok(())
+    }
+
+    async fn send_retransmit(
+        &mut self,
+        hp: u16,
+        seq: u32,
+        data: &[u8],
+    ) -> Result<(), std::io::Error> {
+        let ip = {
+            let Some(state) = self.states.get(&hp) else {
+                return Ok(());
+            };
+            let tcp = TcpPacket::create(
+                self.host_ip,
+                self.peer_ip,
+                state.host_port,
+                state.peer_port,
+                seq,
+                state.ack,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                ADVERTISED_WINDOW,
+                &[],
+                data,
+            );
+            self.ip_wrap(&tcp)
+        };
+        self.log_packet(&ip)?;
+        self.send_packet(ip).await
     }
 
     // -----------------------------------------------------------------------
@@ -699,7 +1023,7 @@ impl Adapter {
     pub(crate) async fn process_tcp_packet(&mut self) -> Result<(), std::io::Error> {
         tokio::select! {
             ip_packet = self.read_ip_packet() => {
-                let (protocol, payload) = ip_packet?;
+                let ReceivedIp { source, destination, protocol, payload } = ip_packet?;
                 match protocol {
                     p if p == ProtocolNumber::Tcp as u8 => {
                         self.process_tcp_packet_from_payload(&payload).await
@@ -708,7 +1032,13 @@ impl Adapter {
                         self.process_udp_packet(&payload);
                         Ok(())
                     }
-                    _ => Ok(()),
+                    p if p == ProtocolNumber::Icmpv6 as u8 => {
+                        self.process_icmpv6_packet(source, destination, &payload).await
+                    }
+                    _ => {
+                        self.other_proto_packets = self.other_proto_packets.saturating_add(1);
+                        Ok(())
+                    }
                 }
             }
             // Short timeout so retransmissions fire in the AdapterStream case
@@ -717,6 +1047,69 @@ impl Adapter {
                 self.check_retransmissions().await
             }
         }
+    }
+
+    /// Handle inbound ICMPv6 Packet Too Big (RFC 4443 §3.2) by shrinking the affected
+    /// connection's MSS, re-segmenting oversized in-flight data, and retransmitting the head.
+    async fn process_icmpv6_packet(
+        &mut self,
+        source: IpAddr,
+        destination: IpAddr,
+        payload: &[u8],
+    ) -> Result<(), std::io::Error> {
+        let (IpAddr::V6(host_ip), IpAddr::V6(peer_ip), IpAddr::V6(sender)) =
+            (self.host_ip, self.peer_ip, source)
+        else {
+            self.other_proto_packets = self.other_proto_packets.saturating_add(1);
+            return Ok(());
+        };
+        if destination != self.host_ip {
+            return Ok(());
+        }
+        let Some(ptb) =
+            crate::packets::parse_icmpv6_packet_too_big(host_ip, peer_ip, sender, payload)
+        else {
+            self.other_proto_packets = self.other_proto_packets.saturating_add(1);
+            return Ok(());
+        };
+        let new_mss = usize::try_from(ptb.mtu)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(60);
+        let mut retransmit: Option<(u16, u32, Arc<[u8]>)> = None;
+        let mut event = None;
+        if let Some(state) = self.states.get_mut(&ptb.host_port)
+            && state.peer_port == ptb.peer_port
+            && state.status == ConnectionStatus::Connected
+            && state.has_outstanding_sequence(ptb.sequence_number)
+        {
+            state.ptb_count = state.ptb_count.saturating_add(1);
+            state.last_ptb_mtu = Some(ptb.mtu);
+            let old_mss = self.mss.min(state.peer_mss);
+            if new_mss < old_mss {
+                state.peer_mss = state.peer_mss.min(new_mss);
+                let eff_mss = self.mss.min(state.peer_mss);
+                if let Some((seq, data)) = resegment_unacked(state, eff_mss) {
+                    if let Some(seg) = state.unacked.front_mut() {
+                        seg.sent_at = Instant::now();
+                    }
+                    state.retransmits = state.retransmits.saturating_add(1);
+                    retransmit = Some((ptb.host_port, seq, data));
+                }
+                event = Some(TcpDiagnosticEvent::PacketTooBig {
+                    reported_mtu: ptb.mtu,
+                    old_mss,
+                    new_mss: eff_mss,
+                    bytes_in_flight: state.bytes_in_flight,
+                });
+            }
+        }
+        if let Some(event) = event {
+            self.emit_diagnostic(event);
+        }
+        if let Some((hp, seq, data)) = retransmit {
+            self.send_retransmit(hp, seq, &data).await?;
+        }
+        Ok(())
     }
 
     /// Parse an inbound UDP datagram and queue it if its destination port is
@@ -792,8 +1185,63 @@ impl Adapter {
         &mut self,
         payload: &[u8],
     ) -> Result<(), std::io::Error> {
-        let res = TcpPacket::parse(payload)?;
+        self.process_tcp_segment(TcpPacket::parse(payload)?).await
+    }
+
+    /// Validate a reset in the current connection state before its ACK or window can
+    /// affect outstanding data or the diagnostic snapshot (RFC 9293 §3.10.7).
+    async fn process_reset(&mut self, res: &TcpPacket) -> Result<(), std::io::Error> {
+        let hp = res.destination_port;
+        let Some(state) = self.states.get_mut(&hp) else {
+            return Ok(());
+        };
+        if res.source_port != state.peer_port {
+            return Ok(());
+        }
+        match state.status {
+            ConnectionStatus::WaitingForSyn => {
+                // We never send data in the SYN, so there is exactly one acceptable ACK.
+                if !res.flags.ack || res.acknowledgment_number != state.seq.wrapping_add(1) {
+                    return Ok(());
+                }
+            }
+            ConnectionStatus::Connected if res.sequence_number != state.ack => {
+                // Compare the unsigned distance to our advertised window, including at wraparound.
+                // The peer's scale applies to its own windows. Its presence enables OUR_WSCALE locally.
+                let shift = if state.peer_wscale.is_some() {
+                    OUR_WSCALE
+                } else {
+                    0
+                };
+                let window = u32::from(ADVERTISED_WINDOW) << shift;
+                if res.sequence_number.wrapping_sub(state.ack) < window {
+                    return self.ack(hp).await;
+                }
+                return Ok(());
+            }
+            ConnectionStatus::Connected => {}
+            ConnectionStatus::Error(_) => return Ok(()),
+        }
+
+        warn!("RST on hp={hp}");
+        let snapshot = state.snapshot(self.mss, self.other_proto_packets);
+        state.status = ConnectionStatus::Error(ErrorKind::ConnectionReset);
+        if let Some(receipt) = state.final_snapshot.take() {
+            let _ = receipt.send(snapshot);
+        }
+        if let Ok(mut guard) = self.diagnostics.lock() {
+            guard.last_error_snapshot = Some(snapshot);
+        }
+        self.emit_diagnostic(TcpDiagnosticEvent::Reset(snapshot));
+        Ok(())
+    }
+
+    async fn process_tcp_segment(&mut self, res: TcpPacket) -> Result<(), std::io::Error> {
+        if res.flags.rst {
+            return self.process_reset(&res).await;
+        }
         let mut ack_me = None;
+        let mut handshake_diag = None;
 
         if let Some(state) = self.states.get_mut(&res.destination_port) {
             // ------------------------------------------------------------------
@@ -801,17 +1249,58 @@ impl Adapter {
             // The peer's acknowledgment_number is the next seq they expect from us,
             // so any segment with (seg.seq + seg.len) <= ack_num has been received.
             // ------------------------------------------------------------------
-            if res.flags.ack {
+            if res.flags.ack && state.status == ConnectionStatus::Connected {
                 let ack_num = res.acknowledgment_number;
+                // Validate before changing queues or accepting the advertised window. A
+                // delayed ACK may pass the rewound cursor, but never the original send end.
+                if seq_lt(state.sent_end, ack_num) {
+                    return self.ack(res.destination_port).await;
+                }
+                let mut made_progress = false;
                 while let Some(seg) = state.unacked.front() {
                     let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
                     if seq_lte(seg_end, ack_num) {
                         let popped = state.unacked.pop_front().unwrap();
-                        state.bytes_in_flight =
-                            state.bytes_in_flight.saturating_sub(popped.data.len());
+                        let len = popped.data.len();
+                        state.bytes_in_flight = state.bytes_in_flight.saturating_sub(len);
+                        state.bytes_acked = state.bytes_acked.saturating_add(len as u64);
+                        made_progress = true;
+                    } else if seq_lt(seg.seq, ack_num) {
+                        // Partial ACK: trim the acknowledged prefix so the segment does not
+                        // stall and time out while forward progress is still being made.
+                        let acked = ack_num.wrapping_sub(seg.seq) as usize;
+                        if acked < seg.data.len() {
+                            let seg = state.unacked.front_mut().unwrap();
+                            seg.seq = ack_num;
+                            seg.data = Arc::from(&seg.data[acked..]);
+                            seg.sent_at = Instant::now();
+                            seg.retries = 0;
+                            state.bytes_in_flight = state.bytes_in_flight.saturating_sub(acked);
+                            state.bytes_acked = state.bytes_acked.saturating_add(acked as u64);
+                            state.partial_acks = state.partial_acks.saturating_add(1);
+                            made_progress = true;
+                        }
+                        break;
                     } else {
                         break;
                     }
+                }
+                // After re-segmentation rewinds `state.seq`, a peer that already buffered
+                // later bytes can send a cumulative ACK beyond `state.seq`.
+                if state.unacked.is_empty() && seq_lt(state.seq, ack_num) {
+                    let advance = ack_num.wrapping_sub(state.seq) as usize;
+                    if advance <= state.write_buffer.len() {
+                        state.write_buffer.drain(..advance);
+                        state.seq = ack_num;
+                        state.bytes_acked = state.bytes_acked.saturating_add(advance as u64);
+                        made_progress = true;
+                    }
+                }
+                // RFC 6298 §5.3: restart RTO for the remaining head segment whenever new
+                // data is acknowledged, avoiding false timeouts across large bursts.
+                if made_progress && let Some(front) = state.unacked.front_mut() {
+                    front.sent_at = Instant::now();
+                    front.retries = 0;
                 }
             }
 
@@ -819,15 +1308,6 @@ impl Adapter {
             if !(res.flags.syn) {
                 let shift = state.peer_wscale.unwrap_or(0);
                 state.peer_window = (res.window_size as u32) << shift;
-            }
-
-            // ------------------------------------------------------------------
-            // RST: hard close.
-            // ------------------------------------------------------------------
-            if res.flags.rst {
-                warn!("RST on hp={}", res.destination_port);
-                state.status = ConnectionStatus::Error(ErrorKind::ConnectionReset);
-                return Ok(());
             }
 
             match state.status {
@@ -838,10 +1318,22 @@ impl Adapter {
                         state.ack = res.sequence_number.wrapping_add(1);
                         // Our SYN consumed one sequence number on our side.
                         state.seq = state.seq.wrapping_add(1);
+                        state.sent_end = state.seq;
                         state.status = ConnectionStatus::Connected;
+                        state.advertised_peer_mss = crate::packets::parse_mss(&res.options);
+                        if let Some(mss) = state.advertised_peer_mss {
+                            state.peer_mss = usize::from(mss);
+                        }
                         state.peer_wscale = crate::packets::parse_window_scale(&res.options);
                         let shift = state.peer_wscale.unwrap_or(0);
                         state.peer_window = (res.window_size as u32) << shift;
+                        handshake_diag = Some(HandshakeDiagnostic {
+                            advertised_peer_mss: state.advertised_peer_mss,
+                            peer_mss: state.peer_mss,
+                            effective_mss: self.mss.min(state.peer_mss),
+                            peer_wscale: state.peer_wscale,
+                            peer_window: state.peer_window,
+                        });
                         ack_me = Some(res.destination_port);
                     }
                     // Anything else while waiting for SYN-ACK is ignored.
@@ -909,6 +1401,12 @@ impl Adapter {
             }
         }
 
+        if let Some(diag) = handshake_diag
+            && let Ok(mut guard) = self.diagnostics.lock()
+        {
+            guard.last_handshake = Some(diag);
+        }
+
         if let Some(hp) = ack_me {
             self.ack(hp).await?;
         }
@@ -946,7 +1444,7 @@ impl Adapter {
                 syn: true,
                 ..Default::default()
             },
-            u16::MAX - 1,
+            ADVERTISED_WINDOW,
             &wscale,
             &[],
         );
@@ -967,13 +1465,13 @@ impl Adapter {
             self.peer_ip,
             state.host_port,
             state.peer_port,
-            state.seq,
+            state.sent_end,
             state.ack,
             TcpFlags {
                 ack: true,
                 ..Default::default()
             },
-            u16::MAX - 1,
+            ADVERTISED_WINDOW,
             &[],
             &[],
         );
@@ -1008,7 +1506,7 @@ impl Adapter {
                 ack: true,
                 ..Default::default()
             },
-            u16::MAX - 1,
+            ADVERTISED_WINDOW,
             &[],
             &data,
         );
@@ -1027,13 +1525,17 @@ impl Adapter {
                 retries: 0,
             });
             state.seq = state.seq.wrapping_add(len as u32);
+            if seq_lt(state.sent_end, state.seq) {
+                state.bytes_sent += u64::from(state.seq.wrapping_sub(state.sent_end));
+                state.sent_end = state.seq;
+            }
         }
 
         self.log_packet(&ip)?;
         self.send_packet(ip).await
     }
 
-    async fn read_ip_packet(&mut self) -> Result<(u8, Vec<u8>), std::io::Error> {
+    async fn read_ip_packet(&mut self) -> Result<ReceivedIp, std::io::Error> {
         self.write_buffer_flush().await?;
         loop {
             let parsed = match self.host_ip {
@@ -1044,7 +1546,12 @@ impl Adapter {
                             packet,
                             bytes_consumed,
                         } => IpParseError::Ok {
-                            packet: (packet.next_header, packet.payload),
+                            packet: ReceivedIp {
+                                source: packet.source.into(),
+                                destination: packet.destination.into(),
+                                protocol: packet.next_header,
+                                payload: packet.payload,
+                            },
                             bytes_consumed,
                         },
                         IpParseError::NotEnough => IpParseError::NotEnough,
@@ -1094,7 +1601,7 @@ impl Adapter {
 
     /// Inspect the buffer for a complete IPv4 packet. Returns `(protocol,
     /// payload)` and the number of bytes consumed.
-    fn try_parse_v4(buf: &[u8]) -> IpParseError<(u8, Vec<u8>)> {
+    fn try_parse_v4(buf: &[u8]) -> IpParseError<ReceivedIp> {
         if buf.len() < 20 {
             return IpParseError::NotEnough;
         }
@@ -1114,7 +1621,12 @@ impl Adapter {
             None => return IpParseError::Invalid,
         };
         IpParseError::Ok {
-            packet: (packet.protocol, packet.payload),
+            packet: ReceivedIp {
+                source: packet.source.into(),
+                destination: packet.destination.into(),
+                protocol: packet.protocol,
+                payload: packet.payload,
+            },
             bytes_consumed: total_length,
         }
     }
@@ -1313,6 +1825,65 @@ mod tests {
     // ------------------------------------------------------------------
     // Tests
     // ------------------------------------------------------------------
+
+    /// A large upload must fit both the tunnel and the limit on this specific connection.
+    #[tokio::test(start_paused = true)]
+    async fn upload_segments_respect_the_peer_and_tunnel_limits() {
+        let (tx, mut peer) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        adapter.set_mss(15_940).set_advertised_mss(Some(15_940));
+        let upload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+
+        // Keep the streams open together: a limit negotiated on one must not leak to another.
+        let mut streams = Vec::new();
+        for (options, limit) in [
+            (vec![1, 3, 3, 8, 2, 4, 0x05, 0xa0], 1440),
+            (vec![], 1220),                   // IPv6 default when MSS is omitted
+            (vec![2, 4, 0, 0], 1220),         // zero must not stall the sender
+            (vec![2, 4, 0x50, 0x00], 15_940), // tunnel is smaller
+        ] {
+            let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+            let syn = read_pkt(&mut peer).await;
+            let seq = syn.sequence_number.wrapping_add(1);
+            adapter
+                .process_tcp_packet_from_payload(&tcp_seg_with_opts(
+                    hp,
+                    PEER_ISN,
+                    seq,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &options,
+                    &[],
+                ))
+                .await
+                .unwrap();
+            assert!(read_pkt(&mut peer).await.flags.ack);
+            streams.push((hp, seq, limit));
+        }
+        for (hp, seq, limit) in streams {
+            adapter.queue_send(&upload, hp).unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            for (index, expected) in upload.chunks(limit).enumerate() {
+                let packet = tokio::time::timeout(Duration::from_secs(1), read_pkt(&mut peer))
+                    .await
+                    .expect("upload stalled before the next segment");
+                assert_eq!(packet.source_port, hp);
+                assert_eq!(
+                    packet.sequence_number,
+                    seq.wrapping_add((index * limit) as u32)
+                );
+                assert_eq!(
+                    packet.payload.len(),
+                    expected.len(),
+                    "segment exceeds negotiated size"
+                );
+                assert_eq!(packet.payload, expected);
+            }
+        }
+    }
 
     /// After the RTO elapses without an ACK, the same segment is retransmitted
     /// with the same sequence number.
@@ -1622,6 +2193,7 @@ mod tests {
         );
 
         let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let host_seq = adapter.states[&hp].sent_end;
 
         // After handshake the adapter expects seq = PEER_ISN + 1 from the peer.
         // Send seq = PEER_ISN + 100
@@ -1629,7 +2201,7 @@ mod tests {
             .process_tcp_packet_from_payload(&tcp_seg(
                 hp,
                 PEER_ISN + 100,
-                0,
+                host_seq,
                 TcpFlags {
                     psh: true,
                     ack: true,
@@ -1670,6 +2242,7 @@ mod tests {
         );
 
         let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let host_seq = adapter.states[&hp].sent_end;
 
         // Inject the expected data packet.
         let data_seq = PEER_ISN + 1;
@@ -1677,7 +2250,7 @@ mod tests {
             .process_tcp_packet_from_payload(&tcp_seg(
                 hp,
                 data_seq,
-                0,
+                host_seq,
                 TcpFlags {
                     psh: true,
                     ack: true,
@@ -1706,7 +2279,7 @@ mod tests {
             .process_tcp_packet_from_payload(&tcp_seg(
                 hp,
                 data_seq,
-                0,
+                host_seq,
                 TcpFlags {
                     psh: true,
                     ack: true,
@@ -1730,6 +2303,686 @@ mod tests {
         assert!(
             second_read.is_empty(),
             "duplicate payload must not be re-buffered"
+        );
+    }
+
+    async fn read_raw_ipv6(reader: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+        let mut hdr = [0u8; 40];
+        reader.read_exact(&mut hdr).await.unwrap();
+        let plen = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+        let mut rest = vec![0u8; plen];
+        reader.read_exact(&mut rest).await.unwrap();
+        let mut full = hdr.to_vec();
+        full.extend_from_slice(&rest);
+        full
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ipv4_peer_mss_defaults_to_536_without_option() {
+        let host_v4 = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        let peer_v4 = std::net::Ipv4Addr::new(10, 0, 0, 2);
+        let (tx, mut peer) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(Box::new(tx), host_v4.into(), peer_v4.into());
+        adapter.set_mss(1460);
+
+        let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+        let mut hdr = [0u8; 20];
+        peer.read_exact(&mut hdr).await.unwrap();
+        let total = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let mut body = vec![0u8; total - 20];
+        peer.read_exact(&mut body).await.unwrap();
+        let syn = TcpPacket::parse(&body).unwrap();
+        let seq = syn.sequence_number.wrapping_add(1);
+
+        let syn_ack = TcpPacket::create(
+            peer_v4.into(),
+            host_v4.into(),
+            PEER_PORT,
+            hp,
+            PEER_ISN,
+            seq,
+            TcpFlags {
+                syn: true,
+                ack: true,
+                ..Default::default()
+            },
+            u16::MAX - 1,
+            &[],
+            &[],
+        );
+        adapter
+            .process_tcp_packet_from_payload(&syn_ack)
+            .await
+            .unwrap();
+        peer.read_exact(&mut hdr).await.unwrap();
+        let ack_total = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let mut ack_body = vec![0u8; ack_total - 20];
+        peer.read_exact(&mut ack_body).await.unwrap();
+
+        let upload = vec![0x5au8; 1500];
+        adapter.queue_send(&upload, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < upload.len() {
+            peer.read_exact(&mut hdr).await.unwrap();
+            let pkt_total = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+            let mut pkt_body = vec![0u8; pkt_total - 20];
+            peer.read_exact(&mut pkt_body).await.unwrap();
+            let seg = TcpPacket::parse(&pkt_body).unwrap();
+            assert!(seg.payload.len() <= 536, "IPv4 segment exceeded 536 bytes");
+            received.extend_from_slice(&seg.payload);
+        }
+        assert_eq!(received, upload);
+    }
+
+    // Exercise the state machine directly, without a live network or a device.
+    fn reset_segment(hp: u16, seq: u32, ack: Option<u32>) -> TcpPacket {
+        TcpPacket {
+            source_port: PEER_PORT,
+            destination_port: hp,
+            sequence_number: seq,
+            acknowledgment_number: ack.unwrap_or_default(),
+            data_offset: 20,
+            flags: TcpFlags {
+                rst: true,
+                ack: ack.is_some(),
+                ..Default::default()
+            },
+            window_size: 0,
+            checksum: 0,
+            urgent_pointer: 0,
+            options: vec![],
+            payload: vec![],
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_in_connected_state_preserves_the_last_live_snapshot() {
+        // Neither an otherwise usable ACK nor a future ACK can affect reset handling.
+        for ack_offset in [0, 1] {
+            let (tx, peer) = tokio::io::duplex(4096);
+            let (mut rx, mut writer) = tokio::io::split(peer);
+            let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+            let hp = handshake(&mut adapter, &mut rx, &mut writer).await;
+            adapter.queue_send(b"pending", hp).unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            let _ = read_pkt(&mut rx).await;
+            let state = &adapter.states[&hp];
+            let before = state.snapshot(adapter.mss, adapter.other_proto_packets);
+            let reset = reset_segment(hp, state.ack, Some(state.sent_end.wrapping_add(ack_offset)));
+            let (sender, mut receipt) = tokio::sync::oneshot::channel();
+            adapter.track_close(hp, sender);
+            adapter.process_tcp_segment(reset).await.unwrap();
+            assert_eq!(
+                adapter.get_status(hp).unwrap(),
+                ConnectionStatus::Error(ErrorKind::ConnectionReset)
+            );
+            assert_eq!(receipt.try_recv().unwrap(), before);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), read_pkt(&mut rx))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_checks_the_negotiated_local_receive_window() {
+        let (tx, mut rx) = tokio::io::duplex(4096);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        let hp = 1000;
+        let next = u32::MAX - 4;
+        let mut state = ConnectionState::new(hp, PEER_PORT, PEER_IP.into());
+        state.status = ConnectionStatus::Connected;
+        state.ack = next;
+        state.peer_window = 1234;
+        adapter.states.insert(hp, state);
+        for (peer_scale, width) in [(None, 65_534u32), (Some(2), 65_534u32 << 8)] {
+            adapter.states.get_mut(&hp).unwrap().peer_wscale = peer_scale;
+            for (offset, expect_reply) in [(u32::MAX, false), (width, false), (width - 1, true)] {
+                adapter
+                    .process_tcp_segment(reset_segment(hp, next.wrapping_add(offset), None))
+                    .await
+                    .unwrap();
+                assert_eq!(adapter.get_status(hp).unwrap(), ConnectionStatus::Connected);
+                assert_eq!(adapter.states[&hp].peer_window, 1234);
+                let response =
+                    tokio::time::timeout(Duration::from_millis(1), read_pkt(&mut rx)).await;
+                assert_eq!(response.is_ok(), expect_reply);
+                if let Ok(ack) = response {
+                    assert!(ack.flags.ack && !ack.flags.rst);
+                    assert_eq!(ack.acknowledgment_number, next);
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_during_handshake_requires_acknowledgment_of_our_syn() {
+        let (tx, mut rx) = tokio::io::duplex(4096);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+        let syn = read_pkt(&mut rx).await.sequence_number;
+        for ack in [None, Some(syn), Some(syn.wrapping_add(2))] {
+            adapter
+                .process_tcp_segment(reset_segment(hp, 0, ack))
+                .await
+                .unwrap();
+            assert_eq!(
+                adapter.get_status(hp).unwrap(),
+                ConnectionStatus::WaitingForSyn
+            );
+        }
+        adapter
+            .process_tcp_segment(reset_segment(hp, 0, Some(syn.wrapping_add(1))))
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter.get_status(hp).unwrap(),
+            ConnectionStatus::Error(ErrorKind::ConnectionReset)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), read_pkt(&mut rx))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_ptb_matches_only_previously_sent_unacknowledged_data() {
+        let (tx, peer) = tokio::io::duplex(1 << 16);
+        let (mut rx, mut writer) = tokio::io::split(peer);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        let hp = handshake(&mut adapter, &mut rx, &mut writer).await;
+        adapter.set_mss(3000);
+        let state = adapter.states.get_mut(&hp).unwrap();
+        state.peer_mss = 3000;
+        state.seq = u32::MAX - 2000;
+        state.sent_end = state.seq;
+        adapter.queue_send(&vec![0u8; 6000], hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let first = read_raw_ipv6(&mut rx).await;
+        let second = read_raw_ipv6(&mut rx).await;
+        let report =
+            |mtu, pkt: &[u8]| crate::packets::icmpv6_packet_too_big(PEER_IP, HOST_IP, mtu, pkt);
+        adapter
+            .process_icmpv6_packet(PEER_IP.into(), HOST_IP.into(), &report(1500, &first))
+            .await
+            .unwrap();
+        let probe = read_pkt(&mut rx).await;
+        assert_eq!(probe.payload.len(), 1440);
+        // While the tail awaits retransmission, its original segment is still outstanding.
+        adapter
+            .process_icmpv6_packet(PEER_IP.into(), HOST_IP.into(), &report(1400, &second))
+            .await
+            .unwrap();
+        assert_eq!(adapter.states[&hp].peer_mss, 1340);
+        let probe = read_pkt(&mut rx).await;
+        let ack = tcp_seg(
+            hp,
+            PEER_ISN + 1,
+            probe.sequence_number.wrapping_add(1340),
+            TcpFlags {
+                ack: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        adapter.process_tcp_packet_from_payload(&ack).await.unwrap();
+        let state = &adapter.states[&hp];
+        assert!(state.unacked.is_empty());
+        assert!(
+            !state.has_outstanding_sequence(state.sent_end),
+            "first unsent byte"
+        );
+        adapter
+            .process_icmpv6_packet(PEER_IP.into(), HOST_IP.into(), &report(1280, &first))
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter.states[&hp].peer_mss, 1340,
+            "first segment start is already acknowledged"
+        );
+        adapter
+            .process_icmpv6_packet(PEER_IP.into(), HOST_IP.into(), &report(1280, &second))
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter.states[&hp].peer_mss, 1220,
+            "requeued tail is still outstanding"
+        );
+    }
+
+    /// A queued byte is eligible for cumulative ACK only if previously transmitted.
+    #[tokio::test(start_paused = true)]
+    async fn cumulative_ack_never_consumes_unsent_bytes_after_resegmentation() {
+        let (tx, peer) = tokio::io::duplex(1 << 16);
+        let (mut rx, mut writer) = tokio::io::split(peer);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        let hp = handshake(&mut adapter, &mut rx, &mut writer).await;
+        // Cross the 32-bit sequence boundary on the original transmission and partial resend.
+        let state = adapter.states.get_mut(&hp).unwrap();
+        state.seq = u32::MAX - 4;
+        state.sent_end = state.seq;
+        adapter.set_send_window(8);
+        adapter.queue_send(b"abcdefghij", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let sent = read_pkt(&mut rx).await;
+        assert_eq!(sent.payload, b"abcdefgh");
+        let seq = sent.sequence_number;
+        let state = adapter.states.get_mut(&hp).unwrap();
+        resegment_unacked(state, 3).unwrap();
+        let ack = |n| {
+            tcp_seg(
+                hp,
+                PEER_ISN + 1,
+                seq.wrapping_add(n),
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            )
+        };
+        adapter
+            .process_tcp_packet_from_payload(&ack(9))
+            .await
+            .unwrap();
+        let state = &adapter.states[&hp];
+        assert_eq!(
+            state.bytes_acked, 0,
+            "ignore the entire out-of-range acknowledgment"
+        );
+        assert_eq!(state.bytes_in_flight, 3);
+        assert_eq!(
+            state.write_buffer.iter().copied().collect::<Vec<_>>(),
+            b"defghij"
+        );
+        adapter
+            .process_tcp_packet_from_payload(&ack(8))
+            .await
+            .unwrap();
+        let state = &adapter.states[&hp];
+        assert_eq!(state.bytes_acked, 8);
+        assert_eq!(state.bytes_sent, 8);
+        assert_eq!(
+            state.write_buffer.iter().copied().collect::<Vec<_>>(),
+            b"ij"
+        );
+    }
+
+    /// Valid ICMPv6 Packet Too Big shrinks the connection's MSS, re-segments oversized
+    /// in-flight data, and retransmits a fitting head segment immediately.
+    #[tokio::test(start_paused = true)]
+    async fn icmpv6_ptb_resegments_unacked_and_recovers() {
+        let (tx, mut peer) = tokio::io::duplex(1 << 17);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        adapter.set_mss(15_940).set_advertised_mss(Some(15_940));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        adapter.set_diagnostic_hook(move |ev| events_cb.lock().unwrap().push(ev));
+
+        let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+        let syn = read_pkt(&mut peer).await;
+        let base_seq = syn.sequence_number.wrapping_add(1);
+        let mss_15940 = crate::packets::mss_option(15_940);
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg_with_opts(
+                hp,
+                PEER_ISN,
+                base_seq,
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &mss_15940,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert!(read_pkt(&mut peer).await.flags.ack);
+
+        let upload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        adapter.queue_send(&upload, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let raw_first = read_raw_ipv6(&mut peer).await;
+        let _raw_second = read_raw_ipv6(&mut peer).await;
+        assert!(raw_first.len() > 1500);
+
+        let router: Ipv6Addr = "fd00::ab".parse().unwrap();
+        for (source, mtu) in [(PEER_IP, 1279), (router, 1500)] {
+            let ptb = crate::packets::icmpv6_packet_too_big(source, HOST_IP, mtu, &raw_first);
+            let ip = crate::packets::Ipv6Packet::create(
+                source,
+                HOST_IP,
+                ProtocolNumber::Icmpv6,
+                64,
+                &ptb,
+            );
+            peer.write_all(&ip).await.unwrap();
+            adapter.process_tcp_packet().await.unwrap();
+            if mtu < 1280 {
+                let st = &adapter.states[&hp];
+                assert_eq!((st.peer_mss, st.ptb_count, st.retransmits), (15_940, 0, 0));
+                assert!(events.lock().unwrap().is_empty());
+            }
+        }
+
+        let mut received = Vec::new();
+        let mut next_seq = base_seq;
+        loop {
+            let pkt = tokio::time::timeout(Duration::from_secs(1), read_pkt(&mut peer))
+                .await
+                .expect("expected next re-segmented packet");
+            assert!(
+                pkt.payload.len() <= 1440,
+                "segment {} exceeded PTB MSS 1440",
+                pkt.payload.len()
+            );
+            assert_eq!(pkt.sequence_number, next_seq);
+            received.extend_from_slice(&pkt.payload);
+            next_seq = next_seq.wrapping_add(pkt.payload.len() as u32);
+            adapter
+                .process_tcp_packet_from_payload(&tcp_seg(
+                    hp,
+                    PEER_ISN + 1,
+                    next_seq,
+                    TcpFlags {
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            if received.len() >= upload.len() {
+                break;
+            }
+        }
+        assert_eq!(received, upload);
+        assert!(events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            TcpDiagnosticEvent::PacketTooBig {
+                reported_mtu: 1500,
+                old_mss: 15_940,
+                new_mss: 1440,
+                ..
+            }
+        )));
+    }
+
+    /// When oversized segments are silently black-holed without ICMPv6 PTB, the second
+    /// retransmission timeout falls back to the RFC baseline MSS (1220 for IPv6) and recovers.
+    #[tokio::test(start_paused = true)]
+    async fn silent_blackhole_falls_back_to_baseline_mss_and_recovers() {
+        let (tx, mut peer) = tokio::io::duplex(1 << 17);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        adapter.set_mss(15_940).set_advertised_mss(Some(15_940));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        adapter.set_diagnostic_hook(move |ev| events_cb.lock().unwrap().push(ev));
+
+        let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+        let syn = read_pkt(&mut peer).await;
+        let base_seq = syn.sequence_number.wrapping_add(1);
+        let mss_15940 = crate::packets::mss_option(15_940);
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg_with_opts(
+                hp,
+                PEER_ISN,
+                base_seq,
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &mss_15940,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert!(read_pkt(&mut peer).await.flags.ack);
+
+        let upload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        adapter.queue_send(&upload, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let p0 = read_pkt(&mut peer).await;
+        assert_eq!(p0.payload.len(), 10_000);
+
+        tokio::time::advance(Duration::from_millis(INITIAL_RTO_MS + 1)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        let p1 = read_pkt(&mut peer).await;
+        assert_eq!(p1.payload.len(), 10_000);
+
+        tokio::time::advance(Duration::from_millis((INITIAL_RTO_MS << 1) + 1)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        let probe = read_pkt(&mut peer).await;
+        assert_eq!(probe.sequence_number, base_seq);
+        assert_eq!(probe.payload.len(), 1220);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), read_pkt(&mut peer))
+                .await
+                .is_err(),
+            "must not burst remaining data while probe is unacked"
+        );
+
+        let mut received = probe.payload.clone();
+        let mut next_seq = base_seq.wrapping_add(probe.payload.len() as u32);
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg(
+                hp,
+                PEER_ISN + 1,
+                next_seq,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        while received.len() < upload.len() {
+            let pkt = read_pkt(&mut peer).await;
+            assert!(pkt.payload.len() <= 1220);
+            assert_eq!(pkt.sequence_number, next_seq);
+            received.extend_from_slice(&pkt.payload);
+            next_seq = next_seq.wrapping_add(pkt.payload.len() as u32);
+        }
+        assert_eq!(received, upload);
+        assert!(events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            TcpDiagnosticEvent::MssBlackholeFallback {
+                old_mss: 15_940,
+                new_mss: 1220,
+                head_segment_len: 10_000,
+                ..
+            }
+        )));
+    }
+
+    /// A partial ACK trims the head segment, resets retries/RTO, and counts partial_acks.
+    #[tokio::test(start_paused = true)]
+    async fn partial_ack_advances_head_and_resets_rto() {
+        let (tx, mut peer) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+        let syn = read_pkt(&mut peer).await;
+        let base_seq = syn.sequence_number.wrapping_add(1);
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg(
+                hp,
+                PEER_ISN,
+                base_seq,
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert!(read_pkt(&mut peer).await.flags.ack);
+
+        adapter.queue_send(b"0123456789", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let p0 = read_pkt(&mut peer).await;
+        assert_eq!(p0.payload, b"0123456789");
+
+        tokio::time::advance(Duration::from_millis(INITIAL_RTO_MS + 1)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        let _retrans = read_pkt(&mut peer).await;
+
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg(
+                hp,
+                PEER_ISN + 1,
+                base_seq.wrapping_add(4),
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        let snap = adapter.snapshot().unwrap();
+        assert_eq!(snap.partial_acks, 1);
+        assert_eq!(snap.bytes_acked, 4);
+        assert_eq!(snap.bytes_in_flight, 6);
+        assert_eq!(snap.head_segment_len, 6);
+        assert_eq!(snap.head_retries, 0);
+
+        tokio::time::advance(Duration::from_millis(INITIAL_RTO_MS + 1)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        let tail = read_pkt(&mut peer).await;
+        assert_eq!(tail.sequence_number, base_seq.wrapping_add(4));
+        assert_eq!(tail.payload, b"456789");
+    }
+
+    /// RFC 6298 §5.3: acknowledging segment 1 restarts RTO on segment 2 so later segments
+    /// in a burst do not spuriously retransmit while steady progress is being made.
+    #[tokio::test(start_paused = true)]
+    async fn ack_progress_restarts_rto_for_remaining_burst() {
+        let (tx, mut peer) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        adapter.set_mss(10);
+        let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+        let syn = read_pkt(&mut peer).await;
+        let base_seq = syn.sequence_number.wrapping_add(1);
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg(
+                hp,
+                PEER_ISN,
+                base_seq,
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert!(read_pkt(&mut peer).await.flags.ack);
+
+        adapter.queue_send(b"0123456789abcdefghij", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let p1 = read_pkt(&mut peer).await;
+        let p2 = read_pkt(&mut peer).await;
+        assert_eq!(p1.payload, b"0123456789");
+        assert_eq!(p2.payload, b"abcdefghij");
+
+        tokio::time::advance(Duration::from_millis(150)).await;
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg(
+                hp,
+                PEER_ISN + 1,
+                base_seq.wrapping_add(10),
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::advance(Duration::from_millis(150)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), read_pkt(&mut peer))
+                .await
+                .is_err(),
+            "segment 2 should not spuriously retransmit after recent ACK progress"
+        );
+    }
+
+    /// Retransmission exhaustion preserves the terminal snapshot after close.
+    #[tokio::test(start_paused = true)]
+    async fn timeout_emits_and_preserves_snapshot() {
+        let (tx, mut peer) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        adapter.set_mss(15_940);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        adapter.set_diagnostic_hook(move |ev| events_cb.lock().unwrap().push(ev));
+
+        let hp = adapter.start_connect(PEER_PORT).await.unwrap();
+        let syn = read_pkt(&mut peer).await;
+        let base_seq = syn.sequence_number.wrapping_add(1);
+        let mss_15940 = crate::packets::mss_option(15_940);
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg_with_opts(
+                hp,
+                PEER_ISN,
+                base_seq,
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &mss_15940,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert!(read_pkt(&mut peer).await.flags.ack);
+
+        adapter.queue_send(&vec![0x33; 4000], hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let _ = read_pkt(&mut peer).await;
+
+        for i in 0..=MAX_RETRIES {
+            let rto = Duration::from_millis(INITIAL_RTO_MS << i.min(6));
+            tokio::time::advance(rto + Duration::from_millis(1)).await;
+            adapter.write_buffer_flush().await.unwrap();
+            if i < MAX_RETRIES {
+                let _ = read_pkt(&mut peer).await;
+            }
+        }
+        assert_eq!(
+            adapter.get_status(hp).unwrap(),
+            ConnectionStatus::Error(ErrorKind::TimedOut)
+        );
+        let _ = adapter.close(hp).await;
+        let snap = adapter.snapshot().expect("timeout snapshot preserved");
+        assert_eq!(snap.head_retries, MAX_RETRIES);
+        assert!(snap.blackhole_fallback);
+        assert_eq!(snap.effective_mss, 1220);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, TcpDiagnosticEvent::RetransmitTimeout(_)))
         );
     }
 }

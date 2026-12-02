@@ -165,6 +165,7 @@ async fn actionable_manifest_errors_stop_and_log_the_failed_command() {
         assert_eq!(
             result,
             Err(SetupError::Failed {
+                step: "QueryPersonalizationManifest",
                 stage: DdiStage::Install,
                 timed_out: false,
                 cause,
@@ -285,6 +286,7 @@ async fn signing_budget_is_isolated_from_install_timeout() {
             assert_eq!(
                 result,
                 Err(SetupError::Failed {
+                    step: "RequestSigningTicket",
                     stage: DdiStage::Sign,
                     timed_out: true,
                     cause: DdiCause::Unknown,
@@ -293,5 +295,90 @@ async fn signing_budget_is_isolated_from_install_timeout() {
         }
         initial.await.unwrap();
         reopened.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn upload_failure_records_written_chunk_progress() {
+    use std::sync::atomic::Ordering;
+
+    for fail_before_ack in [true, false] {
+        let root = TempRoot::new();
+        let image = vec![0x42u8; 64 * 1024 + 123];
+        fs::write(root.0.join("Image.dmg"), &image).unwrap();
+        fs::write(root.0.join("Image.trustcache"), b"trust").unwrap();
+
+        let (client, mut device) = duplex(256 * 1024);
+        let script = task::spawn(async move {
+            let request = read_plist(&mut device).await;
+            assert_eq!(request["Request"].as_string(), Some("RSDCheckin"));
+            send_plist(&mut device, fields([("Request", "RSDCheckin".into())])).await;
+            send_plist(&mut device, fields([("Request", "StartService".into())])).await;
+
+            for (command, reply) in [
+                ("LookupImage", fields([("ImagePresent", false.into())])),
+                (
+                    "CopyDevices",
+                    fields([("EntryList", Value::Array(Vec::new()))]),
+                ),
+                (
+                    "QueryDeveloperModeStatus",
+                    fields([("DeveloperModeStatus", true.into())]),
+                ),
+                (
+                    "QueryPersonalizationManifest",
+                    fields([("ImageSignature", Value::Data(b"cached-ticket".to_vec()))]),
+                ),
+            ] {
+                let req = read_plist(&mut device).await;
+                assert_eq!(req["Command"].as_string(), Some(command));
+                send_plist(&mut device, reply).await;
+            }
+
+            let req = read_plist(&mut device).await;
+            assert_eq!(req["Command"].as_string(), Some("ReceiveBytes"));
+            if fail_before_ack {
+                drop(device);
+                return;
+            }
+            send_plist(&mut device, fields([("Status", "ReceiveBytesAck".into())])).await;
+            let mut bytes = vec![0; req["ImageSize"].as_unsigned_integer().unwrap() as usize];
+            device.read_exact(&mut bytes).await.unwrap();
+            drop(device);
+        });
+
+        let mut provider = ScriptedRsd {
+            streams: VecDeque::from([(123, client)]),
+        };
+        let mut rsd = handshake("18.5");
+        let mut log = SetupLog::new(&root.0);
+        let result = install_image(
+            &mut provider,
+            &mut rsd,
+            ImageKind::Personalized,
+            &root.0,
+            &mut log,
+            |_| ControlFlow::Continue(()),
+            async |_, _| panic!("cached ticket should skip signing"),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SetupError::Failed {
+                step: "UploadImage",
+                stage: DdiStage::Install,
+                ..
+            })
+        ));
+        assert_eq!(log.step, "UploadImage");
+        let upload = log.upload.as_ref().expect("upload progress recorded");
+        assert_eq!(upload.image_bytes, image.len());
+        assert_eq!(upload.ticket_bytes, b"cached-ticket".len());
+        assert_eq!(upload.total_chunks, 2);
+        assert_eq!(
+            upload.chunks_queued.load(Ordering::Relaxed),
+            if fail_before_ack { 0 } else { 2 }
+        );
+        script.await.unwrap();
     }
 }

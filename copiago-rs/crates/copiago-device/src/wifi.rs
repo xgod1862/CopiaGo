@@ -244,7 +244,9 @@ async fn open(
             Ok(Ok(tunnel)) => {
                 // Logged, not enforced: see `PairedDevice::rsd_identity_fields`.
                 diagnostic::event(format_args!(
-                    "event=wifi_tunnel_opened services={} pasteboard={} {}",
+                    "event=wifi_tunnel_opened mtu={} {} services={} pasteboard={} {}",
+                    tunnel.mtu,
+                    crate::tcp_diag::format_handshake(tunnel.adapter.last_handshake()),
                     tunnel.rsd.services.len(),
                     tunnel.rsd.services.contains_key(PASTEBOARD_SERVICE),
                     device.rsd_identity_fields(&tunnel.rsd)
@@ -333,7 +335,8 @@ async fn open_at(
         .parse::<IpAddr>()
         .map_err(|_| WifiProbeError::Tunnel)?;
     let rsd_port = info.server_rsd_port;
-    let mtu = usize::from(info.mtu);
+    let tunnel_mtu = info.mtu;
+    let mtu = usize::from(tunnel_mtu);
     if rsd_port == 0 || mtu <= IPV6_TCP_HEADERS || host_ip.is_ipv4() != peer_ip.is_ipv4() {
         return Err(WifiProbeError::Tunnel);
     }
@@ -341,6 +344,7 @@ async fn open_at(
     let (stream, lifetime) = transport::Transport::new(tunnel.into_inner(), control);
     let mut adapter = Adapter::new(Box::new(stream), host_ip, peer_ip);
     adapter.set_mss(mtu - IPV6_TCP_HEADERS);
+    crate::tcp_diag::attach(&mut adapter, "wifi");
     let mut adapter = adapter.to_async_handle();
     let stream = adapter
         .connect(rsd_port)
@@ -352,6 +356,7 @@ async fn open_at(
     Ok(WifiTunnel {
         rsd,
         adapter,
+        mtu: tunnel_mtu,
         lifetime,
         local_addr,
     })
@@ -360,6 +365,7 @@ async fn open_at(
 pub(crate) struct WifiTunnel {
     pub(crate) rsd: RsdHandshake,
     pub(crate) adapter: AdapterHandle,
+    pub(crate) mtu: u16,
     lifetime: transport::Lifetime,
     /// This computer's end of the connection to the iPhone, if Windows reported it.
     pub(crate) local_addr: Option<SocketAddr>,

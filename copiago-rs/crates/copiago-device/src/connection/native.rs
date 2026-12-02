@@ -139,10 +139,31 @@ impl Backend for NativeDevice<'_> {
             async || self.open(device, transport).await,
             async |tunnel: &mut Tunnel| {
                 let (adapter, rsd) = tunnel.parts();
-                prepare_developer_services(adapter, rsd, self.data_dir, |update| {
-                    setup_progress(update, &emit)
-                })
-                .await
+                let mut provider = crate::tcp_diag::upload::SetupTransport::new(adapter, rsd);
+                let phase = provider.phase.clone();
+                let result =
+                    prepare_developer_services(&mut provider, rsd, self.data_dir, |update| {
+                        if update == SetupUpdate::Installing {
+                            phase.start();
+                        }
+                        setup_progress(update, &emit)
+                    })
+                    .await;
+                if matches!(
+                    result,
+                    Err(SetupError::Failed {
+                        step: "UploadImage",
+                        ..
+                    })
+                ) {
+                    let snapshot = provider.final_snapshot().await;
+                    crate::tcp_diag::log_setup_snapshot(
+                        if wireless { "wifi" } else { "usb" },
+                        phase.label(),
+                        snapshot,
+                    );
+                }
+                result
             },
             wireless,
             self.options.persist_device_data && self.options.allow_developer_setup,
@@ -241,6 +262,7 @@ async fn open_pasteboard<T: PasteboardTunnel>(
         prepare(&mut tunnel).await
     } else {
         Err(SetupError::Failed {
+            step: "SetupDisabled",
             stage: DdiStage::Install,
             timed_out: false,
             cause: DdiCause::Unknown,
@@ -256,6 +278,7 @@ async fn open_pasteboard<T: PasteboardTunnel>(
             stage,
             timed_out,
             cause,
+            ..
         }) => {
             return Err(Failure::Setup {
                 stage,

@@ -105,6 +105,7 @@ async fn disabled_developer_mode_and_sign_timeout_bypass_reopen() {
         ),
         (
             SetupError::Failed {
+                step: "RequestSigningTicket",
                 stage: DdiStage::Sign,
                 timed_out: true,
                 cause: DdiCause::Network,

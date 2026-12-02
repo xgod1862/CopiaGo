@@ -12,6 +12,7 @@ use crate::PcapLog;
 pub enum ProtocolNumber {
     Tcp = 6,
     Udp = 17,
+    Icmpv6 = 58,
 }
 
 #[derive(Debug)]
@@ -687,35 +688,128 @@ pub fn window_scale_option(shift: u8) -> [u8; 3] {
 /// Scan a TCP options blob for the Window Scale option. Returns the shift
 /// count if present and well-formed; otherwise None.
 pub fn parse_window_scale(options: &[u8]) -> Option<u8> {
-    let mut i = 0;
-    while i < options.len() {
-        match options[i] {
-            0 => return None, // End-of-options
-            1 => {
-                i += 1;
-                continue;
-            } // NOP
-            3 => {
-                // Window scale: kind=3, length=3, shift.
-                if i + 2 < options.len() && options[i + 1] == 3 {
-                    return Some(options[i + 2].min(14));
-                }
-                return None;
-            }
+    let &[shift] = option_data(options, 3)? else {
+        return None;
+    };
+    Some(shift.min(14))
+}
+
+/// Returns a usable receive MSS advertised by the peer during the TCP handshake.
+pub(crate) fn parse_mss(options: &[u8]) -> Option<u16> {
+    let mss = u16::from_be_bytes(option_data(options, 2)?.try_into().ok()?);
+    (mss != 0).then_some(mss)
+}
+
+/// Walk TCP options by their declared sizes. NOP and end-of-list have no length byte.
+fn option_data(mut options: &[u8], wanted: u8) -> Option<&[u8]> {
+    while let Some((&kind, rest)) = options.split_first() {
+        match kind {
+            0 => return None,
+            1 => options = rest,
             _ => {
-                // Skip unknown TLV option by its length byte.
-                if i + 1 >= options.len() {
-                    return None;
+                let (&len, body) = rest.split_first()?;
+                let (value, next) = body.split_at_checked(usize::from(len.checked_sub(2)?))?;
+                if kind == wanted {
+                    return Some(value);
                 }
-                let len = options[i + 1] as usize;
-                if len < 2 {
-                    return None;
-                }
-                i += len;
+                options = next;
             }
         }
     }
     None
+}
+
+/// Parsed ICMPv6 Packet Too Big (RFC 4443 §3.2) quoting an outbound TCP segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Icmpv6PacketTooBig {
+    pub mtu: u32,
+    pub host_port: u16,
+    pub peer_port: u16,
+    pub sequence_number: u32,
+}
+
+/// Validates and parses an inbound ICMPv6 Packet Too Big message referencing one of our
+/// IPv6 TCP segments (`host_ip -> peer_ip`).
+pub(crate) fn parse_icmpv6_packet_too_big(
+    host_ip: Ipv6Addr,
+    peer_ip: Ipv6Addr,
+    sender: Ipv6Addr,
+    payload: &[u8],
+) -> Option<Icmpv6PacketTooBig> {
+    // 8-byte ICMPv6 header + 40-byte invoking IPv6 header + first 8 bytes of TCP header.
+    if payload.len() < 8 + 40 + 8 || payload[0] != 2 {
+        return None;
+    }
+    if icmpv6_checksum_sum(sender, host_ip, payload) != 0xFFFF {
+        return None;
+    }
+    let mtu = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    // RFC 8201 §4: discard an invalid report without changing the path estimate.
+    if mtu < 1280 {
+        return None;
+    }
+    let invoking = &payload[8..];
+    if (invoking[0] >> 4) != 6
+        || invoking[6] != ProtocolNumber::Tcp as u8
+        || invoking[8..24] != host_ip.octets()
+        || invoking[24..40] != peer_ip.octets()
+    {
+        return None;
+    }
+    let tcp = &invoking[40..];
+    Some(Icmpv6PacketTooBig {
+        mtu,
+        host_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+        peer_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        sequence_number: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+    })
+}
+
+/// Builds an ICMPv6 Packet Too Big payload (RFC 4443 §3.2) with a valid checksum.
+pub fn icmpv6_packet_too_big(
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+    mtu: u32,
+    invoking_ipv6_packet: &[u8],
+) -> Vec<u8> {
+    // Keep the resulting IPv6 packet within the 1280-byte IPv6 minimum MTU.
+    let quoted = &invoking_ipv6_packet[..invoking_ipv6_packet.len().min(1280 - 40 - 8)];
+    let mut packet = Vec::with_capacity(8 + quoted.len());
+    packet.push(2); // Type: Packet Too Big
+    packet.push(0); // Code: 0
+    packet.extend_from_slice(&[0, 0]); // Checksum placeholder
+    packet.extend_from_slice(&mtu.to_be_bytes());
+    packet.extend_from_slice(quoted);
+    let checksum = !icmpv6_checksum_sum(source, destination, &packet);
+    packet[2..4].copy_from_slice(&checksum.to_be_bytes());
+    packet
+}
+
+fn icmpv6_checksum_sum(source: Ipv6Addr, destination: Ipv6Addr, payload: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for &chunk in source.octets().as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(chunk) as u32;
+    }
+    for &chunk in destination.octets().as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(chunk) as u32;
+    }
+    let len = payload.len() as u32;
+    sum += (len >> 16) & 0xFFFF;
+    sum += len & 0xFFFF;
+    sum += ProtocolNumber::Icmpv6 as u32;
+
+    for chunk in payload.chunks(2) {
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from_be_bytes([chunk[0], 0])
+        };
+        sum += word as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum as u16
 }
 
 impl std::fmt::Debug for TcpPacket {
@@ -925,5 +1019,89 @@ mod tests {
 
         let t1 = TcpPacket::parse(&b1);
         println!("{t1:#?}");
+    }
+
+    #[test]
+    fn parse_mss_and_window_scale_edge_cases() {
+        // Valid options after NOP and unknown TLV (e.g. SACK-permitted kind=4 len=2).
+        let opts = [1, 4, 2, 2, 4, 0x05, 0xa0, 3, 3, 18];
+        assert_eq!(parse_mss(&opts), Some(1440));
+        assert_eq!(parse_window_scale(&opts), Some(14));
+
+        // Zero MSS is rejected so senders never stall.
+        assert_eq!(parse_mss(&[2, 4, 0, 0]), None);
+
+        // End-of-options (kind=0) stops scanning even if valid bytes follow.
+        assert_eq!(parse_mss(&[0, 2, 4, 0x05, 0xa0]), None);
+        assert_eq!(parse_window_scale(&[0, 3, 3, 6]), None);
+
+        // Malformed lengths (<2, wrong value length, or truncated) return None without panicking.
+        for bad in [
+            &[2][..],
+            &[2, 0, 0x05, 0xa0][..],
+            &[2, 1, 0x05, 0xa0][..],
+            &[2, 3, 0x05][..],
+            &[2, 4, 0x05][..],
+            &[2, 5, 0, 0x05, 0xa0][..],
+            &[8, 1, 2, 4, 0x05, 0xa0][..], // preceding TLV has invalid len < 2
+        ] {
+            assert_eq!(parse_mss(bad), None, "unexpectedly parsed {bad:?}");
+        }
+        assert_eq!(parse_window_scale(&[3, 2]), None);
+        assert_eq!(parse_window_scale(&[3, 4, 6, 0]), None);
+    }
+
+    #[test]
+    fn icmpv6_packet_too_big_parses_and_validates() {
+        let host = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let peer = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let tcp = TcpPacket::create(
+            IpAddr::V6(host),
+            IpAddr::V6(peer),
+            44444,
+            55555,
+            0x1234_5678,
+            0,
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+            65534,
+            &[],
+            &[0xab; 2000],
+        );
+        let invoking = Ipv6Packet::create(host, peer, ProtocolNumber::Tcp, 255, &tcp);
+        let ptb = icmpv6_packet_too_big(peer, host, 1500, &invoking);
+        assert!(40 + ptb.len() <= 1280);
+
+        let parsed = parse_icmpv6_packet_too_big(host, peer, peer, &ptb).expect("valid PTB");
+        assert_eq!(
+            parsed,
+            Icmpv6PacketTooBig {
+                mtu: 1500,
+                host_port: 44444,
+                peer_port: 55555,
+                sequence_number: 0x1234_5678,
+            }
+        );
+
+        // Corrupted checksum is rejected.
+        let mut bad_cksum = ptb.clone();
+        bad_cksum[5] ^= 0x01;
+        assert_eq!(
+            parse_icmpv6_packet_too_big(host, peer, peer, &bad_cksum),
+            None
+        );
+
+        // Wrong peer address (checksum / invoking mismatch) is rejected.
+        let other = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 9);
+        assert_eq!(parse_icmpv6_packet_too_big(host, other, peer, &ptb), None);
+
+        // Truncated payload is rejected.
+        assert_eq!(
+            parse_icmpv6_packet_too_big(host, peer, peer, &ptb[..55]),
+            None
+        );
     }
 }

@@ -312,8 +312,10 @@ pub(crate) async fn open_paired_usb_tunnel(
     // Logged, not enforced: see `PairedDevice::rsd_identity_fields`. The service fields
     // show whether a later pasteboard failure is the phone not offering the service.
     diagnostic::event(format_args!(
-        "event=usb_tunnel_opened ms={} services={} pasteboard={} {}",
+        "event=usb_tunnel_opened ms={} mtu={} {} services={} pasteboard={} {}",
         started.elapsed().as_millis(),
+        tunnel.mtu,
+        crate::tcp_diag::format_handshake(tunnel.adapter.last_handshake()),
         tunnel.rsd.services.len(),
         tunnel.rsd.services.contains_key(PASTEBOARD_SERVICE),
         paired.rsd_identity_fields(&tunnel.rsd)
@@ -650,7 +652,8 @@ async fn open_usb_tunnel_traced(
     };
     drop(lockdown);
     let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let mtu = usize::from(proxy.tunnel_info().mtu);
+    let tunnel_mtu = proxy.tunnel_info().mtu;
+    let mtu = usize::from(tunnel_mtu);
     step.set(TunnelStep::SoftwareTunnel);
     let mut adapter = proxy
         .create_software_tunnel()
@@ -659,8 +662,10 @@ async fn open_usb_tunnel_traced(
     // over USB. Wi-Fi keeps the default: its timings varied too much to show a gain.
     adapter.set_advertised_mss(
         mtu.checked_sub(IPV6_TCP_HEADERS)
+            .filter(|&mss| mss > 0)
             .and_then(|mss| u16::try_from(mss).ok()),
     );
+    crate::tcp_diag::attach(&mut adapter, "usb");
     let mut adapter = adapter.to_async_handle();
     step.set(TunnelStep::RsdConnect);
     let stream = adapter
@@ -671,12 +676,20 @@ async fn open_usb_tunnel_traced(
     let rsd = RsdHandshake::new(stream)
         .await
         .map_err(|error| traced(error, UsbProbeError::Rsd))?;
-    Ok((RsdTunnel { adapter, rsd }, source))
+    Ok((
+        RsdTunnel {
+            adapter,
+            rsd,
+            mtu: tunnel_mtu,
+        },
+        source,
+    ))
 }
 
 pub(crate) struct RsdTunnel {
     pub(crate) adapter: AdapterHandle,
     pub(crate) rsd: RsdHandshake,
+    pub(crate) mtu: u16,
 }
 
 fn device_error(error: IdeviceError, step: UsbProbeError) -> UsbProbeError {

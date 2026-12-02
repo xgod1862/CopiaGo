@@ -1,4 +1,10 @@
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use idevice::{
     IdeviceError, RsdService, mobile_image_mounter::ImageMounter, provider::RsdProvider,
@@ -8,7 +14,7 @@ use plist::Value;
 use sha2::{Digest, Sha384};
 use tokio::fs;
 
-use super::{SetupLog, StepError, signing};
+use super::{SetupLog, StepError, log::UploadProgress, signing};
 use crate::download::ImageKind;
 
 mod cryptex;
@@ -265,10 +271,27 @@ impl PreparedImage {
             }
             Self::Personalized(mut image) => {
                 log.step = "UploadImage";
+                let chunks_queued = Arc::new(AtomicUsize::new(0));
+                log.upload = Some(UploadProgress {
+                    image_bytes: image.image.len(),
+                    ticket_bytes: ticket.len(),
+                    total_chunks: image.image.len().div_ceil(64 * 1024),
+                    chunks_queued: Arc::clone(&chunks_queued),
+                });
                 image
                     .mounter
-                    .upload_image(MOUNTER_IMAGE, &image.image, ticket.clone())
+                    .upload_image_with_progress(
+                        MOUNTER_IMAGE,
+                        &image.image,
+                        ticket.clone(),
+                        |((index, _), queued)| {
+                            queued.store(index + 1, Ordering::Relaxed);
+                            async {}
+                        },
+                        chunks_queued,
+                    )
                     .await?;
+                log.upload = None;
                 log.step = "MountImage";
                 let result = image
                     .mounter

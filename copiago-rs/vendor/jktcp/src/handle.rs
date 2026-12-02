@@ -29,7 +29,12 @@
 //! The task exits when the last [`AdapterHandle`] is dropped or when
 //! [`AdapterHandle::close`] is called.
 
-use std::{collections::HashMap, net::IpAddr, sync::Mutex, task::Poll};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    task::Poll,
+};
 
 #[cfg(feature = "pcap")]
 use std::path::PathBuf;
@@ -41,13 +46,17 @@ use tokio::{
 };
 use tracing::trace;
 
-use crate::adapter::{ConnectionStatus, UdpDatagram};
+use crate::adapter::{
+    ConnectionStatus, HandshakeDiagnostic, TcpDiagnosticSnapshot, TunnelDiagnosticState,
+    UdpDatagram,
+};
 use crate::time::timeout;
 
 enum HandleMessage {
     /// Returns the host port
     ConnectToPort {
         target: u16,
+        receipt: Option<oneshot::Sender<TcpDiagnosticSnapshot>>,
         res: oneshot::Sender<
             Result<
                 (
@@ -83,6 +92,9 @@ enum HandleMessage {
     Pcap {
         path: PathBuf,
         res: oneshot::Sender<Result<(), std::io::Error>>,
+    },
+    Snapshot {
+        res: oneshot::Sender<Option<TcpDiagnosticSnapshot>>,
     },
     Die,
 }
@@ -195,12 +207,14 @@ pub struct AdapterHandle {
     sender: mpsc::UnboundedSender<HandleMessage>,
     host_ip: IpAddr,
     peer_ip: IpAddr,
+    diagnostics: Arc<Mutex<TunnelDiagnosticState>>,
 }
 
 impl AdapterHandle {
     pub fn new(mut adapter: crate::adapter::Adapter) -> Self {
         let host_ip = adapter.host_ip();
         let peer_ip = adapter.peer_ip();
+        let diagnostics = adapter.shared_diagnostics();
         let (tx, mut rx) = mpsc::unbounded_channel::<HandleMessage>();
         crate::spawn(async move {
             let mut handles: HashMap<u16, mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>> =
@@ -216,10 +230,11 @@ impl AdapterHandle {
                     msg = rx.recv() => {
                         match msg {
                             Some(m) => match m {
-                                HandleMessage::ConnectToPort { target, res } => {
+                                HandleMessage::ConnectToPort { target, receipt, res } => {
                                     if !res.is_closed() {
                                         match adapter.start_connect(target).await {
                                             Ok(hp) => {
+                                                if let Some(tx) = receipt { adapter.track_close(hp, tx); }
                                                 pending_connects.insert(hp, res);
                                             }
                                             Err(e) => {
@@ -272,6 +287,9 @@ impl AdapterHandle {
                                 } => {
                                     res.send(adapter.pcap(path).await).ok();
                                 },
+                                HandleMessage::Snapshot { res } => {
+                                    res.send(adapter.snapshot()).ok();
+                                }
                                 HandleMessage::Die => {
                                     break;
                                 }
@@ -324,6 +342,7 @@ impl AdapterHandle {
             sender: tx,
             host_ip,
             peer_ip,
+            diagnostics,
         }
     }
 
@@ -335,6 +354,34 @@ impl AdapterHandle {
     /// The remote (device) IP of the tunnel.
     pub fn peer_ip(&self) -> IpAddr {
         self.peer_ip
+    }
+
+    /// Parameters observed in the most recent SYN-ACK on this tunnel.
+    pub fn last_handshake(&self) -> Option<HandshakeDiagnostic> {
+        self.diagnostics.lock().ok()?.last_handshake
+    }
+
+    /// Snapshot of the last terminal error (timeout/RST) or closed connection.
+    pub fn last_snapshot(&self) -> Option<TcpDiagnosticSnapshot> {
+        let guard = self.diagnostics.lock().ok()?;
+        guard.last_error_snapshot.or(guard.last_closed_snapshot)
+    }
+
+    /// Queries the live adapter for the connection most likely to explain an active stall,
+    /// falling back to [`Self::last_snapshot`] if the background task has already exited.
+    pub async fn snapshot(&self) -> Option<TcpDiagnosticSnapshot> {
+        let (res_tx, res_rx) = oneshot::channel();
+        if self
+            .sender
+            .send(HandleMessage::Snapshot { res: res_tx })
+            .is_err()
+        {
+            return self.last_snapshot();
+        }
+        match timeout(std::time::Duration::from_millis(200), res_rx).await {
+            Ok(Ok(Some(snap))) => Some(snap),
+            _ => self.last_snapshot(),
+        }
     }
 
     /// Bind a local UDP port for connectionless send/receive. Pass 0 to let
@@ -364,12 +411,32 @@ impl AdapterHandle {
         }
     }
 
+    /// Opens a stream without collecting a per-stream diagnostic receipt.
     pub async fn connect(&mut self, port: u16) -> Result<StreamHandle, std::io::Error> {
+        self.connect_inner(port, None).await
+    }
+
+    /// Opens a stream and returns its final counters, captured before timeout/reset cleanup
+    /// or on close. If the adapter disappears first, the receiver can close without a value.
+    pub async fn connect_tracked(
+        &mut self,
+        port: u16,
+    ) -> Result<(StreamHandle, oneshot::Receiver<TcpDiagnosticSnapshot>), std::io::Error> {
+        let (tx, rx) = oneshot::channel();
+        Ok((self.connect_inner(port, Some(tx)).await?, rx))
+    }
+
+    async fn connect_inner(
+        &mut self,
+        port: u16,
+        receipt: Option<oneshot::Sender<TcpDiagnosticSnapshot>>,
+    ) -> Result<StreamHandle, std::io::Error> {
         let (res_tx, res_rx) = oneshot::channel();
         if self
             .sender
             .send(HandleMessage::ConnectToPort {
                 target: port,
+                receipt,
                 res: res_tx,
             })
             .is_err()

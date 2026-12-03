@@ -25,6 +25,7 @@ use crate::{
 mod record;
 mod transport;
 
+pub(crate) use record::identity::WirelessIdentity;
 pub(crate) use record::{
     PairedDevice, choose_paired_device, find_paired_device, forget_remote_records, host_identifier,
     paired_devices, save_remote_record, windows_hostname,

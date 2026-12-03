@@ -3,8 +3,97 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use copiago_core::paths::ensure_data_dir;
 use tokio::net::TcpListener;
 
+use super::identity::{IDENTITY_FILE, WirelessIdentity};
 use super::*;
 use crate::{WifiProbeOptions, probe_wifi};
+
+#[test]
+fn fresh_pairing_reuses_its_identity_after_save_failure_and_forget() {
+    let fixture = TestRecord::new();
+    let hostname = "SampleHost";
+    let first_id = {
+        let identity = WirelessIdentity::acquire(&fixture.root).unwrap();
+        let mut pairing = identity.new_pairing(hostname);
+        let id = pairing.identifier.clone();
+        assert_ne!(id, host_identifier(hostname));
+        assert!(WirelessIdentity::acquire(&fixture.root).is_err());
+        pairing.alt_irk = Some(vec![3; 16]);
+        // The phone could already have accepted this key when the destination fails.
+        fs::create_dir(&fixture.path).unwrap();
+        assert!(save_remote_record(&fixture.path, pairing).is_err());
+        fs::remove_dir(&fixture.path).unwrap();
+        id
+    };
+    {
+        let identity = WirelessIdentity::acquire(&fixture.root).unwrap();
+        let mut retry = identity.new_pairing(hostname);
+        assert_eq!(retry.identifier(), first_id);
+        retry.alt_irk = Some(vec![3; 16]);
+        save_remote_record(&fixture.path, retry).unwrap();
+        assert!(forget_remote_records(&fixture.root).is_err());
+        assert!(fixture.path.is_file());
+    }
+    assert_eq!(
+        RemoteRecord::read(&fixture.path)
+            .unwrap()
+            .pairing
+            .identifier(),
+        first_id
+    );
+    forget_remote_records(&fixture.root).unwrap();
+    assert!(!fixture.path.exists());
+    // Restore the same seed as a different file in the same directory.
+    let seed = fixture.identity_path();
+    let backup = seed.with_extension("bak");
+    fs::rename(&seed, &backup).unwrap();
+    fs::copy(&backup, &seed).unwrap();
+    fs::remove_file(backup).unwrap();
+    let reopened = WirelessIdentity::acquire(&fixture.root).unwrap();
+    assert_eq!(reopened.new_pairing("RenamedPC").identifier(), first_id);
+}
+
+#[test]
+fn independent_and_copied_data_directories_pair_separately_on_one_pc() {
+    let installed = TestRecord::new();
+    let portable = TestRecord::new();
+    let copied = TestRecord::new();
+    let hostname = "SampleHost";
+    let installed_id = {
+        let identity = WirelessIdentity::acquire(&installed.root).unwrap();
+        let mut pairing = identity.new_pairing(hostname);
+        let id = pairing.identifier.clone();
+        pairing.alt_irk = Some(vec![3; 16]);
+        save_remote_record(&installed.path, pairing).unwrap();
+        id
+    };
+    let portable_identity = WirelessIdentity::acquire(&portable.root).unwrap();
+    let portable_id = portable_identity.new_pairing(hostname).identifier;
+    assert_ne!(installed_id, portable_id);
+
+    fs::copy(installed.identity_path(), copied.identity_path()).unwrap();
+    fs::copy(&installed.path, &copied.path).unwrap();
+    assert_eq!(
+        RemoteRecord::read(&copied.path)
+            .unwrap()
+            .pairing
+            .identifier(),
+        installed_id
+    );
+    forget_remote_records(&copied.root).unwrap();
+    let copy_identity = WirelessIdentity::acquire(&copied.root).unwrap();
+    let mut new_pairing = copy_identity.new_pairing(hostname);
+    assert_ne!(new_pairing.identifier(), installed_id);
+    assert_ne!(new_pairing.identifier(), portable_id);
+    new_pairing.alt_irk = Some(vec![3; 16]);
+    save_remote_record(&copied.path, new_pairing).unwrap();
+    assert_eq!(
+        RemoteRecord::read(&installed.path)
+            .unwrap()
+            .pairing
+            .identifier(),
+        installed_id
+    );
+}
 
 #[test]
 fn identifier_uses_saved_value_then_python_host_id_then_dns_uuid() {
@@ -35,6 +124,7 @@ fn legacy_record_is_sealed_with_all_fields_and_migrates_once() {
 
     let mut record = RemoteRecord::read(&fixture.path).unwrap();
     assert_eq!(record.peer_alt_irk(), Some(&[3; 16]));
+    assert!(!fixture.identity_path().exists());
     assert_eq!(
         record.persist_identifier(false),
         IdentifierMigration::ReadOnly
@@ -54,6 +144,7 @@ fn legacy_record_is_sealed_with_all_fields_and_migrates_once() {
 
     let mut reopened = RemoteRecord::read(&fixture.path).unwrap();
     assert_eq!(reopened.pairing.identifier(), "OriginalHostId");
+    assert!(!fixture.identity_path().exists());
     assert_eq!(
         reopened.persist_identifier(true),
         IdentifierMigration::AlreadyPresent
@@ -207,6 +298,10 @@ struct TestRecord {
 }
 
 impl TestRecord {
+    fn identity_path(&self) -> PathBuf {
+        self.root.join(DEVICE_DATA_DIR).join(IDENTITY_FILE)
+    }
+
     fn new() -> Self {
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
         let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -232,6 +327,7 @@ impl TestRecord {
 
 impl Drop for TestRecord {
     fn drop(&mut self) {
+        let _ = fs::remove_file(self.identity_path());
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_dir(self.root.join(DEVICE_DATA_DIR));
         let _ = fs::remove_dir(&self.root);

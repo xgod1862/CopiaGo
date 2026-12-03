@@ -16,6 +16,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{IdentifierMigration, WifiProbeError};
 
+pub(super) mod identity;
+
 pub(crate) struct PairedDevice {
     pub(crate) serial: String,
     pub(crate) path: PathBuf,
@@ -205,7 +207,15 @@ pub(crate) fn save_remote_record(path: &Path, mut pairing: RpPairingFile) -> io:
 }
 
 pub(crate) fn forget_remote_records(data_root: &Path) -> io::Result<()> {
-    let entries = match fs::read_dir(data_root.join(DEVICE_DATA_DIR)) {
+    let directory = data_root.join(DEVICE_DATA_DIR);
+    // A pairing holds this file exclusively through the save. Do not report a
+    // successful forget while another process is about to publish its record.
+    let _identity_guard = match fs::File::open(directory.join(identity::IDENTITY_FILE)) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),

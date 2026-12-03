@@ -875,3 +875,69 @@ async fn universal_clipboard_content_keeps_the_connection_and_is_reported_once()
     assert_eq!(notices, 1);
     backend.verify();
 }
+
+/// Runs a watch with notifications at the given times and counts remote notices
+/// until the first clip, which must be `expected`.
+async fn count_remote_notices(
+    mut backend: FakeBackend,
+    notifications: &[u64],
+    expected: &str,
+) -> usize {
+    let started = Instant::now();
+    let mut signals: VecDeque<u64> = notifications.iter().copied().collect();
+    let mut notices = 0;
+    watch_read_only(
+        &mut backend,
+        async || {
+            if let Some(millis) = signals.pop_front() {
+                sleep_until(started + Duration::from_millis(millis)).await;
+                Ok(NOTIFICATIONS[0].to_owned())
+            } else {
+                pending().await
+            }
+        },
+        true,
+        Language::ZhCn,
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::RemoteClipboard => notices += 1,
+                event => {
+                    assert_clip(Some(event), Clip::Text(expected.to_owned()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    backend.verify();
+    notices
+}
+
+#[tokio::test(start_paused = true)]
+async fn universal_clipboard_content_found_without_a_notification_is_reported_once() {
+    // Already on the pasteboard when CopiaGo connects.
+    let at_connect = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, Snapshot::remote())
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, snapshot(2, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(2, "after connect"));
+    assert_eq!(
+        count_remote_notices(at_connect, &[3_000], "after connect").await,
+        1
+    );
+
+    // Arrived while the change notification was missed: only polls see it.
+    let missed = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, snapshot(1, &[TEXT], []))
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "after missed"));
+    assert_eq!(
+        count_remote_notices(missed, &[5_000], "after missed").await,
+        1
+    );
+}

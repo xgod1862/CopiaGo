@@ -791,3 +791,180 @@ async fn a_download_does_not_hold_up_polls_or_pushes() {
     assert_eq!(pushed_at, Some(Duration::from_secs(1)));
     backend.verify();
 }
+
+fn remote_refusal(domain: &str, code: i64) -> Value {
+    dictionary([(
+        "error",
+        dictionary([
+            ("domain", domain.into()),
+            ("code", code.into()),
+            (
+                "userInfo",
+                dictionary([(
+                    "NSLocalizedDescription",
+                    "The pasteboard contains type 'com.apple.is-remote-clipboard'".into(),
+                )]),
+            ),
+        ]),
+    )])
+}
+
+#[test]
+fn only_the_core_device_remote_clipboard_error_counts_as_a_refusal() {
+    assert!(content::is_remote_refusal(&remote_refusal(
+        "com.apple.dt.CoreDeviceError",
+        26006
+    )));
+    assert!(!content::is_remote_refusal(&remote_refusal(
+        "com.apple.dt.CoreDeviceError",
+        26005
+    )));
+    assert!(!content::is_remote_refusal(&remote_refusal(
+        "NSCocoaErrorDomain",
+        26006
+    )));
+    assert!(!content::is_remote_refusal(&dictionary([(
+        "command",
+        "PULL_REPLY".into()
+    )])));
+}
+
+#[tokio::test(start_paused = true)]
+async fn universal_clipboard_content_keeps_the_connection_and_is_reported_once() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, snapshot(1, &[TEXT], []))
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // copied on a Mac
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // unlocked
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], [])) // copied on the iPhone
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "copied on iPhone"));
+    let started = Instant::now();
+    let mut signals = VecDeque::from([
+        (50, NOTIFICATIONS[0]),
+        (2_500, NOTIFICATIONS[1]),
+        (5_000, NOTIFICATIONS[0]),
+    ]);
+    let mut notices = 0;
+    watch_read_only(
+        &mut backend,
+        async || {
+            if let Some((millis, name)) = signals.pop_front() {
+                sleep_until(started + Duration::from_millis(millis)).await;
+                Ok(name.to_owned())
+            } else {
+                pending().await
+            }
+        },
+        true,
+        Language::ZhCn,
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::RemoteClipboard => notices += 1,
+                event => {
+                    assert_clip(Some(event), Clip::Text("copied on iPhone".to_owned()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(notices, 1);
+    backend.verify();
+}
+
+/// Runs a watch with notifications at the given times and counts remote notices
+/// until the first clip, which must be `expected`.
+async fn count_remote_notices(
+    mut backend: FakeBackend,
+    notifications: &[u64],
+    expected: &str,
+) -> usize {
+    let started = Instant::now();
+    let mut signals: VecDeque<u64> = notifications.iter().copied().collect();
+    let mut notices = 0;
+    watch_read_only(
+        &mut backend,
+        async || {
+            if let Some(millis) = signals.pop_front() {
+                sleep_until(started + Duration::from_millis(millis)).await;
+                Ok(NOTIFICATIONS[0].to_owned())
+            } else {
+                pending().await
+            }
+        },
+        true,
+        Language::ZhCn,
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::RemoteClipboard => notices += 1,
+                event => {
+                    assert_clip(Some(event), Clip::Text(expected.to_owned()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    backend.verify();
+    notices
+}
+
+#[tokio::test(start_paused = true)]
+async fn universal_clipboard_content_found_without_a_notification_is_reported_once() {
+    // Already on the pasteboard when CopiaGo connects.
+    let at_connect = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, Snapshot::remote())
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, snapshot(2, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(2, "after connect"));
+    assert_eq!(
+        count_remote_notices(at_connect, &[3_000], "after connect").await,
+        1
+    );
+
+    // Arrived while the change notification was missed: only polls see it.
+    let missed = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, snapshot(1, &[TEXT], []))
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, Snapshot::remote()) // periodic poll
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "after missed"));
+    assert_eq!(
+        count_remote_notices(missed, &[5_000], "after missed").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn universal_clipboard_content_arriving_between_requests_is_reported_not_parsed() {
+    let file_types = &[FILE_DESCRIPTOR, "public.file-url", "com.adobe.pdf"];
+    for backend in [
+        // Files copy, replaced before its description is read.
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, file_types, []))
+            .answer(PullPolicy::Threshold(256 * 1024), Snapshot::remote()),
+        // Text copy, replaced before its content is read.
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, &[TEXT], []))
+            .answer(PullPolicy::PromiseSecondary, Snapshot::remote()),
+        // Image copy, replaced before its promised bytes are resolved.
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, &[PNG], []))
+            .answer(
+                PullPolicy::PromiseSecondary,
+                snapshot(1, &[PNG], [(PNG, promised(3))]),
+            )
+            .answer(PullPolicy::AllResolved, Snapshot::remote()),
+    ] {
+        let update = next_update(backend).await;
+        assert!(update.change.is_none() && !update.skipped);
+        assert!(matches!(update.event, Some(DeviceEvent::RemoteClipboard)));
+    }
+}

@@ -307,6 +307,7 @@ iPhone 剪贴板服务没有响应，未发送{kind}。正在重新连接，连�
 iPhone 上复制了{kind}，但设置中未开启「{kind}」同步到电脑。如需同步，请在设置的「自动同步到电脑」中勾选「{kind}」	{kind} copied on iPhone, but syncing {kind} to this PC is turned off. To sync it, select {kind} under Auto-sync to PC in Settings.
 iPhone 上的{kind}读取超时，未同步到电脑。请在手机上重新复制一次	Reading {kind} from iPhone timed out, so it was not synced. Copy it again on the phone.
 iPhone 复制了{kind}，但没有提供可读取的数据，未同步到电脑。请重新复制一次；仍不行可先保存到本机（如存入相册或「文件」App）后再复制	{kind} was copied on iPhone, but no readable data was provided, so it was not synced. Copy it again; if that fails, save it on the phone first (to Photos or the Files app) and copy it from there.
+iPhone 剪贴板里是从 Mac 等设备通过「通用剪贴板」接力来的内容，苹果不允许再转给电脑，未同步。如需同步，请在 iPhone 上粘贴后重新复制	The iPhone clipboard holds content handed off from a Mac or another Apple device through Universal Clipboard, which Apple does not allow to be passed on to a PC, so it was not synced. To sync it, paste it on the iPhone and copy it again.
 内容	content
 正在发送到 iPhone…	Sending to iPhone…
 发送失败	Send failed

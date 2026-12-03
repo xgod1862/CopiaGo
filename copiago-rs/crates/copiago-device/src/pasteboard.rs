@@ -122,6 +122,9 @@ enum SetItem {
 pub(crate) struct PasteboardState {
     last_change: Option<PasteboardChange>,
     last_push: Option<([u8; 32], Instant)>,
+    /// The remote-clipboard notice was sent and the pasteboard has not been readable
+    /// since. Kept across reconnects so a reconnect does not repeat it.
+    remote_shown: bool,
 }
 
 impl PasteboardState {
@@ -166,6 +169,17 @@ impl PasteboardState {
     fn finish_push(&mut self, change: Option<PasteboardChange>) {
         if change.is_some() {
             self.last_change = change;
+        }
+    }
+
+    /// Records whether the pasteboard holds Universal Clipboard content, and whether
+    /// that is news the user has not been told about yet.
+    fn note_remote(&mut self, remote: bool) -> bool {
+        if remote {
+            !std::mem::replace(&mut self.remote_shown, true)
+        } else {
+            self.remote_shown = false;
+            false
         }
     }
 
@@ -238,11 +252,10 @@ async fn watch_updates(
     mut next_command: impl AsyncFnMut() -> Option<DeviceCommand>,
     mut emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
-    let initial = pull_snapshot(backend, PullPolicy::AllPromised)
-        .await?
-        .change;
+    let initial = pull_snapshot(backend, PullPolicy::AllPromised).await?;
+    let initial_notice = state.note_remote(initial.remote);
     copiago_core::diagnostic::event(format_args!("monitor_ready"));
-    let mut stale = state.reconnect(initial);
+    let mut stale = state.reconnect(initial.change);
     if stale {
         changed.notify_one();
     }
@@ -257,6 +270,10 @@ async fn watch_updates(
     ))
     .is_break()
     {
+        return Ok(None);
+    }
+    // A remote listing has no change ID, so nothing else schedules a read for it.
+    if initial_notice && emit(DeviceEvent::RemoteClipboard).is_break() {
         return Ok(None);
     }
 
@@ -281,6 +298,7 @@ async fn watch_updates(
     // overwritten from the PC; writing it back would undo that copy.
     let mut writes = 0_u64;
     let mut read_started_at_write = writes;
+    let mut poll_started_at_write = writes;
 
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     let mut retry = None;
@@ -331,6 +349,14 @@ async fn watch_updates(
                 match outcome {
                     ReadOutcome::Polled(Ok(listing)) => {
                         failures = 0;
+                        // A remote listing has no change ID and so never schedules a
+                        // read: report it here, unless a push replaced it meanwhile.
+                        if poll_started_at_write == writes
+                            && state.note_remote(listing.remote)
+                            && emit(DeviceEvent::RemoteClipboard).is_break()
+                        {
+                            return Ok(None);
+                        }
                         if listing.change.is_some() && listing.change != state.last_change {
                             changed.notify_one();
                         }
@@ -355,6 +381,15 @@ async fn watch_updates(
                             // latest, and let the next poll pick up anything newer.
                             copiago_core::diagnostic::event(format_args!("pull_superseded"));
                             continue;
+                        }
+                        // Lock-state notifications also start reads, so the remote
+                        // notice would otherwise repeat on every unlock.
+                        if matches!(event, Some(DeviceEvent::RemoteClipboard)) {
+                            if !state.note_remote(true) {
+                                event = None;
+                            }
+                        } else if change.is_some() {
+                            state.note_remote(false);
                         }
                         // Compared with the state as it is now: a push may have
                         // finished while this read ran.
@@ -392,6 +427,7 @@ async fn watch_updates(
             }
             _ = sleep_until(next_poll), if reader.is_some() => {
                 let lane = reader.take().unwrap();
+                poll_started_at_write = writes;
                 reading.set(Some(read_lane(lane, ReadJob::Poll, &language)).into());
             }
             _ = changed.notified(), if retry.is_none() && reader.is_some() => {

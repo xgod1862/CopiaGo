@@ -249,6 +249,10 @@ impl Host<'_> {
                 self.pending_offer.clear();
                 self.log.event("unsupported", format_args!(""));
             }
+            DeviceEvent::RemoteClipboard => {
+                self.pending_offer.clear();
+                self.log.event("remote_clipboard", format_args!(""));
+            }
             DeviceEvent::ReadFailed { timed_out, .. } => {
                 self.log
                     .event("pull_unreadable", format_args!("timed_out={timed_out}"));

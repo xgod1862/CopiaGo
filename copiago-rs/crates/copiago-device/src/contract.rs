@@ -43,6 +43,11 @@ pub enum DeviceEvent {
         image: bool,
         timed_out: bool,
     },
+    /// The phone's pasteboard holds content handed off from a Mac or another Apple
+    /// device (Universal Clipboard), which the phone refuses to sync. The connection
+    /// stays up; the content syncs once it is copied again on the phone. Sent once
+    /// until the pasteboard is readable again.
+    RemoteClipboard,
     PushResult(Option<u64>, Result<(), PasteboardError>),
     ForgetResult(bool),
     /// The tunnel opened but RSD did not advertise the pasteboard service.

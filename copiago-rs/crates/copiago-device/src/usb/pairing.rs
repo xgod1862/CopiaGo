@@ -5,9 +5,7 @@ use copiago_core::{
     i18n::{Message, message},
     paths::{DEVICE_DATA_DIR, ensure_data_dir},
 };
-use idevice::remote_pairing::{
-    RemotePairingLockdownService, RpPairingFile, errors::RemotePairingError,
-};
+use idevice::remote_pairing::{RemotePairingLockdownService, errors::RemotePairingError};
 use idevice::usbmuxd::errors::UsbmuxdError;
 use tracing::{Dispatch, instrument::WithSubscriber};
 
@@ -18,7 +16,7 @@ use super::{
 };
 use crate::{
     device_info,
-    wifi::{host_identifier, save_remote_record, windows_hostname},
+    wifi::{WirelessIdentity, host_identifier, save_remote_record, windows_hostname},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +126,8 @@ async fn pair(
     {
         return Err(PairingError::Stopped);
     }
+    // Serialize fresh pairings in this directory through the final record write.
+    let identity = WirelessIdentity::acquire(data_dir).map_err(|_| PairingError::Failed)?;
     let hostname = windows_hostname().map_err(|_| PairingError::Failed)?;
     let host_id = host_identifier(&hostname);
     let (mut lockdown, record, legacy_tls) =
@@ -144,6 +144,12 @@ async fn pair(
     let _ = info.save(data_dir);
     enable_wifi_connections(&mut lockdown).await?;
 
+    // A second setup may have finished since the worker last checked its records.
+    match std::fs::metadata(&remote_path) {
+        Ok(metadata) if metadata.is_file() => return Ok(info),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        _ => return Err(PairingError::Failed),
+    }
     let (port, use_tls) = lockdown
         .start_service(RemotePairingLockdownService::service_name())
         .await?;
@@ -153,8 +159,7 @@ async fn pair(
     }
     drop(record);
     let mut client = RemotePairingLockdownService::new(connection).into_client(&hostname)?;
-    let mut pairing = RpPairingFile::generate(&hostname);
-    pairing.identifier = host_id;
+    let mut pairing = identity.new_pairing(&hostname);
     client
         .connect(&mut pairing, || async { "000000".into() })
         .await?;

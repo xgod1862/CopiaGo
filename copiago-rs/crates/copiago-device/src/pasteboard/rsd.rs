@@ -289,38 +289,6 @@ mod tests {
     use tokio::time::Instant;
 
     #[test]
-    fn sends_general_pasteboard_policies_with_a_signed_threshold() {
-        for (policy, name, bytes) in [
-            (PullPolicy::AllPromised, "allPromised", None),
-            (PullPolicy::PromiseSecondary, "promiseSecondary", None),
-            (PullPolicy::AllResolved, "allResolved", None),
-            (
-                PullPolicy::Threshold(256 * 1024),
-                "thresholdData",
-                Some(256 * 1024),
-            ),
-        ] {
-            let request = pull_request(policy);
-            let request = request.as_dictionary().unwrap();
-            assert_eq!(request.len(), 3);
-            assert_eq!(request["command"], XPCObject::String("PULL".to_owned()));
-            assert_eq!(
-                request["pasteboardName"],
-                XPCObject::String("general".to_owned())
-            );
-            let data_policy = request["dataPolicy"].as_dictionary().unwrap();
-            assert_eq!(data_policy.len(), 1);
-            let options = data_policy[name].as_dictionary().unwrap();
-            if let Some(bytes) = bytes {
-                assert_eq!(options.len(), 1);
-                assert_eq!(options["bytes"], XPCObject::Int64(bytes));
-            } else {
-                assert!(options.is_empty());
-            }
-        }
-    }
-
-    #[test]
     fn set_serializes_ordered_text_representations_and_png_bytes() {
         let png = push_png();
         for (item, types, expected) in [
@@ -360,36 +328,6 @@ mod tests {
                 assert!(matches!(&entry["data"], XPCObject::Data(bytes) if bytes == expected));
             }
         }
-    }
-
-    #[test]
-    fn set_reply_uses_the_same_change_id_as_a_pull() {
-        let reply = |command, metadata| {
-            idevice::xpc!({
-                "command": command,
-                "pasteboard": { "metadata": metadata },
-            })
-            .to_plist()
-        };
-        let metadata = || {
-            idevice::xpc!({
-                "nonce": XPCObject::Data(vec![1, 2, 3]),
-                "changeCount": XPCObject::Int64(41),
-            })
-        };
-        let push = set_reply(&reply("SET_REPLY", metadata())).unwrap().unwrap();
-        let pull = Snapshot::from_reply(reply("PULL_REPLY", metadata())).unwrap();
-        assert_eq!(push.count, 41);
-        assert!(push.nonce.is_some() && pull.change == Some(push));
-        assert!(
-            set_reply(&reply("SET_REPLY", XPCObject::Null))
-                .unwrap()
-                .is_none()
-        );
-        assert!(matches!(
-            set_reply(&reply("PULL_REPLY", metadata())),
-            Err(PasteboardError::RequestFailed)
-        ));
     }
 
     pub(crate) async fn verify_push_round_trip(

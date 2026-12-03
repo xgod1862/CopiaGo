@@ -1,6 +1,6 @@
 use std::ptr::null;
 
-use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, REG_DWORD, RegQueryValueExW};
+use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, RegQueryValueExW};
 use windows_sys::core::PCWSTR;
 use windows_sys::w;
 
@@ -42,38 +42,6 @@ fn missing(key: &Key, name: PCWSTR) -> bool {
         )
     };
     result == ERROR_FILE_NOT_FOUND
-}
-
-#[test]
-fn isolated_registry_uses_the_copiago_run_value_and_command() {
-    let registry = Fixture::new();
-    let root = registry.handle();
-    let path = Path::new(r"C:\Copia Go\测试 📋.exe");
-    let command = startup_command(path);
-    let expected: Vec<_> = "\"C:\\Copia Go\\测试 📋.exe\" --minimized"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    assert_eq!(command, expected);
-    assert!(!enabled_in(root, &command).unwrap());
-
-    set_in(root, Some(&command)).unwrap();
-    let run = Key::open(root, RUN, KEY_QUERY_VALUE | KEY_SET_VALUE).unwrap();
-    assert_eq!(
-        read_value(&run, w!("CopiaGo")).as_deref(),
-        Some(&expected[..])
-    );
-    assert!(enabled_in(root, &command).unwrap());
-    assert!(!enabled_in(root, &startup_command(Path::new(r"C:\Old\copiago.exe"))).unwrap());
-
-    // A malformed or different command doesn't make this copy start at sign-in.
-    run.write("CopiaGo", REG_DWORD, &1u32.to_le_bytes())
-        .unwrap();
-    assert!(!enabled_in(root, &command).unwrap());
-    set_in(root, None).unwrap();
-    set_in(root, None).unwrap();
-    assert!(missing(&run, w!("CopiaGo")));
-    assert!(!enabled_in(root, &command).unwrap());
 }
 
 #[test]

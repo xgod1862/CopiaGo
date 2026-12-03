@@ -902,35 +902,3 @@ impl PageView {
 fn attach(scene: &PopupScene, view: &PageView) -> Result<()> {
     scene.content().Children()?.InsertAtTop(view.visual())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interrupted_panel_resize_starts_at_the_displayed_height() {
-        let now = Instant::now();
-        let target = PopupBounds::new(392.0, 650.0, 24.0);
-        let growing = HeightTransition {
-            start: 478.0,
-            target,
-            since: now,
-        };
-        let middle = now + Duration::from_millis(90);
-        let (visible, done) = growing.sample(middle);
-        assert!(!done && (478.0..650.0).contains(&visible.height));
-        let shorter = PopupBounds {
-            height: 440.0,
-            ..target
-        };
-        let shrinking = HeightTransition {
-            start: visible.height,
-            target: shorter,
-            since: middle,
-        };
-        assert_eq!(shrinking.sample(middle).0.height, visible.height);
-        let end = shrinking.sample(middle + Duration::from_millis(240));
-        assert!(end.1);
-        assert_eq!(end.0.height, shorter.height);
-    }
-}

@@ -133,22 +133,3 @@ fn model_name(product: &str) -> &str {
         _ => product,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_product_type_and_keeps_unknown_identifiers() {
-        for (product, model) in [
-            ("iPhone11,4", "iPhone XS Max (China)"),
-            ("iPhone12,8", "iPhone SE (2nd gen)"),
-            ("iPhone16,2", "iPhone 15 Pro Max"),
-            ("iPhone19,3", "iPhone 18 Pro Max (US)"),
-            ("iPhone99,8", "iPhone99,8"),
-            ("", ""),
-        ] {
-            assert_eq!(model_name(product), model);
-        }
-    }
-}

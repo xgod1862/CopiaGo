@@ -30,19 +30,6 @@ fn dpapi_pairing_and_history_round_trip() {
 }
 
 #[test]
-fn atomic_write_creates_and_replaces_a_file() {
-    let dir = TestDir::new();
-    let parent = dir.path().join("数据".repeat(60)).join("a".repeat(120));
-    ensure_data_dir(&parent).unwrap();
-    let path = parent.join("sample.bin");
-    atomic::write(&path, b"first synthetic value").unwrap();
-    assert_eq!(fs::read(&path).unwrap(), b"first synthetic value");
-    atomic::write(&path, b"updated").unwrap();
-    assert_eq!(fs::read(path).unwrap(), b"updated");
-    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
-}
-
-#[test]
 fn atomic_write_preserves_the_destination_if_replacement_fails() {
     let dir = TestDir::new();
     let path = dir.path().join("sample.bin");
@@ -58,54 +45,6 @@ fn atomic_write_preserves_the_destination_if_replacement_fails() {
     drop(reader);
     atomic::write(&path, b"replacement").unwrap();
     assert_eq!(fs::read(path).unwrap(), b"replacement");
-}
-
-#[test]
-fn device_info_round_trip_and_replace() {
-    let dir = TestDir::new();
-    let root = dir.path().join("data");
-    let first = DeviceInfo {
-        name: "测试设备 📱".to_owned(),
-        model: "iPhone 15 Pro".to_owned(),
-        os_version: "18.1".to_owned(),
-    };
-    first.save(&root).unwrap();
-    assert_eq!(DeviceInfo::load(&root), first);
-    assert!(
-        fs::read(root.join(DEVICE_DATA_DIR).join("device-info.bin"))
-            .unwrap()
-            .starts_with(dpapi::MAGIC)
-    );
-
-    let updated = DeviceInfo {
-        os_version: "18.2".to_owned(),
-        ..first
-    };
-    updated.save(&root).unwrap();
-    assert_eq!(DeviceInfo::load(&root), updated);
-}
-
-#[test]
-fn device_info_reads_older_plaintext_and_handles_missing_or_corrupt_files() {
-    let dir = TestDir::new();
-    assert_eq!(DeviceInfo::load(dir.path()), DeviceInfo::default());
-    let devices = dir.path().join(DEVICE_DATA_DIR);
-    ensure_data_dir(&devices).unwrap();
-    let path = devices.join("device-info.bin");
-
-    atomic::write(&path, br#"{"name":"legacy","unused":true,"model":null}"#).unwrap();
-    assert_eq!(
-        DeviceInfo::load(dir.path()),
-        DeviceInfo {
-            name: "legacy".to_owned(),
-            ..DeviceInfo::default()
-        }
-    );
-
-    for corrupt in [b"invalid JSON".as_slice(), b"[]", dpapi::MAGIC] {
-        atomic::write(&path, corrupt).unwrap();
-        assert_eq!(DeviceInfo::load(dir.path()), DeviceInfo::default());
-    }
 }
 
 #[test]

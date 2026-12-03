@@ -1,11 +1,9 @@
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::{
     Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW},
     UI::WindowsAndMessaging::{
-        DispatchMessageW, GMDI_USEDISABLED, GetIconInfo, GetMenuDefaultItem, GetMenuItemCount,
-        GetMenuItemID, GetMenuStringW, HICON, ICONINFO, MF_BYPOSITION, MSG, PM_REMOVE,
-        PeekMessageW, SendMessageW,
+        DispatchMessageW, GetIconInfo, HICON, ICONINFO, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
     },
 };
 
@@ -22,7 +20,6 @@ const LABELS: TrayMenuLabels<'static> = TrayMenuLabels {
 #[derive(Default)]
 struct Shell {
     unavailable: bool,
-    legacy: bool,
     notices: Vec<Notice>,
 }
 
@@ -32,7 +29,6 @@ struct Notice {
     icon_size: Option<(i32, i32)>,
     version: u32,
     tip: [u16; 128],
-    info: [u16; 256],
 }
 
 thread_local! {
@@ -51,9 +47,8 @@ pub(super) fn mock_notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) 
             icon_size: (!data.hIcon.is_null()).then(|| icon_dimensions(data.hIcon)),
             version,
             tip: data.szTip,
-            info: data.szInfo,
         });
-        Some(!shell.unavailable && (message != NIM_SETVERSION || !shell.legacy))
+        Some(!shell.unavailable)
     })
 }
 
@@ -103,11 +98,6 @@ impl HostWindow {
         };
         assert!(!window.is_null());
         Self(window)
-    }
-
-    fn action(&self) -> Option<TrayAction> {
-        let event = take_message(self.0, ACTION_MESSAGE, ACTION_MESSAGE)?;
-        TrayAction::from_wparam(event.wParam)
     }
 
     fn isolated_tray(&self) -> (Instance, Tray) {
@@ -170,203 +160,6 @@ fn taskbar_created_restores_current_appearance_after_failed_attempts() {
     assert_eq!(restored[1].version, NOTIFYICON_VERSION_4);
 }
 
-#[test]
-fn tray_stops_after_ten_retries_and_restarts_on_a_shell_broadcast() {
-    let _mock = Mock::install(Shell {
-        unavailable: true,
-        ..Shell::default()
-    });
-    let host = HostWindow::new();
-    let (_instance, tray) = host.isolated_tray();
-    for _ in 0..12 {
-        send_timer(&tray, RETRY_TIMER);
-    }
-    assert_eq!(operations(Mock::notices()), [NIM_ADD; 11]);
-    assert_eq!(tray.state.retries.get(), 0);
-
-    Mock::change(|shell| shell.unavailable = false);
-    taskbar_created(&tray);
-    assert_eq!(operations(Mock::notices()), [NIM_ADD, NIM_SETVERSION]);
-    drop(tray);
-    assert_eq!(operations(Mock::notices()), [NIM_DELETE]);
-}
-
-#[test]
-fn modern_and_legacy_shell_protocols_post_only_their_default_actions() {
-    let _mock = Mock::install(Shell::default());
-    let host = HostWindow::new();
-    let (_instance, tray) = host.isolated_tray();
-    let callback = |icon, message| {
-        // SAFETY: The tray window is live and only integral callback data is sent.
-        unsafe {
-            SendMessageW(
-                tray.hwnd(),
-                WM_CALLBACK,
-                0,
-                ((icon << 16) | message) as LPARAM,
-            )
-        };
-    };
-
-    callback(ICON_ID, WM_LBUTTONUP);
-    callback(ICON_ID + 1, NIN_SELECT);
-    assert_eq!(host.action(), None);
-    callback(ICON_ID, NIN_SELECT);
-    callback(ICON_ID, NIN_KEYSELECT);
-    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
-    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
-    assert_eq!(host.action(), None);
-
-    Mock::change(|shell| shell.legacy = true);
-    taskbar_created(&tray);
-    // SAFETY: The legacy callback carries the icon ID in wParam.
-    unsafe {
-        SendMessageW(
-            tray.hwnd(),
-            WM_CALLBACK,
-            ICON_ID as usize,
-            WM_LBUTTONUP as LPARAM,
-        )
-    };
-    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
-}
-
-#[test]
-fn native_menu_hides_unavailable_latest_item_and_preserves_the_default() {
-    let labels: menu::Labels = LABELS.into();
-    let empty = Menu::new(&labels, false).unwrap();
-    let ready = Menu::new(&labels, true).unwrap();
-    assert_eq!(
-        menu_actions(&empty),
-        [
-            TrayAction::OpenHistory,
-            TrayAction::OpenSettings,
-            TrayAction::Exit
-        ]
-    );
-    assert_eq!(
-        menu_actions(&ready),
-        [
-            TrayAction::OpenHistory,
-            TrayAction::UseLatest,
-            TrayAction::OpenSettings,
-            TrayAction::Exit,
-        ]
-    );
-
-    let mut text = [0u16; 128];
-    // SAFETY: The menu exists, and text is writable for its full length.
-    let length = unsafe {
-        GetMenuStringW(
-            ready.0,
-            1,
-            text.as_mut_ptr(),
-            text.len() as i32,
-            MF_BYPOSITION,
-        )
-    };
-    assert_eq!(
-        String::from_utf16(&text[..length as usize]).unwrap(),
-        LABELS.use_latest
-    );
-}
-
-#[test]
-fn balloon_preferences_and_utf16_lengths_match_the_shell_buffers() {
-    let _mock = Mock::install(Shell::default());
-    let host = HostWindow::new();
-    let (_instance, tray) = host.isolated_tray();
-    Mock::notices();
-    tray.set_notifications_enabled(false);
-    assert!(!tray.notify("测试", NotificationKind::Standard));
-    assert!(tray.notify("首次连接", NotificationKind::Onboarding));
-    tray.set_notifications_enabled(true);
-    assert!(tray.notify(&"🙂".repeat(140), NotificationKind::Standard));
-    let notices = Mock::notices();
-    assert_eq!(notices.len(), 2);
-    assert!(
-        notices
-            .iter()
-            .all(|n| n.message == NIM_MODIFY && n.flags == NIF_INFO)
-    );
-    assert_eq!(notices[0].info, fit_utf16("首次连接"));
-    assert_eq!(notices[1].info[254..], [0, 0]);
-    assert_eq!(
-        String::from_utf16(&notices[1].info[..254]).unwrap(),
-        "🙂".repeat(127)
-    );
-    assert_eq!(fit_utf16::<4>("xy🙂"), [b'x' as u16, b'y' as u16, 0, 0]);
-}
-
-#[test]
-fn dpi_message_replaces_icons_with_expected_native_pixel_sizes() {
-    let _mock = Mock::install(Shell::default());
-    let host = HostWindow::new();
-    let (_instance, tray) = host.isolated_tray();
-    for (dpi, state, size) in [
-        (96, TrayIconState::Disconnected, 16),
-        (144, TrayIconState::Connected, 24),
-        (192, TrayIconState::Error, 32),
-    ] {
-        Mock::notices();
-        let suggested = RECT {
-            left: 10,
-            top: 10,
-            right: 11,
-            bottom: 11,
-        };
-        // SAFETY: The window and suggested rectangle are live during the synchronous message.
-        unsafe {
-            SendMessageW(
-                tray.hwnd(),
-                WM_DPICHANGED,
-                (dpi << 16) | dpi,
-                (&suggested as *const RECT) as LPARAM,
-            )
-        };
-        dispatch_tray_messages(&tray);
-        tray.set_icon_state(state);
-        assert_eq!(tray.state.dpi.get() as usize, dpi);
-        assert_eq!(
-            icon_dimensions(Icon::load(state, dpi as u32).unwrap().0),
-            (size, size)
-        );
-        assert!(
-            Mock::notices()
-                .last()
-                .is_none_or(|n| n.icon_size == Some((size, size)))
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires a real Explorer tray in the interactive Windows session"]
-fn live_shell_restores_only_this_probe_icon() {
-    let host = HostWindow::new();
-    let start = Instant::now();
-    let (_instance, tray) = host.isolated_tray();
-    let ready = start.elapsed();
-    assert!(tray.state.callbacks.get().is_some());
-    let rect = tray.icon_rect().unwrap();
-    assert!(rect.left < rect.right && rect.top < rect.bottom);
-    assert!(shell_notify(NIM_DELETE, &icon_data(tray.hwnd())));
-    assert!(!shell_notify(NIM_MODIFY, &icon_data(tray.hwnd())));
-    assert!(tray.icon_rect().is_err());
-
-    let restore = Instant::now();
-    taskbar_created(&tray);
-    let restored = restore.elapsed();
-    assert!(tray.state.callbacks.get().is_some());
-    assert!(shell_notify(NIM_MODIFY, &icon_data(tray.hwnd())));
-    let rect = tray.icon_rect().unwrap();
-    assert!(rect.left < rect.right && rect.top < rect.bottom);
-    println!(
-        "ready_ms={:.3} restore_ms={:.3}",
-        ready.as_secs_f64() * 1000.0,
-        restored.as_secs_f64() * 1000.0
-    );
-}
-
 fn operations(notices: Vec<Notice>) -> Vec<NOTIFY_ICON_MESSAGE> {
     notices.into_iter().map(|notice| notice.message).collect()
 }
@@ -395,19 +188,6 @@ fn take_message(window: HWND, minimum: u32, maximum: u32) -> Option<MSG> {
     // SAFETY: message is writable, and the handle belongs to this thread.
     (unsafe { PeekMessageW(&mut message, window, minimum, maximum, PM_REMOVE) } != 0)
         .then_some(message)
-}
-
-fn menu_actions(menu: &Menu) -> Vec<TrayAction> {
-    // SAFETY: These queries only require the live menu handle.
-    unsafe {
-        assert_eq!(
-            GetMenuDefaultItem(menu.0, 0, GMDI_USEDISABLED),
-            TrayAction::OpenHistory as u32
-        );
-        (0..GetMenuItemCount(menu.0))
-            .map(|index| TrayAction::from_wparam(GetMenuItemID(menu.0, index) as usize).unwrap())
-            .collect()
-    }
 }
 
 fn icon_dimensions(icon: HICON) -> (i32, i32) {

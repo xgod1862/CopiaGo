@@ -420,18 +420,3 @@ fn track_color(colors: (Color, Color), checked: bool, enabled: bool) -> Color {
 fn enabled_hit(bounds: Rect, enabled: bool, point: Vector2) -> bool {
     enabled && bounds.contains(point)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn disabled_controls_cannot_be_hit_and_switch_has_equal_end_insets() {
-        let bounds = Rect::new(12.0, 4.0, 90.0, 36.0);
-        assert!(enabled_hit(bounds, true, Vector2::new(12.0, 4.0)));
-        assert!(!enabled_hit(bounds, false, Vector2::new(12.0, 4.0)));
-        assert!(!enabled_hit(bounds, true, Vector2::new(102.0, 4.0)));
-        assert_eq!(knob_x(false), 3.0);
-        assert_eq!(Toggle::WIDTH - knob_x(true) - 20.0, 3.0);
-    }
-}

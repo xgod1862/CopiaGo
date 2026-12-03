@@ -102,7 +102,8 @@ pub(crate) async fn describe_file(
         .ok_or(FileTransferError::DataUnavailable)?
         .to_owned();
     let described = describe_snapshot(adapter, port).await?;
-    if listing.has_different_change(&described) {
+    // A remote snapshot carries no change ID to compare.
+    if described.remote || listing.has_different_change(&described) {
         return Err(FileTransferError::OfferExpired);
     }
     Ok(file_offer::describe(described, uti, listing.change, || {
@@ -155,6 +156,10 @@ pub(crate) async fn receive_file(
     }
 
     let mut current = listing(adapter, port).await?;
+    // Universal Clipboard content replaced the offered file.
+    if current.remote {
+        return Err(FileTransferError::OfferExpired);
+    }
     if let Some(expected) = &offer.change {
         let change = file_change(current.change.take(), async || {
             describe_snapshot(adapter, port).await

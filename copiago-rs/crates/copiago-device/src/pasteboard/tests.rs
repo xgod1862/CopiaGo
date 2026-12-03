@@ -941,3 +941,30 @@ async fn universal_clipboard_content_found_without_a_notification_is_reported_on
         1
     );
 }
+
+#[tokio::test]
+async fn universal_clipboard_content_arriving_between_requests_is_reported_not_parsed() {
+    let file_types = &[FILE_DESCRIPTOR, "public.file-url", "com.adobe.pdf"];
+    for backend in [
+        // Files copy, replaced before its description is read.
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, file_types, []))
+            .answer(PullPolicy::Threshold(256 * 1024), Snapshot::remote()),
+        // Text copy, replaced before its content is read.
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, &[TEXT], []))
+            .answer(PullPolicy::PromiseSecondary, Snapshot::remote()),
+        // Image copy, replaced before its promised bytes are resolved.
+        FakeBackend::new()
+            .answer(PullPolicy::AllPromised, snapshot(1, &[PNG], []))
+            .answer(
+                PullPolicy::PromiseSecondary,
+                snapshot(1, &[PNG], [(PNG, promised(3))]),
+            )
+            .answer(PullPolicy::AllResolved, Snapshot::remote()),
+    ] {
+        let update = next_update(backend).await;
+        assert!(update.change.is_none() && !update.skipped);
+        assert!(matches!(update.event, Some(DeviceEvent::RemoteClipboard)));
+    }
+}

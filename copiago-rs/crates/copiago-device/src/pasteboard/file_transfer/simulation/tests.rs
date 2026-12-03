@@ -185,3 +185,49 @@ async fn targeted_image_checks_payload_and_wrapper_limits_before_reading_data() 
         assert_eq!(result, expected);
     }
 }
+
+#[tokio::test]
+async fn universal_clipboard_refusal_reads_as_an_empty_remote_listing() {
+    use super::super::{MAX_METADATA_BODY, pull_on_stream};
+    use crate::pasteboard::{PullPolicy, rsd::pull_request};
+
+    for (code, remote) in [(26006_i64, true), (26005, false)] {
+        let wire = XPCMessage {
+            flags: 0x0002_0101,
+            message: Some(idevice::xpc!({
+                "error": {
+                    "domain": "com.apple.dt.CoreDeviceError",
+                    "code": XPCObject::Int64(code),
+                    "userInfo": {
+                        "NSLocalizedDescription": "The pasteboard contains type 'com.apple.is-remote-clipboard'",
+                    },
+                },
+            })),
+            message_id: Some(1),
+        }
+        .encode(1)
+        .unwrap();
+        let (mut client, mut server) = duplex(4096);
+        let client = pull_on_stream(&mut client, PullPolicy::AllPromised, MAX_METADATA_BODY);
+        let server = async {
+            Peer::handshake(&mut server, pull_request(PullPolicy::AllPromised))
+                .await
+                .unwrap();
+            let mut padded = vec![2];
+            padded.extend_from_slice(&wire);
+            padded.extend_from_slice(&[0; 2]);
+            write_frame(&mut server, 0, 8, REPLY, &padded)
+                .await
+                .unwrap();
+            server.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(client, server);
+        match result {
+            Ok(snapshot) => {
+                assert!(remote && snapshot.remote && snapshot.change.is_none());
+                assert_eq!(snapshot.types().count(), 0);
+            }
+            Err(error) => assert!(!remote && error == Error::InvalidReply),
+        }
+    }
+}

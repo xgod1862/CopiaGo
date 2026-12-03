@@ -122,6 +122,9 @@ enum SetItem {
 pub(crate) struct PasteboardState {
     last_change: Option<PasteboardChange>,
     last_push: Option<([u8; 32], Instant)>,
+    /// The remote-clipboard notice was sent and the pasteboard has not been readable
+    /// since. Kept across reconnects so a reconnect does not repeat it.
+    remote_shown: bool,
 }
 
 impl PasteboardState {
@@ -331,6 +334,9 @@ async fn watch_updates(
                 match outcome {
                     ReadOutcome::Polled(Ok(listing)) => {
                         failures = 0;
+                        if !listing.remote {
+                            state.remote_shown = false;
+                        }
                         if listing.change.is_some() && listing.change != state.last_change {
                             changed.notify_one();
                         }
@@ -355,6 +361,15 @@ async fn watch_updates(
                             // latest, and let the next poll pick up anything newer.
                             copiago_core::diagnostic::event(format_args!("pull_superseded"));
                             continue;
+                        }
+                        // Lock-state notifications also start reads, so the remote
+                        // notice would otherwise repeat on every unlock.
+                        if matches!(event, Some(DeviceEvent::RemoteClipboard)) {
+                            if std::mem::replace(&mut state.remote_shown, true) {
+                                event = None;
+                            }
+                        } else if change.is_some() {
+                            state.remote_shown = false;
                         }
                         // Compared with the state as it is now: a push may have
                         // finished while this read ran.

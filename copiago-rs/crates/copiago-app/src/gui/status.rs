@@ -106,6 +106,16 @@ impl Host<'_> {
                     StatusTone::Muted,
                 );
             }
+            DeviceEvent::RemoteClipboard => {
+                self.clear_waiting_offer();
+                diagnostic::event(format_args!("event=pull_remote_clipboard"));
+                self.set_status(
+                    message!(
+                        "iPhone 剪贴板里是从 Mac 等设备通过「通用剪贴板」接力来的内容，苹果不允许再转给电脑，未同步。如需同步，请在 iPhone 上粘贴后重新复制"
+                    ),
+                    StatusTone::Muted,
+                );
+            }
             DeviceEvent::ReadFailed {
                 kind,
                 image,

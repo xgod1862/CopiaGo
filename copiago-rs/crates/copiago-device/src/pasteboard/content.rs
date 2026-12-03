@@ -52,6 +52,28 @@ pub(super) struct Snapshot {
     /// Names of the keys beside the items and their types, where per-copy options such as
     /// local-only or expiry would appear. Values are never kept.
     option_keys: Vec<String>,
+    /// The phone refused the request because the pasteboard holds Universal Clipboard
+    /// content from another Apple device. Such a snapshot has no items and no change ID.
+    pub remote: bool,
+}
+
+/// CoreDevice refuses to sync a pasteboard that carries `com.apple.is-remote-clipboard`,
+/// the marker iOS puts on content handed off from a Mac or another Apple device. The
+/// refusal persists until something on the phone copies anew, even after pasting.
+const REMOTE_CLIPBOARD_DOMAIN: &str = "com.apple.dt.CoreDeviceError";
+const REMOTE_CLIPBOARD_CODE: i64 = 26006;
+
+/// Whether a pasteboard reply is the refusal described at [`REMOTE_CLIPBOARD_CODE`].
+pub(super) fn is_remote_refusal(reply: &Value) -> bool {
+    let Some(error) = reply
+        .as_dictionary()
+        .and_then(|reply| reply.get("error"))
+        .and_then(Value::as_dictionary)
+    else {
+        return false;
+    };
+    error.get("domain").and_then(Value::as_string) == Some(REMOTE_CLIPBOARD_DOMAIN)
+        && error.get("code").and_then(Value::as_signed_integer) == Some(REMOTE_CLIPBOARD_CODE)
 }
 
 struct Item {
@@ -61,6 +83,13 @@ struct Item {
 }
 
 impl Snapshot {
+    pub(super) fn remote() -> Self {
+        Self {
+            remote: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn from_reply(reply: Value) -> Result<Self, PasteboardError> {
         let mut reply = reply
             .into_dictionary()
@@ -109,6 +138,7 @@ impl Snapshot {
             change,
             items,
             option_keys,
+            remote: false,
         })
     }
 
@@ -450,6 +480,14 @@ pub(super) async fn read_clip(
     listing: Snapshot,
     language: impl FnOnce() -> Language,
 ) -> Result<Update, PasteboardError> {
+    if listing.remote {
+        diagnostic::event(format_args!("event=pasteboard_remote"));
+        return Ok(Update {
+            change: None,
+            event: Some(DeviceEvent::RemoteClipboard),
+            skipped: false,
+        });
+    }
     if let Some(uti) = file_offer::content_type(&listing).map(str::to_owned) {
         return match pull(backend, PullPolicy::Threshold(DESCRIPTION_BYTES)).await {
             // Remember the listing's ID so the next poll can discover the

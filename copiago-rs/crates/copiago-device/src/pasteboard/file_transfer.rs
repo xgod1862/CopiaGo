@@ -18,7 +18,7 @@ use crate::FileProgress;
 
 use super::{
     MAX_ALTERNATE_IMAGE_BYTES, METADATA_TIMEOUT, PullPolicy,
-    content::{DESCRIPTION_BYTES, Snapshot},
+    content::{DESCRIPTION_BYTES, Snapshot, is_remote_refusal},
     file_offer,
     rsd::{GENERAL_PASTEBOARD, pull_request},
 };
@@ -325,10 +325,14 @@ async fn pull_on_stream(
         if fields.is_empty() {
             continue;
         }
+        let reply = value.to_plist();
         if fields.get("command").and_then(XPCObject::as_string) != Some("PULL_REPLY") {
+            if is_remote_refusal(&reply) {
+                return Ok(Snapshot::remote());
+            }
             return Err(FileTransferError::InvalidReply);
         }
-        return Snapshot::from_reply(value.to_plist()).map_err(|_| FileTransferError::InvalidReply);
+        return Snapshot::from_reply(reply).map_err(|_| FileTransferError::InvalidReply);
     }
 }
 

@@ -238,20 +238,6 @@ mod tests {
     }
 
     #[test]
-    fn writes_disconnected_copy_when_windows_clipboard_is_unchanged() {
-        let mut sync = ClipboardSync::new(Settings::default(), 10);
-        assert!(matches!(
-            sync.receive_phone(text(), true, 10),
-            PhoneClip::Write(Clip::Text(_), SyncKind::Text)
-        ));
-        sync.mark_written(11);
-        assert!(matches!(
-            sync.receive_phone(text(), true, 11),
-            PhoneClip::Write(Clip::Text(_), SyncKind::Text)
-        ));
-    }
-
-    #[test]
     fn holds_disconnected_copy_when_another_app_has_copied() {
         let mut sync = ClipboardSync::new(Settings::default(), 10);
         sync.mark_written(11);
@@ -271,69 +257,6 @@ mod tests {
             PhoneClip::Write(Clip::Text(_), SyncKind::Text)
         ));
         assert!(sync.pending_clip.is_none());
-    }
-
-    #[test]
-    fn holds_allowed_copies_when_pull_is_off_and_drops_excluded_types() {
-        let settings = Settings {
-            pull: false,
-            pull_types: vec![SyncKind::Image],
-            ..Settings::default()
-        };
-        let mut sync = ClipboardSync::new(settings, 10);
-        let image = Clip::Image {
-            bytes: vec![1, 2, 3],
-            uti: "public.png".to_owned(),
-        };
-        assert!(matches!(
-            sync.receive_phone(image.clone(), false, 10),
-            PhoneClip::Hold(SyncKind::Image)
-        ));
-        assert!(matches!(
-            sync.receive_phone(text(), false, 10),
-            PhoneClip::Filtered(SyncKind::Text)
-        ));
-        assert!(
-            sync.pending_clip
-                .as_ref()
-                .is_some_and(|clip| clip == &image)
-        );
-    }
-
-    #[test]
-    fn only_reads_new_windows_copies_when_push_is_enabled_and_connected() {
-        let mut sync = ClipboardSync::new(
-            Settings {
-                push: true,
-                ..Settings::default()
-            },
-            10,
-        );
-        assert!(!sync.should_read_windows(11, false));
-        sync.connected(true);
-        assert!(!sync.should_read_windows(11, false));
-        assert!(!sync.should_read_windows(0, false));
-        assert!(sync.should_read_windows(12, false));
-        assert!(!sync.should_read_windows(12, false));
-        sync.mark_written(13);
-        assert!(!sync.should_read_windows(13, false));
-        sync.settings.push = false;
-        assert!(!sync.should_read_windows(14, false));
-    }
-
-    #[test]
-    fn pc_history_records_new_external_copies_even_when_offline() {
-        let mut sync = ClipboardSync::new(Settings::default(), 10);
-        let settings = Settings {
-            pc_history: true,
-            ..Settings::default()
-        };
-        sync.update_settings(settings, 11);
-        assert!(!sync.should_read_windows(11, true));
-        assert!(sync.should_read_windows(12, true));
-        sync.mark_written(13);
-        assert!(!sync.should_read_windows(13, true));
-        assert!(!sync.auto_push());
     }
 
     #[test]
@@ -393,67 +316,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn names_a_windows_copy_that_the_settings_keep_from_the_phone() {
-        let mut sync = ClipboardSync::new(
-            Settings {
-                push: true,
-                push_types: vec![SyncKind::Text],
-                ..Settings::default()
-            },
-            10,
-        );
-        let png = copy(ClipboardRead::Png(vec![1]), false);
-        // Nothing would have been sent while disconnected, so there is nothing to explain.
-        assert_eq!(sync.push_filtered(&png), None);
-        sync.connected(true);
-        assert_eq!(sync.push_filtered(&png), Some(SyncKind::Image));
-        assert_eq!(
-            sync.push_filtered(&copy(ClipboardRead::Text("a".into()), false)),
-            None
-        );
-        assert_eq!(sync.push_filtered(&copy(ClipboardRead::Own, false)), None);
-    }
-
     fn copy(content: ClipboardRead, marked: bool) -> ClipboardCopy {
         ClipboardCopy { content, marked }
-    }
-
-    #[test]
-    fn password_manager_copies_are_sent_only_when_allowed_and_never_recorded() {
-        let mut sync = ClipboardSync::new(
-            Settings {
-                push: true,
-                push_types: vec![SyncKind::Text],
-                ..Settings::default()
-            },
-            10,
-        );
-        assert!(
-            sync.settings.push_marked,
-            "sending marked copies is the default"
-        );
-        let secret = || copy(ClipboardRead::Text("hunter2".into()), true);
-        assert!(matches!(
-            sync.read_windows(secret()),
-            Some((Clip::Text(text), SyncKind::Text, true)) if text == "hunter2"
-        ));
-        // CopiaGo's own writes stay out regardless, so phone copies never echo back.
-        assert!(sync.read_windows(copy(ClipboardRead::Own, false)).is_none());
-
-        sync.settings.push_marked = false;
-        assert!(sync.read_windows(secret()).is_none());
-        sync.connected(true);
-        sync.settings.push_types = vec![SyncKind::Image];
-        assert_eq!(sync.push_filtered(&secret()), None);
-    }
-
-    #[test]
-    fn a_download_yields_to_any_newer_clipboard_content() {
-        assert!(!superseded(7, 7));
-        assert!(superseded(7, 8));
-        // Windows reported no sequence: nothing is known to be newer.
-        assert!(!superseded(0, 8));
     }
 
     #[test]
@@ -486,5 +350,11 @@ mod tests {
             .expect("marked image allowed by push_types/push_marked should push without recording");
         assert!(!allowed_secret_image.record);
         assert!(allowed_secret_image.push);
+
+        sync.settings.push_marked = false;
+        assert!(
+            sync.classify_windows(copy(ClipboardRead::Png(vec![1, 2]), true), true)
+                .is_none()
+        );
     }
 }

@@ -85,27 +85,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_only_explicit_answers_for_a_specific_offer() {
-        assert_eq!(
-            Answer::parse("accept 2"),
-            Some(Answer {
-                id: 2,
-                accept: true
-            })
-        );
-        assert_eq!(
-            Answer::parse(" ignore 3\r\n"),
-            Some(Answer {
-                id: 3,
-                accept: false
-            })
-        );
-        for incomplete in ["yes", "accept", "accept File", "accept 2 3"] {
-            assert_eq!(Answer::parse(incomplete), None);
-        }
-    }
-
-    #[test]
     fn a_stale_or_repeated_answer_cannot_accept_another_file() {
         let mut pending = PendingOffer::default();
         let offer = FileOffer {

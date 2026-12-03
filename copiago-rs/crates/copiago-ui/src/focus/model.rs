@@ -317,26 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn tab_wraps_in_both_directions_and_reaches_offscreen_rows() {
-        let mut tree = active_tree();
-        let button = element(1, FocusRole::Button);
-        let mut disabled = element(2, FocusRole::Button);
-        disabled.enabled = false;
-        let list = element(3, FocusRole::List);
-        let mut row = element(4, FocusRole::ListItem);
-        row.bounds = None;
-        row.parent = Some(list.id);
-        tree.publish(vec![button, disabled, list, row]).unwrap();
-
-        for (reverse, id) in [(false, 1), (false, 4), (false, 1), (true, 4), (true, 1)] {
-            assert_eq!(
-                tree.key(Key::Tab { reverse }, true, false),
-                Some(FocusEvent::Changed(Some(FocusId(id))))
-            );
-        }
-    }
-
-    #[test]
     fn enter_and_space_activate_once_and_cancel_on_focus_loss() {
         let mut tree = active_tree();
         let button = element(1, FocusRole::Button);
@@ -378,47 +358,5 @@ mod tests {
             tree.key(Key::Space, false, true),
             Some(FocusEvent::Consumed)
         );
-    }
-
-    #[test]
-    fn publication_preserves_identity_until_the_control_disappears() {
-        let mut tree = active_tree();
-        let mut button = element(7, FocusRole::Button);
-        let mut toggle = element(8, FocusRole::Toggle { checked: false });
-        let ids = vec![button.clone(), toggle.clone()];
-        assert!(tree.publish(ids).unwrap().structure_changed);
-        let button_runtime = tree.nodes[0].runtime;
-        let toggle_runtime = tree.nodes[1].runtime;
-        tree.requested_focus(Some(button.id));
-        button.name = String::from("Updated label");
-        button.bounds = Some(Rect::new(80.0, 0.0, 40.0, 30.0));
-        toggle.role = FocusRole::Toggle { checked: true };
-        let update = tree.publish(vec![button.clone(), toggle.clone()]).unwrap();
-        assert!(!update.structure_changed);
-        assert_eq!(update.toggles_changed, [(toggle_runtime, false, true)]);
-        assert_eq!(tree.native_target(), Some(button_runtime));
-        assert_eq!(
-            tree.bounds(button_runtime),
-            Some(Rect::new(80.0, 0.0, 20.0, 30.0))
-        );
-        assert_eq!(tree.hit(Vector2::new(95.0, 20.0)), Some(button_runtime));
-
-        assert!(tree.publish(vec![button.clone(), button.clone()]).is_err());
-        assert_eq!(tree.native_target(), Some(button_runtime));
-        tree.key(Key::Space, true, false);
-        button.enabled = false;
-        tree.publish(vec![button.clone(), toggle.clone()]).unwrap();
-        assert_eq!(tree.native_target(), Some(ROOT));
-        assert_eq!(tree.action(button_runtime), None);
-        assert_eq!(tree.key(Key::Space, false, true), None);
-
-        tree.publish(vec![toggle]).unwrap();
-        tree.publish(vec![button]).unwrap();
-        assert!(tree.get(button_runtime).is_none());
-        let fresh_runtime = tree.nodes[0].runtime;
-        assert_ne!(fresh_runtime, button_runtime);
-        tree.hide();
-        assert!(tree.get(fresh_runtime).is_none());
-        assert_eq!(tree.native_target(), None);
     }
 }

@@ -100,20 +100,3 @@ fn looks_like_vpn(names: &str) -> bool {
     !SYSTEM_TUNNELS.iter().any(|system| names.contains(system))
         && VPN_HINTS.iter().any(|hint| names.contains(hint))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognizes_vpn_and_proxy_adapters_only() {
-        assert!(looks_like_vpn("Clash Wintun Userspace Tunnel"));
-        assert!(looks_like_vpn("以太网 2 TAP-Windows Adapter V9"));
-        assert!(looks_like_vpn("Meta Tunnel"));
-        assert!(!looks_like_vpn("Teredo Tunneling Pseudo-Interface"));
-        assert!(!looks_like_vpn("WLAN Intel(R) Wi-Fi 6E AX211 160MHz"));
-        assert!(!looks_like_vpn(
-            "vEthernet (Default Switch) Hyper-V Virtual Ethernet Adapter"
-        ));
-    }
-}

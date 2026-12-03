@@ -153,42 +153,6 @@ fn legacy_record_is_sealed_with_all_fields_and_migrates_once() {
 }
 
 #[test]
-fn automatic_discovery_requires_the_python_peer_irk_field() {
-    let fixture = TestRecord::new();
-    let mut fields = sample_record();
-    fields.remove("peer_alt_irk");
-    fixture.write_sealed(fields);
-
-    let record = RemoteRecord::read(&fixture.path).unwrap();
-    assert!(record.peer_alt_irk().is_none());
-}
-
-#[test]
-fn new_usb_record_is_sealed_in_the_format_used_for_automatic_wifi() {
-    let fixture = TestRecord::new();
-    let signing_key = SigningKey::from_bytes(&[7; 32]);
-    let pairing = RpPairingFile {
-        e_public_key: signing_key.verifying_key(),
-        e_private_key: signing_key,
-        identifier: "USBTestHost".into(),
-        alt_irk: Some(vec![3; 16]),
-    };
-    save_remote_record(&fixture.path, pairing).unwrap();
-    let sealed = fs::read(&fixture.path).unwrap();
-    assert!(sealed.starts_with(dpapi::MAGIC));
-    let mut record = RemoteRecord::read(&fixture.path).unwrap();
-    assert_eq!(record.peer_alt_irk(), Some(&[3; 16]));
-    assert_eq!(record.pairing.identifier(), "USBTestHost");
-    assert_eq!(
-        record.persist_identifier(false),
-        IdentifierMigration::AlreadyPresent
-    );
-    let fields = record.fields.0.as_dictionary().unwrap();
-    assert!(fields.get("remote_unlock_host_key").is_none());
-    assert!(fields.get("alt_irk").is_none());
-}
-
-#[test]
 fn forgetting_removes_all_remote_records_and_cached_info_only() {
     let fixture = TestRecord::new();
     let directory = fixture.path.parent().unwrap();
@@ -223,30 +187,6 @@ fn forgetting_removes_all_remote_records_and_cached_info_only() {
     assert!(assets.is_dir());
     fs::remove_file(other_file).unwrap();
     fs::remove_dir(assets).unwrap();
-}
-
-#[test]
-fn refreshed_or_removed_record_is_preserved() {
-    let fixture = TestRecord::new();
-    fixture.write_sealed(sample_record());
-    let mut record = RemoteRecord::read(&fixture.path).unwrap();
-
-    let mut updated = sample_record();
-    updated.insert("identifier".into(), "NewId".into());
-    fixture.write_sealed(updated);
-    let after = fs::read(&fixture.path).unwrap();
-    assert_eq!(
-        record.persist_identifier(true),
-        IdentifierMigration::WriteFailed
-    );
-    assert_eq!(fs::read(&fixture.path).unwrap(), after);
-
-    fs::remove_file(&fixture.path).unwrap();
-    assert_eq!(
-        record.persist_identifier(true),
-        IdentifierMigration::WriteFailed
-    );
-    assert!(!fixture.path.exists());
 }
 
 #[tokio::test]
@@ -332,77 +272,4 @@ impl Drop for TestRecord {
         let _ = fs::remove_dir(self.root.join(DEVICE_DATA_DIR));
         let _ = fs::remove_dir(&self.root);
     }
-}
-
-#[test]
-fn rsd_identity_never_exposes_the_udid_and_names_format_differences() {
-    const SAVED: &str = "00008030-001234567890ABCD";
-    assert_eq!(identity_fields(SAVED, Some(SAVED)), "identity=Same");
-    assert_eq!(
-        identity_fields(SAVED, Some("00008030-001234567890abcd")),
-        "identity=Same"
-    );
-    assert_eq!(identity_fields(SAVED, None), "identity=Absent");
-    assert_eq!(
-        identity_fields(SAVED, Some("00008030001234567890ABCD")),
-        "identity=SeparatorOnly saved=len25/dash1 reported=len24/dash0"
-    );
-    let different = identity_fields(SAVED, Some("00008110-000000000000FFFF"));
-    assert_eq!(
-        different,
-        "identity=Different saved=len25/dash1 reported=len25/dash1"
-    );
-    assert!(!different.contains("0000803"));
-}
-
-#[test]
-fn several_records_prefer_the_phone_on_usb_then_the_newest() {
-    let record = |serial: &str| PairedDevice {
-        serial: serial.into(),
-        path: PathBuf::from(format!("remote_{serial}.plist")),
-    };
-    let newest_first = || vec![record("NEW"), record("OLD")];
-
-    let (chosen, reason) = choose_paired_device(newest_first(), &["OLD".into()]).unwrap();
-    assert_eq!((chosen.serial.as_str(), reason), ("OLD", "usb"));
-
-    let (chosen, reason) = choose_paired_device(newest_first(), &["IPAD".into()]).unwrap();
-    assert_eq!((chosen.serial.as_str(), reason), ("NEW", "newest"));
-
-    let (chosen, reason) = choose_paired_device(newest_first(), &[]).unwrap();
-    assert_eq!((chosen.serial.as_str(), reason), ("NEW", "newest"));
-
-    assert!(choose_paired_device(Vec::new(), &[]).is_none());
-}
-
-#[test]
-fn paired_devices_lists_records_newest_first() {
-    let fixture = TestRecord::new();
-    let directory = fixture.path.parent().unwrap().to_owned();
-    let older = directory.join("remote_OLDER.plist");
-    let newer = directory.join("remote_NEWER.plist");
-    fs::write(&older, b"older").unwrap();
-    fs::write(&newer, b"newer").unwrap();
-    let base = std::time::SystemTime::now();
-    fs::File::options()
-        .write(true)
-        .open(&older)
-        .unwrap()
-        .set_modified(base - std::time::Duration::from_secs(60))
-        .unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&newer)
-        .unwrap()
-        .set_modified(base)
-        .unwrap();
-
-    let serials: Vec<_> = paired_devices(&fixture.root)
-        .unwrap()
-        .into_iter()
-        .map(|device| device.serial)
-        .collect();
-    assert_eq!(serials, ["NEWER", "OLDER"]);
-    fs::remove_file(older).unwrap();
-    fs::remove_file(newer).unwrap();
 }

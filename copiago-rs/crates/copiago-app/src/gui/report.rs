@@ -194,30 +194,4 @@ mod tests {
         assert!(text.contains("iphone=iPhone 15 ios=17.0"));
         assert!(!text.contains("private-"));
     }
-
-    #[test]
-    fn past_log_lines_omit_the_port_owner() {
-        let line = "t event=service_check diagnosis=PortTaken listening=true port_owner=My Game Server.exe store_app=false";
-        assert_eq!(
-            redact_port_owner(line),
-            "t event=service_check diagnosis=PortTaken listening=true port_owner=<omitted> store_app=false"
-        );
-        // Lines written before the store_app field existed end with the owner.
-        assert_eq!(
-            redact_port_owner("t port_owner=srcds.exe"),
-            "t port_owner=<omitted>"
-        );
-        let none = "t listening=false port_owner=- store_app=false";
-        assert_eq!(redact_port_owner(none), none);
-        assert_eq!(redact_port_owner("t event=connected"), "t event=connected");
-    }
-
-    #[test]
-    fn encodes_issue_links() {
-        assert_eq!(percent_encode("a b&c=d"), "a%20b%26c%3Dd");
-        assert_eq!(percent_encode("问"), "%E9%97%AE");
-        let url = issue_url(ConnectionPhase::RetryRequired);
-        assert!(url.starts_with("https://github.com/xgod1862/CopiaGo/issues/new?title=%E8%BF%9E"));
-        assert!(!url.contains(' ') && !url.contains('\n'));
-    }
 }

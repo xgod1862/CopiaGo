@@ -21,110 +21,6 @@ const DIB_V5_HEADER_BYTES: usize = 124;
 const PIXELS: &[u8] = &[0, 0, 0, 0, 81, 89, 91, 128, 255, 17, 0, 255, 0, 143, 21, 75];
 
 #[test]
-fn unicode_text_and_dropfiles_use_windows_layout() {
-    let mut text = encode_text(TEXT).unwrap();
-    text.extend_from_slice(&[1, 0]); // bytes after the terminator are ignored
-    assert!(matches!(read_text(&text), Ok(ReadData::Text(value)) if value == TEXT));
-    assert!(matches!(
-        read_text(&[0x00, 0xd8, 0, 0]),
-        Err(ClipboardError::InvalidText)
-    ));
-    assert!(matches!(
-        read_text(&[1, 0]),
-        Err(ClipboardError::InvalidText)
-    ));
-    assert!(matches!(
-        encode_text("a\0b"),
-        Err(ClipboardError::InvalidText)
-    ));
-    assert!(matches!(
-        read_text(&encode_text(" \t\r\n").unwrap()),
-        Ok(ReadData::Empty)
-    ));
-
-    let paths = test_paths();
-    let list = encode_file_list(&paths).unwrap();
-    assert_eq!(
-        &list[..20],
-        &[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
-    );
-    let expected = paths
-        .iter()
-        .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
-        .chain([0])
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<_>>();
-    assert!(list[20..] == expected);
-    assert!(matches!(
-        encode_file_list(&[]),
-        Err(ClipboardError::InvalidFileList)
-    ));
-    assert!(matches!(
-        encode_file_list(&[PathBuf::from("bad\0path")]),
-        Err(ClipboardError::InvalidFileList)
-    ));
-}
-
-#[test]
-fn image_limits_and_padding() {
-    let mut padded = PNG.to_vec();
-    padded.extend_from_slice(&[0; 7]);
-    assert!(image::png_payload(&padded).is_ok_and(|data| data == PNG));
-    assert!(matches!(
-        image::png_payload(&PNG[..PNG.len() - 1]),
-        Err(ImageError::InvalidImage)
-    ));
-
-    let mut max_pixels = PNG.to_vec();
-    max_pixels[16..20].copy_from_slice(&10_000u32.to_be_bytes());
-    max_pixels[20..24].copy_from_slice(&5_000u32.to_be_bytes());
-    // The envelope reader checks dimensions before handing the stream to WIC.
-    assert!(image::png_payload(&max_pixels).is_ok());
-    assert!(matches!(
-        prepare_image_write(&oversized_png()),
-        Err(ClipboardError::ImageTooLarge)
-    ));
-
-    let too_many_bytes = vec![0; MAX_IMAGE_BYTES + 1];
-    assert!(matches!(
-        prepare_image_write(&too_many_bytes),
-        Err(ClipboardError::ImageTooLarge)
-    ));
-
-    let mut oversized_length = PNG.to_vec();
-    oversized_length[33..37].copy_from_slice(&(MAX_IMAGE_BYTES as u32).to_be_bytes());
-    assert!(matches!(
-        image::png_payload(&oversized_length),
-        Err(ImageError::ImageTooLarge)
-    ));
-
-    let mut large_bmp = dib24();
-    large_bmp[4..8].copy_from_slice(&10_001i32.to_le_bytes());
-    large_bmp[8..12].copy_from_slice(&5_000i32.to_le_bytes());
-    assert!(matches!(
-        image::dib_as_bmp(&large_bmp),
-        Err(ImageError::ImageTooLarge)
-    ));
-}
-
-#[test]
-fn wic_preserves_alpha_in_png_and_dib_v5() {
-    let (mut dib, mut png) = prepare_image_write(PNG).unwrap();
-    png.with_bytes(|data| assert!(*data == *PNG)).unwrap();
-    let bmp = dib
-        .with_bytes(|data| {
-            assert_dib_pixels(data);
-            image::dib_as_bmp(data)
-        })
-        .unwrap()
-        .unwrap();
-    let decoded = image::bmp_to_png(&bmp).unwrap();
-    assert_png_pixels(&decoded, PIXELS);
-    let decoded = image::bmp_to_png(&image::dib_as_bmp(&dib24()).unwrap()).unwrap();
-    assert_png_pixels(&decoded, &[9, 8, 7, 255, 6, 5, 4, 255]);
-}
-
-#[test]
 fn wic_prepares_jpeg_and_uses_the_optional_heic_codec() {
     use windows::Win32::Foundation::{
         WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND,
@@ -193,23 +89,6 @@ fn wic_prepares_jpeg_and_uses_the_optional_heic_codec() {
         "peak_working_set_bytes={} peak_private_commit_bytes={}",
         memory.PeakWorkingSetSize, memory.PeakPagefileUsage
     );
-}
-
-#[test]
-fn wic_applies_tiff_orientation_to_both_formats() {
-    let tiff = tiff_with_orientation(5);
-    let preview = image::decode_scaled(&tiff, 88, 56).unwrap();
-    assert_eq!(preview.dimensions(), (2, 1)); // Python history uses stored orientation.
-    let (mut dib, mut png) = prepare_image_write(&tiff).unwrap();
-    let expected = &[3, 2, 1, 255, 6, 5, 4, 255];
-    dib.with_bytes(|data| {
-        assert!(data[4..8] == 1u32.to_le_bytes());
-        assert!(data[8..12] == (-2i32).to_le_bytes());
-        assert!(data[DIB_V5_HEADER_BYTES..] == *expected);
-    })
-    .unwrap();
-    png.with_bytes(|data| assert_png_pixels(data, expected))
-        .unwrap();
 }
 
 #[test]

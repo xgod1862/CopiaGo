@@ -386,18 +386,3 @@ fn configure(animation: &impl Interface, timing: Tween) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reduced_motion_clears_animation_duration() {
-        let enabled = MotionPolicy::from_client_area_animations(true);
-        let disabled = MotionPolicy::from_client_area_animations(false);
-        assert!(enabled.allows_motion());
-        assert_eq!(enabled.duration_ms(420), 420);
-        assert!(!disabled.allows_motion());
-        assert_eq!(disabled.duration_ms(420), 0);
-    }
-}

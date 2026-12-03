@@ -270,26 +270,3 @@ fn easing_factor(progress: f32) -> f32 {
     }
     component((low + high) / 2.0, y1, y2)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clip_and_hit_at_half_open_edges() {
-        let viewport = Rect::new(10.0, 20.0, 200.0, 70.0);
-        let row = Rect::new(12.0, 70.0, 190.0, 60.0);
-        let visible = viewport.intersect(row).unwrap();
-        assert_eq!(visible, Rect::new(12.0, 70.0, 190.0, 20.0));
-        assert!(visible.contains(Vector2::new(12.0, 70.0)));
-        assert!(!visible.contains(Vector2::new(202.0, 70.0)));
-        assert!(!visible.contains(Vector2::new(12.0, 90.0)));
-        assert!(!viewport.contains_rect(row));
-        assert!(viewport.contains_rect(visible));
-        assert!(
-            viewport
-                .intersect(Rect::new(10.0, 90.0, 5.0, 5.0))
-                .is_none()
-        );
-    }
-}

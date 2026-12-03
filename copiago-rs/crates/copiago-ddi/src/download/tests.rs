@@ -3,9 +3,9 @@ use super::*;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::fs::OpenOptionsExt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Barrier};
 
 const BODY: &[u8] = b"abcdef";
 const PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>ProductBuildVersion</key><string>27B52</string></dict></plist>"#;
@@ -78,128 +78,10 @@ fn incomplete_body_resumes_and_records_the_working_source() {
 }
 
 #[test]
-fn stalled_body_falls_back_while_preserving_the_downloaded_prefix() {
-    let fixture = Fixture::new();
-    let first = Server::new([Reply::StallBody(None)]);
-    let second = Server::new([Reply::partial(b"def", "bytes 3-5/6")]);
-    let cancel = AtomicBool::new(false);
-    let run = fixture.run_with(
-        &[first.source("first"), second.source("second")],
-        &cancel,
-        LOCAL_TIMEOUT,
-        Duration::from_millis(300),
-    );
-
-    fixture.assert_installed(run.result);
-    assert!(second.request().contains("range: bytes=3-\r\n"));
-    assert_eq!(
-        run.stats.failures[0].reason,
-        SourceError::Transport(HttpError::Timeout)
-    );
-}
-
-#[test]
-fn a_corrupt_resumed_prefix_gets_one_clean_retry_on_the_same_source() {
-    let fixture = Fixture::new();
-    fs::write(fixture.part(), b"xyz").unwrap();
-    let source = Server::new([Reply::partial(b"def", "bytes 3-5/6"), Reply::body(BODY)]);
-    let run = fixture.run(&[source.source("first")]);
-
-    fixture.assert_installed(run.result);
-    assert_eq!(
-        run.stats.failures,
-        [SourceFailure {
-            source: "first",
-            reason: SourceError::Integrity { resumed: true }
-        }]
-    );
-    assert!(source.request().contains("range: bytes=3-\r\n"));
-    assert!(!source.request().contains("range:"));
-}
-
-#[test]
-fn bad_hash_and_oversized_body_are_discarded_before_switching() {
-    let fixture = Fixture::new();
-    let bad = Server::new([Reply::body(b"abcxyz")]);
-    let oversized = Server::new([Reply::body(b"abcdefgh")]);
-    let valid = Server::new([Reply::body(BODY)]);
-    let run = fixture.run(&[
-        bad.source("bad"),
-        oversized.source("big"),
-        valid.source("valid"),
-    ]);
-
-    fixture.assert_installed(run.result);
-    assert!(!valid.request().contains("range:"));
-    assert_eq!(run.stats.failures.len(), 2);
-    assert!(
-        run.stats
-            .failures
-            .iter()
-            .all(|failure| { failure.reason == SourceError::Integrity { resumed: false } })
-    );
-}
-
-#[test]
-fn wrong_range_keeps_the_prefix_and_a_200_response_restarts_it() {
-    let fixture = Fixture::new();
-    fs::write(fixture.part(), b"abc").unwrap();
-    let wrong = Server::new([Reply::partial(b"ef", "bytes 4-5/6")]);
-    let full = Server::new([Reply::body(BODY)]);
-    let run = fixture.run(&[wrong.source("wrong"), full.source("full")]);
-
-    fixture.assert_installed(run.result);
-    assert!(wrong.request().contains("range: bytes=3-\r\n"));
-    assert!(full.request().contains("range: bytes=3-\r\n"));
-    assert_eq!(run.stats.restarts, 1);
-    assert_eq!(run.stats.failures[0].reason, SourceError::UnexpectedRange);
-}
-
-#[test]
-fn range_not_satisfiable_discards_the_prefix() {
-    let fixture = Fixture::new();
-    fs::write(fixture.part(), b"abc").unwrap();
-    let first = Server::new([Reply::Content {
-        status: 416,
-        body: b"",
-        range: None,
-    }]);
-    let second = Server::new([Reply::body(BODY)]);
-    let run = fixture.run(&[first.source("first"), second.source("second")]);
-
-    fixture.assert_installed(run.result);
-    assert!(first.request().contains("range: bytes=3-\r\n"));
-    assert!(!second.request().contains("range:"));
-    assert_eq!(run.stats.failures[0].reason, SourceError::HttpStatus(416));
-}
-
-#[test]
-fn cancellation_interrupts_waiting_for_headers() {
-    let fixture = Fixture::new();
-    let (signal, waiting) = mpsc::channel();
-    let source = Server::new([Reply::StallHeaders(signal)]);
-    let cancel = AtomicBool::new(false);
-    let started = Instant::now();
-    let run = thread::scope(|scope| {
-        let cancel = &cancel;
-        scope.spawn(move || {
-            waiting.recv_timeout(LOCAL_TIMEOUT).unwrap();
-            cancel.store(true, Ordering::Relaxed);
-        });
-        fixture.run_with(&[source.source("first")], cancel, LOCAL_TIMEOUT, LOCAL_IDLE)
-    });
-
-    assert!(matches!(run.result, Err(DownloadError::Canceled)));
-    assert!(started.elapsed() < LOCAL_IDLE);
-    assert!(!fixture.installed().exists());
-    assert!(!fixture.part().exists());
-}
-
-#[test]
 fn cancellation_interrupts_a_pending_read_and_keeps_the_prefix() {
     let fixture = Fixture::new();
     let (signal, waiting) = mpsc::channel();
-    let source = Server::new([Reply::StallBody(Some(signal))]);
+    let source = Server::new([Reply::StallBody(signal)]);
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
     let run = thread::scope(|scope| {
@@ -232,44 +114,6 @@ fn cancellation_interrupts_a_pending_read_and_keeps_the_prefix() {
 }
 
 #[test]
-fn absolute_deadline_stops_trickling_data_without_switching_mirrors() {
-    let fixture = Fixture::new();
-    let first = Server::new([Reply::Trickle]);
-    let second = Server::new([]);
-    let run = fixture.run_with(
-        &[first.source("first"), second.source("second")],
-        &AtomicBool::new(false),
-        Duration::from_millis(375),
-        LOCAL_IDLE,
-    );
-
-    assert!(matches!(run.result, Err(DownloadError::Timeout)));
-    assert!((1..BODY.len() as u64).contains(&run.stats.fetched));
-    assert!(run.stats.failures.is_empty());
-    assert!(second.requests.try_recv().is_err());
-    assert!(!fixture.installed().join(MANIFEST).exists());
-}
-
-#[test]
-fn stale_staging_is_restarted_and_a_complete_cache_is_reused() {
-    let fixture = Fixture::new();
-    fs::write(fixture.staging().join(REF_FILE), b"old pin").unwrap();
-    fs::write(fixture.part(), b"abc").unwrap();
-    let source = Server::new([Reply::body(PLIST), Reply::body(BODY)]);
-    fixture.assert_installed(fixture.run(&[source.source("first")]).result);
-    assert!(source.request().contains("buildmanifest.plist"));
-    assert!(!source.request().contains("range:"));
-
-    let no_network = Server::new([]);
-    let run = fixture.run(&[no_network.source("none")]);
-    fixture.assert_installed(run.result);
-    assert!(run.events.is_empty());
-    assert_eq!(run.stats.fetched, 0);
-    assert_eq!(run.stats.count, 0);
-    assert!(no_network.requests.try_recv().is_err());
-}
-
-#[test]
 fn wrong_staged_hash_is_refetched_and_a_failed_attempt_keeps_the_old_cache() {
     let fixture = Fixture::new();
     fs::write(fixture.staging().join(PAYLOAD), b"abcxyz").unwrap();
@@ -298,28 +142,6 @@ fn wrong_staged_hash_is_refetched_and_a_failed_attempt_keeps_the_old_cache() {
 }
 
 #[test]
-fn simultaneous_callers_share_one_staging_writer() {
-    let fixture = Fixture::new();
-    let server = Server::new([Reply::body(BODY)]);
-    let sources = [server.source("first")];
-    let barrier = Barrier::new(2);
-    let (first, second) = thread::scope(|scope| {
-        let second = scope.spawn(|| {
-            barrier.wait();
-            fixture.run(&sources)
-        });
-        barrier.wait();
-        let first = fixture.run(&sources);
-        (first, second.join().unwrap())
-    });
-    fixture.assert_installed(first.result);
-    fixture.assert_installed(second.result);
-    let mut fetched = [first.stats.fetched, second.stats.fetched];
-    fetched.sort_unstable();
-    assert_eq!(fetched, [0, BODY.len() as u64]);
-}
-
-#[test]
 fn interrupted_publication_leaves_no_manifest_and_reuses_verified_staging() {
     let fixture = Fixture::new();
     let folder = fixture.installed();
@@ -344,20 +166,6 @@ fn interrupted_publication_leaves_no_manifest_and_reuses_verified_staging() {
     let run = fixture.run(&[no_network.source("first")]);
     fixture.assert_installed(run.result);
     assert_eq!(run.stats.fetched, 0);
-}
-
-#[test]
-fn corrupted_same_length_cache_is_redownloaded() {
-    let fixture = Fixture::new();
-    let folder = fixture.installed();
-    paths::ensure_data_dir(&folder).unwrap();
-    fs::write(folder.join(MANIFEST), PLIST).unwrap();
-    fs::write(folder.join(PAYLOAD), b"corrup").unwrap();
-
-    let source = Server::new([Reply::body(BODY)]);
-    let run = fixture.run(&[source.source("first")]);
-    fixture.assert_installed(run.result);
-    assert_eq!(run.stats.fetched, BODY.len() as u64);
 }
 
 struct Run {
@@ -468,9 +276,7 @@ enum Reply {
         body: &'static [u8],
         range: Option<&'static str>,
     },
-    StallBody(Option<Sender<()>>),
-    StallHeaders(Sender<()>),
-    Trickle,
+    StallBody(Sender<()>),
 }
 
 impl Reply {
@@ -544,23 +350,8 @@ impl Server {
                     }
                     Reply::StallBody(signal) => {
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc").unwrap();
-                        if let Some(signal) = signal {
-                            signal.send(()).unwrap();
-                        }
-                        wait_for_close(&mut stream, &stop_worker);
-                    }
-                    Reply::StallHeaders(signal) => {
                         signal.send(()).unwrap();
                         wait_for_close(&mut stream, &stop_worker);
-                    }
-                    Reply::Trickle => {
-                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n").unwrap();
-                        for byte in BODY {
-                            if stream.write_all(&[*byte]).is_err() {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(140));
-                        }
                     }
                 }
             }

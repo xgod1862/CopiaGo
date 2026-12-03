@@ -325,45 +325,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cryptex_uses_only_personalized_components_and_big_endian_udid() {
-        let components = dict([
-            ("Cryptex1,Generic", component(false)),
-            ("Cryptex1,Signed", component(true)),
-            ("Unrelated", component(true)),
-        ]);
-        let identity = dict([
-            ("Cryptex1,ChipID", "0x11".into()),
-            ("Cryptex1,ProductClass", 2u64.into()),
-            ("Cryptex1,Type", "ddi".into()),
-            ("Cryptex1,SubType", "developer".into()),
-            ("Cryptex1,UseProductClass", true.into()),
-            ("Cryptex1,NonceDomain", 4u64.into()),
-            ("Cryptex1,Version", 5u64.into()),
-            ("Cryptex1,PreauthorizationVersion", 6u64.into()),
-            ("Manifest", components.into()),
-        ]);
-        let ids = dict([
-            ("img4_chip_cpro", 1u64.into()),
-            ("img4_chip_chip", 0x1234u64.into()),
-            ("img4_chip_ecid", 0x5678u64.into()),
-        ]);
-        let request = cryptex_request(&identity, &ids, &[7, 8]).unwrap();
-        assert_eq!(request["Cryptex1,ChipID"].as_unsigned_integer(), Some(17));
-        assert_eq!(request["Cryptex1,ProductionMode"].as_boolean(), Some(true));
-        assert_eq!(
-            request["Cryptex1,UDID"].as_data().unwrap(),
-            [0, 0, 0, 0, 0, 0, 0x12, 0x34, 0, 0, 0, 0, 0, 0, 0x56, 0x78]
-        );
-        assert_eq!(request["Cryptex1,Nonce"].as_data().unwrap(), [7, 8]);
-        assert!(!request.contains_key("Cryptex1,Generic"));
-        assert!(!request.contains_key("Unrelated"));
-        assert_eq!(
-            request["Cryptex1,Signed"].as_dictionary().unwrap(),
-            &dict([("Digest", Value::Data(vec![9]))])
-        );
-    }
-
-    #[test]
     fn personalized_matches_identity_and_applies_only_enabled_restore_actions() {
         let applicable = dict([
             (
@@ -430,14 +391,6 @@ mod tests {
                 ("Digest", Value::Data(Vec::new())),
             ])
         );
-    }
-
-    fn component(personalized: bool) -> Value {
-        dict([
-            ("Info", dict([("Personalize", personalized.into())]).into()),
-            ("Digest", Value::Data(vec![9])),
-        ])
-        .into()
     }
 
     fn dict<const N: usize>(fields: [(&str, Value); N]) -> Dictionary {

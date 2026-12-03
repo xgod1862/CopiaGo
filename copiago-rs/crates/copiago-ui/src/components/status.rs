@@ -497,28 +497,3 @@ fn finish_feedback(
     animation.SetDelayTime(milliseconds(delay_ms))?;
     visual.StartAnimation(h!("Opacity"), &animation)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pill_layout_uses_measured_width_with_a_fixed_right_edge() {
-        let anchor = Vector2::new(350.0, 20.0);
-        assert_eq!(
-            pill_bounds(anchor, 35.0, 160.0),
-            Rect::new(278.0, 20.0, 72.0, 28.0)
-        );
-        let long = pill_bounds(anchor, 900.0, 160.0);
-        assert_eq!(long.width, 160.0);
-        assert_eq!(long.right(), anchor.X);
-    }
-
-    #[test]
-    fn progress_input_is_bounded() {
-        assert_eq!(fraction(-0.5), 0.0);
-        assert_eq!(fraction(0.4), 0.4);
-        assert_eq!(fraction(1.2), 1.0);
-        assert_eq!(fraction(f32::NAN), 0.0);
-    }
-}

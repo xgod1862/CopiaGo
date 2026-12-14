@@ -28,7 +28,14 @@ struct Log {
     start: Instant,
     /// Serializes writes and tracks the current file's size, so a long-running process
     /// rotates as it goes instead of only at startup.
-    write: Mutex<u64>,
+    write: Mutex<WriteState>,
+}
+
+#[derive(Default)]
+struct WriteState {
+    size: u64,
+    missed: u64,
+    rotation_failed: bool,
 }
 
 static DIAGNOSTIC: OnceLock<Log> = OnceLock::new();
@@ -45,7 +52,10 @@ fn open_log(path: PathBuf) -> &'static Log {
         Log {
             path,
             start: Instant::now(),
-            write: Mutex::new(size),
+            write: Mutex::new(WriteState {
+                size,
+                ..Default::default()
+            }),
         }
     })
 }
@@ -54,9 +64,9 @@ fn open_log(path: PathBuf) -> &'static Log {
 /// from standalone probes before host initialization.
 pub fn init(data_dir: &Path, version: &str) {
     let log = open_log(redirected_path().unwrap_or_else(|| data_dir.join(LOG_FILE)));
-    if let Ok(mut size) = log.write.lock() {
+    if let Ok(mut state) = log.write.lock() {
         let line = format!("{} event=log_opened version={version}", utc_now());
-        write_line(&log.path, &mut size, MAX_LOG_BYTES, &line);
+        write_line(&log.path, &mut state, MAX_LOG_BYTES, &line);
     }
 }
 
@@ -65,28 +75,40 @@ pub fn event(details: fmt::Arguments<'_>) {
     let Some(log) = DIAGNOSTIC.get().or_else(|| redirected_path().map(open_log)) else {
         return;
     };
-    if let Ok(mut size) = log.write.lock() {
+    if let Ok(mut state) = log.write.lock() {
         let line = format!(
             "{} elapsed_ms={} {details}",
             utc_now(),
             log.start.elapsed().as_millis()
         );
-        write_line(&log.path, &mut size, MAX_LOG_BYTES, &line);
+        write_line(&log.path, &mut state, MAX_LOG_BYTES, &line);
     }
 }
 
-/// Appends a line, first rotating the file once it has reached `limit` bytes. Keeps disk
-/// use at about twice the limit. `size` tracks the current file and must be guarded by
-/// the caller's lock.
-fn write_line(path: &Path, size: &mut u64, limit: u64, line: &str) {
-    if *size >= limit {
-        // Rename replaces an earlier rotated log on Windows.
-        if fs::rename(path, old_path(path)).is_ok() {
-            *size = 0;
+/// Keep a count across failed writes, including when storage is temporarily unavailable.
+/// No original payload is buffered. Report the gap when logging resumes.
+fn write_line(path: &Path, state: &mut WriteState, limit: u64, line: &str) {
+    if state.size >= limit {
+        match fs::rename(path, old_path(path)) {
+            Ok(()) => state.size = 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.size = 0,
+            Err(_) => state.rotation_failed = true,
         }
     }
-    if append(path, format_args!("{line}")) {
-        *size += line.len() as u64 + 1;
+    let note = if state.missed > 0 || state.rotation_failed {
+        format!(
+            " log_missed={} log_rotation_failed={}",
+            state.missed, state.rotation_failed
+        )
+    } else {
+        String::new()
+    };
+    if append(path, format_args!("{line}{note}")) {
+        state.size += (line.len() + note.len() + 1) as u64;
+        state.missed = 0;
+        state.rotation_failed = false;
+    } else {
+        state.missed = state.missed.saturating_add(1);
     }
 }
 
@@ -103,8 +125,18 @@ pub fn recent_lines(max_lines: usize, max_bytes: u64) -> Vec<String> {
     let Some(log) = DIAGNOSTIC.get() else {
         return Vec::new();
     };
-    let _write = log.write.lock();
-    read_recent(&log.path, max_lines, max_bytes)
+    let state = log.write.lock().unwrap_or_else(|p| p.into_inner());
+    let mut lines = read_recent(&log.path, max_lines, max_bytes);
+    if state.missed > 0 && max_lines > 0 {
+        if lines.len() == max_lines {
+            lines.remove(0);
+        }
+        lines.push(format!(
+            "event=log_write_failed log_missed={}",
+            state.missed
+        ));
+    }
+    lines
 }
 
 fn read_recent(path: &Path, max_lines: usize, max_bytes: u64) -> Vec<String> {
@@ -161,16 +193,18 @@ fn read_tail(path: &Path, max_bytes: u64) -> Vec<String> {
     };
     let length = file.metadata().map_or(0, |metadata| metadata.len());
     let start = length.saturating_sub(max_bytes);
-    if file.seek(SeekFrom::Start(start)).is_err() {
+    // Keep a full first line if the byte limit falls exactly on a line boundary.
+    let offset = start.saturating_sub(1);
+    if file.seek(SeekFrom::Start(offset)).is_err() {
         return Vec::new();
     }
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    if file.take(length - offset).read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    // A tail that starts mid-file usually begins with a partial line.
+    // Discard the extra byte and any partial first line it belongs to.
     if start > 0 && !lines.is_empty() {
         lines.remove(0);
     }
@@ -215,4 +249,30 @@ fn format_utc(seconds: u64) -> String {
         rest % 3_600 / 60,
         rest % 60
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestDir;
+
+    #[test]
+    fn logs_recover_with_a_gap_count_and_preserve_complete_lines_across_rotation() {
+        let dir = TestDir::new();
+        let path = dir.path().join("logs").join(LOG_FILE);
+        let mut state = WriteState::default();
+        write_line(&path, &mut state, 1024, "missed-1");
+        write_line(&path, &mut state, 1024, "missed-2");
+        assert_eq!(state.missed, 2);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        write_line(&path, &mut state, 1024, "event=back");
+        assert_eq!(state.missed, 0);
+        assert!(fs::read_to_string(&path).unwrap().contains("log_missed=2"));
+        write_line(&path, &mut state, 1024, "previous");
+        write_line(&path, &mut state, 1, "current");
+        assert_eq!(read_recent(&path, 2, 9), ["previous", "current"]);
+        assert_eq!(read_recent(&path, 2, 8), ["current"]);
+        assert_eq!(read_recent(&path, 1, 1024), ["current"]);
+        assert!(read_recent(&path, 0, 1024).is_empty());
+    }
 }

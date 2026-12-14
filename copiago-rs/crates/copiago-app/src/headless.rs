@@ -410,7 +410,9 @@ impl Host<'_> {
                 let result = match clip {
                     Clip::Text(text) => self.clipboard.write_text(&text),
                     Clip::Image { bytes, .. } => self.clipboard.write_image(&bytes),
-                    Clip::File(_) => unreachable!("the headless host only writes text and images"),
+                    Clip::File(_) | Clip::OutboundFile { .. } => {
+                        unreachable!("the headless host only writes text and images")
+                    }
                 };
                 match result {
                     Ok(()) => {

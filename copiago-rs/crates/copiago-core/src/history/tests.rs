@@ -167,3 +167,32 @@ fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
     assert_ne!(entries[0].id, id);
     assert!(history.get(id).unwrap().is_none());
 }
+
+#[test]
+fn pc_file_references_are_encrypted_deduplicated_and_distinct_from_phone_files() {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let paths = vec![
+        PathBuf::from(r"C:\private-sentinel\示例.pdf"),
+        PathBuf::from(r"D:\docs\ok.txt"),
+    ];
+    assert!(history.add_pc_files(&paths).unwrap());
+    assert!(!history.add_pc_files(&paths).unwrap());
+    let rows = history.entries(Source::Pc).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "pc_files");
+    assert_eq!(rows[0].preview, "×2 · 示例.pdf".as_bytes());
+    assert!(history.get(rows[0].id).unwrap() == Some(StoredClip::PcFiles(paths)));
+    assert!(history.entries(Source::Phone).unwrap().is_empty());
+    let db = fs::read(&history.path).unwrap();
+    for secret in ["private-sentinel", "示例.pdf", "ok.txt"] {
+        assert!(
+            !db.windows(secret.len())
+                .any(|part| part == secret.as_bytes())
+        );
+    }
+    assert!(!Settings::default().file_shortcut);
+    let root = parent_dir(&history.path);
+    Settings::update(root, SettingsChange::FileShortcut(true)).unwrap();
+    assert!(Settings::read(root).unwrap().file_shortcut);
+}

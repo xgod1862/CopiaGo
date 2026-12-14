@@ -183,7 +183,23 @@ impl SettingsView {
             }
             self.geometry = geometry.clone();
             self.body = next;
+            let opening = matches!(
+                next_layout.content,
+                ContentKey::Settings {
+                    shortcut_setup: true,
+                    ..
+                }
+            ) && !matches!(
+                self.layout.content,
+                ContentKey::Settings {
+                    shortcut_setup: true,
+                    ..
+                }
+            );
             self.layout = next_layout;
+            if opening {
+                self.reveal(animator, SettingsAction::ConfirmFileShortcut, now)?;
+            }
         }
         if self.policy != animator.policy() && !animator.policy().allows_motion() {
             let target = self.body.scroll.target_offset();
@@ -321,6 +337,7 @@ enum ContentKey {
         pull_types: Vec<SyncKind>,
         push_types: Vec<SyncKind>,
         file_ask_mb: u8,
+        shortcut_setup: bool,
         update: Option<Box<UpdateState>>,
     },
     Guide {
@@ -344,6 +361,7 @@ impl LayoutKey {
                 pull_types: settings.pull_types.clone(),
                 push_types: settings.push_types.clone(),
                 file_ask_mb: settings.file_ask_mb,
+                shortcut_setup: state.shortcut_setup,
                 update: state.update().map(|update| Box::new(update.layout_key())),
             },
             SettingsScreen::PairingGuide => ContentKey::Guide {

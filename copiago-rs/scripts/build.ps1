@@ -73,6 +73,7 @@ try {
     $licenses = New-Item -ItemType Directory -Path (Join-Path $payload.FullName 'licenses')
     $chineseLicense = Join-Path $workspace 'installer\licenses\inno-setup-zh-cn\LICENSE'
     Copy-Item -LiteralPath $chineseLicense -Destination (Join-Path $licenses.FullName 'inno-setup-zh-cn.txt')
+    Copy-Item -LiteralPath (Join-Path $workspace 'installer\licenses\file-transfer.txt') -Destination $licenses.FullName
     Copy-Item -LiteralPath (Join-Path $workspace 'crates\copiago-ddi\src\setup\idevice-LICENSE.txt'),
         (Join-Path $workspace 'crates\copiago-win\src\update\Unicode-LICENSE.txt') -Destination $licenses.FullName
 

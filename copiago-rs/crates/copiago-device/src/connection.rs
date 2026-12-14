@@ -334,7 +334,7 @@ impl Failure {
                 "已在 Wi-Fi 中发现 iPhone，但它拒绝了连接。请解锁手机，稍后会自动重试；反复出现时请重启 iPhone。"
             }
             Self::Wifi(WifiProbeError::Timeout) => {
-                "已连上 iPhone，但无线握手超时。网络可能不稳定，请让手机靠近路由器并保持解锁，稍后会自动重试。"
+                "已找到 iPhone，无线握手超时。请保持手机解锁，将自动重试。"
             }
             Self::Wifi(WifiProbeError::PairVerify) => {
                 "iPhone 未通过这台电脑的无线配对验证，可能已在手机上取消信任。可先插上数据线使用；若反复出现，请在设置中点「忘记此 iPhone」后重新配对。"

@@ -19,7 +19,8 @@ use crate::{
 };
 
 use super::*;
-use crate::history::HistoryOffer;
+use crate::history::{FileHint, FileHintAction, HistoryOffer};
+mod file_hint;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ChromeState {
@@ -35,6 +36,7 @@ pub(super) struct ChromeState {
     retry_width: Option<f32>,
     retry_enabled: bool,
     pub(super) copied: bool,
+    pub(super) file_hint: Option<(FileHint, f32)>,
     offer: Option<HistoryOffer>,
     offer_lines: Vec<String>,
     footer_lines: Vec<String>,
@@ -109,6 +111,7 @@ impl ChromeState {
             retry_enabled: page.status.can_retry,
             copied: page.status.copied,
             retry_width,
+            file_hint: None,
             offer: page.current_offer().cloned(),
             update: page.update.clone(),
             offer_lines,
@@ -347,6 +350,9 @@ impl Chrome {
         }
         chrome.tabs(scene, animator, layout, previous_tab)?;
         chrome.footer(scene, layout)?;
+        if let Some((hint, top)) = style.file_hint {
+            chrome.file_hint(scene, &layout.measure, hint, top)?;
+        }
         if let Some(offer) = &style.offer {
             chrome.offer(scene, &layout.measure, offer)?;
         } else if style.count(style.tab) == 0 {
@@ -447,6 +453,7 @@ impl Chrome {
                     HistoryTarget::Tab(Source::Phone) => "iPhone",
                     HistoryTarget::Tab(Source::Pc) => "电脑",
                     HistoryTarget::Action(action) => match action {
+                        HistoryAction::FileHint(a) => file_hint::button_label(a),
                         HistoryAction::OpenSettings => "连接与设置",
                         HistoryAction::OpenUpdate => "发现新版本 {version}，点击查看",
                         HistoryAction::Retry => "继续连接",
@@ -775,12 +782,12 @@ impl Chrome {
             ),
             (Source::Pc, true) => (
                 "等待你在电脑上复制",
-                "在电脑上复制的文字和图片会出现在这里，可随时发到 iPhone",
+                "在电脑上复制的文字、图片和文件会出现在这里",
                 None,
             ),
             (Source::Pc, false) => (
                 "电脑剪贴板历史未开启",
-                "开启后记录在电脑上复制的内容（跳过密码等敏感内容），可随时发到 iPhone",
+                "开启后记录文字、图片和本机文件位置",
                 Some("开启电脑剪贴板历史"),
             ),
         };

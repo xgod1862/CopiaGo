@@ -9,6 +9,7 @@ publish.workspace = true
 [target.'cfg(windows)'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 copiago-core = { path = "../copiago-core" }
+qrcodegen = "1.8"
 windows = { version = "0.61", default-features = false, features = [
     "Foundation_Numerics",
     "Graphics",

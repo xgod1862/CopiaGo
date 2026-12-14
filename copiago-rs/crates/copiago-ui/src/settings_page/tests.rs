@@ -39,6 +39,40 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn file_shortcut_requires_confirmation_and_can_be_reinstalled() {
+    let fixture = Fixture::new();
+    let now = Instant::now();
+    fs::write(
+        fixture.path().join("settings.json"),
+        br#"{"file_shortcut":true}"#,
+    )
+    .unwrap();
+    let mut state = SettingsState::load(fixture.path(), "test");
+    let toggle = SettingsAction::Toggle(SettingSwitch::FileShortcut);
+    assert!(!state.settings().file_shortcut);
+    assert!(state.settings().zip_single_file);
+    assert_eq!(state.activate(toggle, now), None);
+    assert!(state.shortcut_setup);
+    assert!(!state.settings().file_shortcut);
+    state.activate(SettingsAction::CancelFileShortcut, now);
+    assert!(!state.shortcut_setup);
+    state.activate(SettingsAction::ShowFileShortcut, now);
+    state.activate(SettingsAction::ConfirmFileShortcut, now);
+    assert!(state.settings().file_shortcut);
+    assert!(!state.shortcut_setup);
+    state.activate(SettingsAction::ShowFileShortcut, now);
+    assert!(state.shortcut_setup);
+    state.activate(SettingsAction::CancelFileShortcut, now);
+    assert!(state.settings().file_shortcut);
+    state.activate(SettingsAction::Toggle(SettingSwitch::ZipSingleFile), now);
+    state.reload();
+    assert!(!state.settings().zip_single_file);
+    assert!(state.settings().file_shortcut);
+    state.activate(toggle, now);
+    assert!(!state.settings().file_shortcut);
+}
+
+#[test]
 fn writes_each_json_setting_using_the_python_schema() {
     let fixture = Fixture::new();
     let path = fixture.path();
@@ -107,6 +141,8 @@ fn writes_each_json_setting_using_the_python_schema() {
             language: LanguagePreference::ZhCn,
             history: true,
             pc_history: true,
+            file_shortcut: false,
+            zip_single_file: true,
             pull: false,
             push: true,
             pull_types: vec![SyncKind::Text, SyncKind::Image],

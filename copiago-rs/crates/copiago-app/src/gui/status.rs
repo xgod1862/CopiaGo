@@ -266,6 +266,9 @@ impl Host<'_> {
             }
         } else {
             self.clipboard_sync.connected(false);
+            if let Some(row) = self.sender.cancel("disconnected") {
+                self.history_page.send_failed(row);
+            }
             if matches!(previous, ConnectionPhase::Connected { .. }) {
                 self.connection.last_connected = Some(local_minute());
                 self.connection.disconnected_at = Some(now);

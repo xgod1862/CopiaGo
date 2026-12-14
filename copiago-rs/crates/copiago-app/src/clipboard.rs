@@ -81,8 +81,13 @@ impl ClipboardSync {
         manual: bool,
         commands: &mpsc::Sender<DeviceCommand>,
     ) -> Result<bool, PushQueueError> {
-        let fingerprint = clip.fingerprint();
-        if !manual && self.last_sent == Some(fingerprint) {
+        // File sends are explicit. Hash only once on the device worker, not on the GUI.
+        let fingerprint = if matches!(clip, Clip::OutboundFile { .. }) {
+            None
+        } else {
+            Some(clip.fingerprint())
+        };
+        if !manual && fingerprint.is_some() && self.last_sent == fingerprint {
             return Ok(false);
         }
         commands
@@ -91,7 +96,7 @@ impl ClipboardSync {
                 mpsc::error::TrySendError::Full(_) => PushQueueError::Full,
                 mpsc::error::TrySendError::Closed(_) => PushQueueError::Closed,
             })?;
-        self.last_sent = Some(fingerprint);
+        self.last_sent = fingerprint;
         Ok(true)
     }
 
@@ -112,7 +117,7 @@ impl ClipboardSync {
                 },
                 SyncKind::Image,
             ),
-            ClipboardRead::Empty | ClipboardRead::Own => return None,
+            ClipboardRead::Files(_) | ClipboardRead::Empty | ClipboardRead::Own => return None,
         };
         let record = record_history && !copy.marked;
         let push = self.auto_push()
@@ -141,7 +146,7 @@ impl ClipboardSync {
                 },
                 SyncKind::Image,
             ),
-            ClipboardRead::Empty | ClipboardRead::Own => return None,
+            ClipboardRead::Files(_) | ClipboardRead::Empty | ClipboardRead::Own => return None,
         };
         self.settings
             .push_types
@@ -158,7 +163,7 @@ impl ClipboardSync {
         let kind = match copy.content {
             ClipboardRead::Text(_) => SyncKind::Text,
             ClipboardRead::Png(_) => SyncKind::Image,
-            ClipboardRead::Empty | ClipboardRead::Own => return None,
+            ClipboardRead::Files(_) | ClipboardRead::Empty | ClipboardRead::Own => return None,
         };
         (self.auto_push() && !self.settings.push_types.contains(&kind)).then_some(kind)
     }
@@ -225,7 +230,7 @@ pub(super) fn clip_kind(clip: &Clip) -> SyncKind {
     match clip {
         Clip::Text(_) => SyncKind::Text,
         Clip::Image { .. } => SyncKind::Image,
-        Clip::File(_) => SyncKind::File,
+        Clip::File(_) | Clip::OutboundFile { .. } => SyncKind::File,
     }
 }
 
@@ -332,6 +337,11 @@ mod tests {
             10,
         );
         sync.connected(true);
+
+        let files = || copy(ClipboardRead::Files(vec![r"C:\sample.pdf".into()]), false);
+        assert!(sync.push_filtered(&files()).is_none());
+        assert!(sync.classify_windows(files(), true).is_none());
+        assert!(sync.read_windows(files()).is_none());
 
         let excluded_text = sync
             .classify_windows(copy(ClipboardRead::Text("local note".into()), false), true)

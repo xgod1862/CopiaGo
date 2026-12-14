@@ -2,6 +2,7 @@
 
 mod actions;
 mod driver;
+mod file_send;
 mod network;
 mod popup;
 mod report;
@@ -142,19 +143,27 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         history_notice: None,
         offer: FileUi::default(),
         pushes: PushTracker::default(),
+        sender: file_send::FileSender::new(window.waker()),
         last_alert: None,
         copy_hide_at: None,
         activate: launch.activate,
         isolated: launch.isolated,
     };
     host.publish();
-    diagnostic::event(format_args!("event=ready paired={paired}"));
+    diagnostic::event(format_args!(
+        "event=ready paired={paired} pc_history={} file_shortcut={} notifications={}",
+        host.settings.settings().pc_history,
+        host.settings.settings().file_shortcut,
+        host.settings.settings().notifications
+    ));
     if !minimized || !paired {
         host.show(Screen::History, Instant::now());
     }
 
     let result = host.message_loop(&window, launch.instance.activation_handle());
     // Stop clipboard listening and unpublish the icon before joining the worker.
+    host.sender.cancel("shutdown");
+    host.pushes.interrupt("shutdown");
     drop(host);
     worker.shutdown()?;
     result?;
@@ -177,6 +186,7 @@ struct Host<'a> {
     connection: ConnectionFeedback,
     offer: FileUi,
     pushes: PushTracker,
+    sender: file_send::FileSender,
     driver_install: Option<DriverInstall>,
     history_notice: Option<(Message, StatusTone)>,
     last_alert: Option<Message>,
@@ -233,7 +243,7 @@ impl Host<'_> {
                         return Err(io::Error::other("device thread exited"));
                     }
                     WindowEvent::Update => self.update_event(now),
-                    WindowEvent::FileAnswer => {}
+                    WindowEvent::FileAnswer => self.file_prepared(now),
                 }
                 continue;
             }
@@ -412,6 +422,8 @@ impl Host<'_> {
     fn deadline(&self) -> Option<Instant> {
         [
             self.popup.deadline(),
+            self.preparation_pending()
+                .then(|| Instant::now() + std::time::Duration::from_millis(250)),
             self.settings.confirmation_deadline(),
             self.history_page.clear_deadline(),
             self.copy_hide_at,
@@ -424,6 +436,10 @@ impl Host<'_> {
     }
 
     fn tick(&mut self, now: Instant) {
+        // Also drain after a lost wakeup or a disconnected preparation thread.
+        if self.preparation_pending() {
+            self.file_prepared(now);
+        }
         let mut changed = self.settings.expire_confirmation(now)
             | self.history_page.expire_confirmation(now)
             | self.connection_tick(now);
@@ -453,6 +469,9 @@ impl Host<'_> {
         );
         if let Err(error) = result {
             self.render_failed(error);
+        }
+        if self.popup.update_hover(&mut self.history_page, now) && self.popup.visible() {
+            self.redraw(now);
         }
         if was_closing && self.popup.closing_until().is_none() {
             diagnostic::event(format_args!("event=popup_hidden"));

@@ -1,7 +1,9 @@
+mod outbound;
+
 use std::{ops::ControlFlow, path::Path};
 
 use copiago_core::{
-    clip::{FileOffer, PasteboardChange},
+    clip::{FileDelivery, FileOffer, PasteboardChange},
     files::ReceivedFile,
     i18n::Language,
     settings::Settings,
@@ -42,6 +44,10 @@ pub(crate) async fn read_rsd_types(
     let port = pasteboard_port(rsd)?;
     let mut backend = RsdPasteboard {
         adapter: adapter.clone(),
+        app_port: rsd
+            .services
+            .get("com.apple.coredevice.appservice")
+            .map(|s| s.port),
         port,
         data_dir,
     };
@@ -82,6 +88,10 @@ pub(crate) async fn watch_rsd(
 
     let mut backend = RsdPasteboard {
         adapter: adapter.clone(),
+        app_port: rsd
+            .services
+            .get("com.apple.coredevice.appservice")
+            .map(|s| s.port),
         port,
         data_dir: options.data_dir,
     };
@@ -132,6 +142,7 @@ async fn subscribe(
 struct RsdPasteboard<'a> {
     adapter: AdapterHandle,
     port: u16,
+    app_port: Option<u16>,
     data_dir: &'a Path,
 }
 
@@ -158,6 +169,7 @@ impl PasteboardBackend for RsdPasteboard<'_> {
         Self {
             adapter: self.adapter.clone(),
             port: self.port,
+            app_port: self.app_port,
             data_dir: self.data_dir,
         }
     }
@@ -190,6 +202,15 @@ impl PasteboardBackend for RsdPasteboard<'_> {
     }
 
     async fn set(&mut self, item: SetItem) -> Result<Option<PasteboardChange>, PasteboardError> {
+        if let SetItem::File {
+            delivery,
+            digest,
+            id,
+            ..
+        } = item
+        {
+            return self.send_file(item, delivery, digest, id).await;
+        }
         let reply = self.request(set_request(item)).await?;
         set_reply(&reply)
     }
@@ -239,6 +260,7 @@ fn set_request(item: SetItem) -> XPCObject {
             idevice::xpc!({ "data": XPCObject::Data(bytes) }),
         )
     };
+    let file_types;
     let (types, data): (&[&str], Dictionary) = match item {
         SetItem::Text(text) => (
             &INLINE_TEXT,
@@ -247,6 +269,15 @@ fn set_request(item: SetItem) -> XPCObject {
                 .map(|uti| entry(uti, text.as_bytes().to_vec()))
                 .collect(),
         ),
+        SetItem::File {
+            bytes, delivery, ..
+        } => {
+            file_types = [delivery.uti()];
+            (
+                &file_types,
+                Dictionary::from_iter([entry(file_types[0], bytes)]),
+            )
+        }
         SetItem::Png(bytes) => (&[PNG_UTI], Dictionary::from_iter([entry(PNG_UTI, bytes)])),
     };
     let item = idevice::xpc!({
@@ -342,6 +373,10 @@ mod tests {
             .port;
         let mut backend = RsdPasteboard {
             adapter: adapter.clone(),
+            app_port: rsd
+                .services
+                .get("com.apple.coredevice.appservice")
+                .map(|s| s.port),
             port,
             data_dir,
         };

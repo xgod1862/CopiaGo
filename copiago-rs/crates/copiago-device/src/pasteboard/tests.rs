@@ -280,14 +280,18 @@ fn metadata(nonce: Value, count: i64) -> Value {
     dictionary([("nonce", nonce), ("changeCount", count.into())])
 }
 
-fn snapshot<const N: usize>(count: i64, types: &[&str], entries: [(&str, Value); N]) -> Snapshot {
+pub(super) fn snapshot<const N: usize>(
+    count: i64,
+    types: &[&str],
+    entries: [(&str, Value); N],
+) -> Snapshot {
     board(
         metadata("nonce".into(), count),
         vec![item(types, dictionary(entries))],
     )
 }
 
-fn inline(bytes: &[u8]) -> Value {
+pub(super) fn inline(bytes: &[u8]) -> Value {
     dictionary([("data", Value::Data(bytes.to_vec()))])
 }
 
@@ -967,4 +971,60 @@ async fn universal_clipboard_content_arriving_between_requests_is_reported_not_p
         assert!(update.change.is_none() && !update.skipped);
         assert!(matches!(update.event, Some(DeviceEvent::RemoteClipboard)));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn outbound_zip_does_not_report_its_own_notification_as_unsupported() {
+    let uti = "public.zip-archive";
+    let clip = Clip::OutboundFile {
+        delivery: FileDelivery::Shortcut,
+        bytes: vec![1, 2],
+    };
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "baseline"))
+        .expect_set(
+            SetItem::File {
+                delivery: FileDelivery::Shortcut,
+                bytes: vec![1, 2],
+                id: 11,
+                digest: clip.fingerprint(),
+            },
+            Duration::from_millis(200),
+            Ok(snapshot(2, &[uti], []).change),
+        )
+        .answer(PullPolicy::AllPromised, snapshot(2, &[uti], []))
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "new copy"));
+    let started = Instant::now();
+    let mut signals = VecDeque::from([100, 500]);
+    let mut complete = false;
+    watch(
+        &mut backend,
+        async || match signals.pop_front() {
+            Some(ms) => {
+                sleep_until(started + Duration::from_millis(ms)).await;
+                Ok(NOTIFICATIONS[0].to_owned())
+            }
+            None => pending().await,
+        },
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(started, vec![(10, DeviceCommand::Push(clip, Some(11)))]),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::PushResult(Some(11), Ok(())) => complete = true,
+                other => {
+                    assert!(complete);
+                    assert_clip(Some(other), Clip::Text("new copy".into()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    backend.verify();
 }

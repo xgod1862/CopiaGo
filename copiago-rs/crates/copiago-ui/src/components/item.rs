@@ -280,12 +280,29 @@ impl ListItem {
         content: ItemContent<'_>,
         theme: &Theme,
     ) -> Result<Self> {
+        Self::with_selection(
+            scene,
+            origin,
+            layout,
+            layout.actions != ItemActions::None,
+            content,
+            theme,
+        )
+    }
+
+    pub(crate) fn with_selection(
+        scene: &PopupScene,
+        origin: Vector2,
+        layout: ItemLayout,
+        selected: bool,
+        content: ItemContent<'_>,
+        theme: &Theme,
+    ) -> Result<Self> {
         if layout.height < ItemLayout::ROW_HEIGHT || layout.text_width() < 1.0 {
             return Err(Error::new(E_INVALIDARG, "Invalid list item size"));
         }
         let bounds = layout.bounds();
         let visual = holder(scene, bounds.translated(origin))?;
-        let selected = layout.actions != ItemActions::None;
         let entrance = holder(scene, bounds)?;
         let press = holder(scene, bounds)?;
         let pivot = xy(layout.width / 2.0, layout.height / 2.0);

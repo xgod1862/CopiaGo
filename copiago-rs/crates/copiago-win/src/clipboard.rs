@@ -102,6 +102,7 @@ impl From<ImageError> for ClipboardError {
 type Result<T> = std::result::Result<T, ClipboardError>;
 
 pub enum ClipboardRead {
+    Files(Vec<PathBuf>),
     Empty,
     /// CopiaGo wrote this itself, usually a copy from the phone. Never send it back.
     Own,
@@ -140,7 +141,7 @@ impl Clipboard {
         unsafe { GetClipboardSequenceNumber() }
     }
 
-    /// Reads data eligible for PC history or phone sync. The registered PNG
+    /// Shell file references take precedence over any text fallback. The registered PNG
     /// format takes precedence over bitmaps and text, falling back to lower-priority
     /// formats if a higher-priority payload is malformed or unreadable.
     pub fn read(&self) -> Result<ClipboardCopy> {
@@ -155,6 +156,15 @@ impl Clipboard {
                     return Ok(Some(ReadData::Own));
                 }
                 marked = self.formats.marked(clipboard);
+                if clipboard.available(CF_HDROP.into()) {
+                    return if marked {
+                        Ok(Some(ReadData::Empty))
+                    } else {
+                        clipboard
+                            .file_list()
+                            .map(|paths| Some(ReadData::Files(paths)))
+                    };
+                }
                 self.read_candidate(clipboard, min_tier, &mut candidate_error)
             })?;
 
@@ -173,6 +183,12 @@ impl Clipboard {
 
             // Decode or encode after closing the clipboard.
             match data {
+                ReadData::Files(paths) => {
+                    return Ok(ClipboardCopy {
+                        content: ClipboardRead::Files(paths),
+                        marked,
+                    });
+                }
                 ReadData::Own => {
                     return Ok(ClipboardCopy {
                         content: ClipboardRead::Own,
@@ -387,6 +403,7 @@ enum ReadTier {
 }
 
 enum ReadData {
+    Files(Vec<PathBuf>),
     Empty,
     Own,
     Text(String),
@@ -506,6 +523,42 @@ struct OpenClipboardGuard {
 }
 
 impl OpenClipboardGuard {
+    fn file_list(&self) -> Result<Vec<PathBuf>> {
+        // SAFETY: The open clipboard owns the HDROP handle for this entire method.
+        let handle = unsafe { GetClipboardData(CF_HDROP.into()) };
+        if handle.is_null() {
+            return Err(ClipboardError::InvalidFileList);
+        }
+        // SAFETY: The guard retains ownership of the clipboard while we enumerate.
+        unsafe { Self::read_hdrop(handle) }
+    }
+
+    // SAFETY: The caller must keep the shell's drop list alive for every query.
+    unsafe fn read_hdrop(handle: windows_sys::Win32::Foundation::HGLOBAL) -> Result<Vec<PathBuf>> {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        use windows_sys::Win32::UI::Shell::DragQueryFileW;
+        // SAFETY: MAX queries the file count without writing to a buffer.
+        let count = unsafe { DragQueryFileW(handle, u32::MAX, null_mut(), 0) };
+        if !(1..=128).contains(&count) {
+            return Err(ClipboardError::InvalidFileList);
+        }
+        let mut paths = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            // SAFETY: A null buffer queries the required number of UTF-16 units.
+            let len = unsafe { DragQueryFileW(handle, index, null_mut(), 0) };
+            if !(1..32768).contains(&len) {
+                return Err(ClipboardError::InvalidFileList);
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            // SAFETY: buf includes one extra unit for the terminating NUL.
+            if unsafe { DragQueryFileW(handle, index, buf.as_mut_ptr(), len + 1) } != len {
+                return Err(ClipboardError::InvalidFileList);
+            }
+            paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+        }
+        Ok(paths)
+    }
+
     fn run<T>(owner: HWND, operation: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         retry(|| {
             // SAFETY: The window was checked at listener registration.

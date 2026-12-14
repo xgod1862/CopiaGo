@@ -90,6 +90,7 @@ pub(super) struct Popup<'a> {
     policy: MotionPolicy,
     pressed: Option<Target>,
     point: Option<Vector2>,
+    hover_pending: bool,
     targets: Vec<(FocusId, Target)>,
     next_focus: u64,
     sample_until: Option<Instant>,
@@ -110,6 +111,7 @@ impl<'a> Popup<'a> {
             policy: MotionPolicy::system(),
             pressed: None,
             point: None,
+            hover_pending: false,
             targets: Vec::new(),
             next_focus: 0,
             sample_until: None,
@@ -334,6 +336,8 @@ impl<'a> Popup<'a> {
                 self.hide();
             }
         } else if self.next_frame.is_some_and(|frame| now >= frame) {
+            // Rows can move under a stationary pointer when scrolling.
+            self.hover_pending |= self.point.is_some() && self.pressed.is_none();
             if let Some(run) = self.resize {
                 let (bounds, finished) = run.sample(now);
                 self.host.as_mut().unwrap().resize_at_tray(bounds)?;
@@ -405,6 +409,9 @@ impl<'a> Popup<'a> {
         if !self.visible() {
             return Ok(Input::Dispatch);
         }
+        if message.message == WM_KEYDOWN {
+            self.clear_pointer();
+        }
         let host = self.host.as_ref().unwrap();
         let view = self.view.as_mut().unwrap();
         if let Some(event) = host.handle_focus_message(&message)? {
@@ -442,6 +449,7 @@ impl<'a> Popup<'a> {
             WM_KEYDOWN => Ok(key_input(&message, self.screen, &models)),
             WM_MOUSEWHEEL => {
                 view.scroll((message.wParam.0 >> 16) as i16, now)?;
+                self.hover_pending = self.point.is_some() && self.pressed.is_none();
                 self.schedule_frames(now);
                 self.publish_and_decode(models, now)?;
                 Ok(Input::Handled)
@@ -476,6 +484,7 @@ impl<'a> Popup<'a> {
             y: i32::from((message.lParam.0 >> 16) as i16),
         });
         self.point = Some(point);
+        self.hover_pending = message.message == WM_MOUSEMOVE && self.pressed.is_none();
         let target = view.hit(point, now);
         let action = match message.message {
             WM_LBUTTONDBLCLK if matches!(target, Some(Target::History(HistoryTarget::Row(_)))) => {
@@ -541,6 +550,22 @@ impl<'a> Popup<'a> {
     fn clear_pointer(&mut self) {
         self.point = None;
         self.pressed = None;
+        self.hover_pending = true;
+    }
+
+    /// Only actual pointer changes and animation frames need a hit test. Keep
+    /// the pressed row's actions stable until the corresponding mouse-up.
+    pub(super) fn update_hover(&mut self, page: &mut HistoryPage, now: Instant) -> bool {
+        if !std::mem::take(&mut self.hover_pending) || self.pressed.is_some() {
+            return false;
+        }
+        let target = self
+            .point
+            .and_then(|point| self.view.as_ref()?.hit(point, now));
+        page.hover(match target {
+            Some(Target::History(target)) => Some(target),
+            _ => None,
+        })
     }
 
     fn update_pointer(&mut self, now: Instant) -> Result<()> {

@@ -34,6 +34,8 @@ const FORM: [(&str, &[Row]); 4] = [
             Row::Switch(SettingSwitch::Push, "自动同步到 iPhone"),
             Row::Choices(ChoiceRow::Content(SyncDirection::ToPhone), "同步内容"),
             Row::Switch(SettingSwitch::PushMarked, "同步密码管理器复制的内容"),
+            Row::Switch(SettingSwitch::ZipSingleFile, "手动粘贴时，单文件打包为 ZIP"),
+            Row::Switch(SettingSwitch::FileShortcut, "通过快捷指令自动保存文件"),
             Row::Switch(SettingSwitch::PcHistory, "保留电脑剪贴板历史"),
         ],
     ),
@@ -132,7 +134,22 @@ impl Builder<'_> {
                     )?;
                 }
                 match *row {
-                    Row::Switch(setting, title) => self.switch_row(setting, title, top)?,
+                    Row::Switch(setting, title) => {
+                        self.switch_row(setting, title, top)?;
+                        if setting == SettingSwitch::ZipSingleFile {
+                            label(
+                                scene,
+                                self.target(true),
+                                &tr!(language, "关闭后，iPhone 可能更改文件名"),
+                                Rect::new(PAD + 16., top + 36., INNER - 32., 20.),
+                                Font::Regular,
+                                12.,
+                                THEME.muted,
+                            )?;
+                        } else if setting == SettingSwitch::FileShortcut {
+                            self.file_shortcut(top + ROW_HEIGHT)?;
+                        }
+                    }
                     Row::Choices(kind, title) => {
                         self.choice_row(kind, section, title, top, row_height)?
                     }
@@ -307,7 +324,91 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn file_shortcut(&mut self, y: f32) -> Result<()> {
+        let scene = self.scene;
+        let language = self.language;
+        if self.state.shortcut_setup {
+            crate::shortcut::draw_qr(scene, self.target(true), PAD + 10., y)?;
+            let x = PAD + 140.;
+            for (line, source) in crate::shortcut::ADD_STEPS.into_iter().enumerate() {
+                label(
+                    scene,
+                    self.target(true),
+                    &tr!(language, source),
+                    Rect::new(x, y + 10. + line as f32 * 21., INNER - 150., 20.),
+                    if line == 0 {
+                        Font::Semibold
+                    } else {
+                        Font::Regular
+                    },
+                    12.,
+                    if line == 0 { THEME.ink } else { THEME.muted },
+                )?;
+            }
+            for (i, (action, source, style)) in [
+                (
+                    SettingsAction::ConfirmFileShortcut,
+                    "已添加",
+                    ButtonStyle::Primary,
+                ),
+                (
+                    SettingsAction::CancelFileShortcut,
+                    "取消",
+                    ButtonStyle::Neutral,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let text = tr!(language, source);
+                let button = Button::text(
+                    scene,
+                    Rect::new(x + i as f32 * 94., y + 80., 86., 32.),
+                    style,
+                    &text,
+                    &THEME,
+                )?;
+                self.add_button(button, text.into_owned(), action, true, ControlRole::Button)?;
+            }
+        } else {
+            label(
+                scene,
+                self.target(true),
+                &tr!(language, "请在 iPhone 上添加「CopiaGo收文件」"),
+                Rect::new(PAD + 16., y, INNER - 146., 27.),
+                Font::Regular,
+                12.,
+                THEME.muted,
+            )?;
+            let text = tr!(language, "重新添加快捷指令");
+            let button = Button::text(
+                scene,
+                Rect::new(PAD + INNER - 128., y, 112., 28.),
+                ButtonStyle::Tinted,
+                &text,
+                &THEME,
+            )?;
+            self.add_button(
+                button,
+                text.into_owned(),
+                SettingsAction::ShowFileShortcut,
+                true,
+                ControlRole::Button,
+            )?;
+        }
+        Ok(())
+    }
+
     fn row_height(&self, row: &Row) -> Result<f32> {
+        if let Row::Switch(setting, _) = row {
+            return Ok(ROW_HEIGHT
+                + match setting {
+                    SettingSwitch::ZipSingleFile => 21.,
+                    SettingSwitch::FileShortcut if self.state.shortcut_setup => 130.,
+                    SettingSwitch::FileShortcut => 38.,
+                    _ => 0.,
+                });
+        }
         let Row::Choices(kind, title) = row else {
             return Ok(ROW_HEIGHT);
         };

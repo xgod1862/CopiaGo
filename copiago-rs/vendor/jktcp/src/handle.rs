@@ -53,6 +53,11 @@ use crate::adapter::{
 use crate::time::timeout;
 
 enum HandleMessage {
+    ListenOnce {
+        ready: oneshot::Sender<u16>,
+        accepted: oneshot::Sender<ConnectResult>,
+        acknowledged: tokio::sync::watch::Sender<u64>,
+    },
     /// Returns the host port
     ConnectToPort {
         target: u16,
@@ -128,7 +133,7 @@ async fn deliver_connects(
             continue;
         }
         match adapter.get_status(hp) {
-            Ok(ConnectionStatus::WaitingForSyn) => {}
+            Ok(ConnectionStatus::WaitingForSyn | ConnectionStatus::Listening) => {}
             Ok(ConnectionStatus::Connected) => {
                 if let Some(res) = pending_connects.remove(&hp) {
                     let (ptx, prx) = mpsc::unbounded_channel();
@@ -230,6 +235,13 @@ impl AdapterHandle {
                     msg = rx.recv() => {
                         match msg {
                             Some(m) => match m {
+                                HandleMessage::ListenOnce { ready, accepted, acknowledged } => {
+                                    if !ready.is_closed() {
+                                        let port = adapter.listen_once(acknowledged);
+                                        pending_connects.insert(port, accepted);
+                                        let _ = ready.send(port);
+                                    }
+                                }
                                 HandleMessage::ConnectToPort { target, receipt, res } => {
                                     if !res.is_closed() {
                                         match adapter.start_connect(target).await {
@@ -411,6 +423,20 @@ impl AdapterHandle {
         }
     }
 
+    /// Reserve a one-shot HTTP request stream inside this tunnel. This never
+    /// binds an OS socket. Dropping the waiter cancels the reservation.
+    pub async fn listen_once(&self) -> std::io::Result<IncomingStream> {
+        let (ready, port) = oneshot::channel();
+        let (accepted, result) = oneshot::channel();
+        let (acknowledged, progress) = tokio::sync::watch::channel(0);
+        self.sender.send(HandleMessage::ListenOnce { ready, accepted, acknowledged })
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        Ok(IncomingStream {
+            port: port.await.map_err(|_| std::io::ErrorKind::BrokenPipe)?,
+            result, progress, sender: self.sender.clone(),
+        })
+    }
+
     /// Opens a stream without collecting a per-stream diagnostic receipt.
     pub async fn connect(&mut self, port: u16) -> Result<StreamHandle, std::io::Error> {
         self.connect_inner(port, None).await
@@ -512,6 +538,30 @@ impl AdapterHandle {
 ///
 /// Dropping this handle automatically sends a `Close` message to the background
 /// task, which sends a TCP FIN and cleans up connection state.
+pub struct IncomingStream {
+    port: u16,
+    result: oneshot::Receiver<ConnectResult>,
+    progress: tokio::sync::watch::Receiver<u64>,
+    sender: mpsc::UnboundedSender<HandleMessage>,
+}
+
+impl IncomingStream {
+    pub fn port(&self) -> u16 { self.port }
+
+    /// The progress channel reports cumulative TCP payload bytes acknowledged
+    /// on this exact stream, including any response headers. Input is capped at 16 KiB.
+    pub async fn accept(self) -> std::io::Result<(StreamHandle, tokio::sync::watch::Receiver<u64>)> {
+        let (host_port, rx) = self.result.await.map_err(|_| std::io::ErrorKind::BrokenPipe)??;
+        Ok((StreamHandle {
+            host_port,
+            recv_channel: Mutex::new(rx),
+            send_channel: self.sender,
+            read_buffer: Vec::new(),
+            pending_writes: FuturesUnordered::new(),
+        }, self.progress))
+    }
+}
+
 #[derive(Debug)]
 pub struct StreamHandle {
     host_port: u16,

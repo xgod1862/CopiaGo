@@ -20,12 +20,15 @@ const LABELS: TrayMenuLabels<'static> = TrayMenuLabels {
 #[derive(Default)]
 struct Shell {
     unavailable: bool,
+    retained: bool,
+    reject_version: bool,
     notices: Vec<Notice>,
 }
 
 struct Notice {
     message: NOTIFY_ICON_MESSAGE,
     flags: u32,
+    callback: u32,
     icon_size: Option<(i32, i32)>,
     version: u32,
     tip: [u16; 128],
@@ -44,11 +47,17 @@ pub(super) fn mock_notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) 
         shell.notices.push(Notice {
             message,
             flags: data.uFlags,
+            callback: data.uCallbackMessage,
             icon_size: (!data.hIcon.is_null()).then(|| icon_dimensions(data.hIcon)),
             version,
             tip: data.szTip,
         });
-        Some(!shell.unavailable)
+        Some(match message {
+            _ if shell.unavailable => false,
+            NIM_ADD => !shell.retained,
+            NIM_SETVERSION => !shell.reject_version,
+            _ => true,
+        })
     })
 }
 
@@ -112,6 +121,11 @@ impl HostWindow {
         let tray = Tray::new(&instance, self.0, ACTION_MESSAGE, LABELS).unwrap();
         (instance, tray)
     }
+
+    fn action(&self) -> Option<TrayAction> {
+        take_message(self.0, ACTION_MESSAGE, ACTION_MESSAGE)
+            .and_then(|message| TrayAction::from_wparam(message.wParam))
+    }
 }
 
 impl Drop for HostWindow {
@@ -133,12 +147,14 @@ fn taskbar_created_restores_current_appearance_after_failed_attempts() {
 
     Mock::change(|shell| shell.unavailable = true);
     taskbar_created(&tray);
-    assert!(tray.state.callbacks.get().is_none());
     assert_eq!(tray.state.retries.get(), 10);
     send_timer(&tray, RETRY_TIMER);
     assert_eq!(tray.state.retries.get(), 9);
     let failed = Mock::notices();
-    assert_eq!(operations(failed), [NIM_ADD, NIM_MODIFY, NIM_ADD]);
+    assert_eq!(
+        operations(failed),
+        [NIM_ADD, NIM_MODIFY, NIM_ADD, NIM_MODIFY]
+    );
 
     Mock::change(|shell| shell.unavailable = false);
     send_timer(&tray, RETRY_TIMER);
@@ -158,6 +174,98 @@ fn taskbar_created_restores_current_appearance_after_failed_attempts() {
     assert!(restored[0].icon_size.is_some());
     assert_eq!(restored[1].message, NIM_SETVERSION);
     assert_eq!(restored[1].version, NOTIFYICON_VERSION_4);
+}
+
+#[test]
+fn retained_icon_recovers_clicks_when_only_modify_succeeds_on_retry() {
+    let _mock = Mock::install(Shell::default());
+    let host = HostWindow::new();
+    let (_instance, tray) = host.isolated_tray();
+    Mock::change(|shell| shell.unavailable = true);
+    taskbar_created(&tray);
+    Mock::notices();
+    tray.set_tooltip("private tooltip");
+    assert!(Mock::notices().is_empty());
+
+    // Explorer still owns this icon, so every duplicate ADD will fail.
+    Mock::change(|shell| {
+        shell.unavailable = false;
+        shell.retained = true;
+        // Failure to renegotiate must not downgrade an existing v4 icon.
+        shell.reject_version = true;
+    });
+    send_timer(&tray, RETRY_TIMER);
+    send_select(&tray, ICON_ID, NIN_SELECT);
+    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+    assert_eq!(host.action(), None);
+    let restored = Mock::notices();
+    assert_eq!(restored.len(), 3);
+    assert_eq!(
+        restored[1].flags,
+        NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
+    );
+    assert_eq!(restored[1].tip, fit_utf16("private tooltip"));
+    assert_eq!(restored[1].callback, WM_CALLBACK);
+    assert_eq!(operations(restored), [NIM_ADD, NIM_MODIFY, NIM_SETVERSION]);
+    send_timer(&tray, RETRY_TIMER);
+    assert!(Mock::notices().is_empty());
+}
+
+#[test]
+fn retained_icon_accepts_valid_clicks_during_and_after_bounded_retries() {
+    let _mock = Mock::install(Shell::default());
+    let host = HostWindow::new();
+    let (_instance, tray) = host.isolated_tray();
+    Mock::change(|shell| shell.unavailable = true);
+    taskbar_created(&tray);
+    send_select(&tray, ICON_ID + 1, NIN_SELECT);
+    send_select(&tray, ICON_ID, WM_LBUTTONUP);
+    assert_eq!(host.action(), None);
+    send_select(&tray, ICON_ID, NIN_KEYSELECT);
+    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+    Mock::notices();
+    for _ in 0..10 {
+        send_timer(&tray, RETRY_TIMER);
+    }
+    assert_eq!(
+        operations(Mock::notices()),
+        [NIM_ADD, NIM_MODIFY].repeat(10)
+    );
+    send_timer(&tray, RETRY_TIMER);
+    assert!(Mock::notices().is_empty());
+    send_select(&tray, ICON_ID, NIN_SELECT);
+    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+
+    // A new icon may use a different callback protocol after Explorer restarts.
+    Mock::change(|shell| {
+        shell.unavailable = false;
+        shell.reject_version = true;
+    });
+    taskbar_created(&tray);
+    send_select(&tray, ICON_ID, NIN_SELECT);
+    assert_eq!(host.action(), None);
+    // SAFETY: A legacy callback uses the icon ID in wParam on this test window.
+    unsafe {
+        SendMessageW(
+            tray.hwnd(),
+            WM_CALLBACK,
+            ICON_ID as WPARAM,
+            WM_LBUTTONUP as LPARAM,
+        )
+    };
+    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+}
+
+fn send_select(tray: &Tray, icon: u32, input: u32) {
+    // SAFETY: Only the test window receives this packed version 4 callback.
+    unsafe {
+        SendMessageW(
+            tray.hwnd(),
+            WM_CALLBACK,
+            0,
+            ((icon << 16) | input) as LPARAM,
+        )
+    };
 }
 
 fn operations(notices: Vec<Notice>) -> Vec<NOTIFY_ICON_MESSAGE> {

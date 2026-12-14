@@ -298,6 +298,7 @@ dependencies = [
 name = "copiago-win"
 version = "1.3.7"
 dependencies = [
+ "copiago-core",
  "serde_json",
  "sha2",
  "windows",

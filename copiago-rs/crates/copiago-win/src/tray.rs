@@ -6,6 +6,7 @@ use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use copiago_core::diagnostic;
 use windows_sys::Win32::{
     Foundation::{
         GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
@@ -155,7 +156,7 @@ impl Tray {
         if dpi != 0 {
             state.dpi.set(dpi);
         }
-        state.restore(window);
+        state.restore(window, "startup");
         if !instance.isolated() && set_timer(window, PROMOTION_TIMER) {
             state.promotion_attempts.set(MAX_RETRIES);
         }
@@ -229,7 +230,7 @@ impl Drop for Tray {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CallbackFormat {
     Legacy,
     Version4,
@@ -253,8 +254,11 @@ struct State {
 }
 
 impl State {
-    fn add_icon(&self, window: HWND) -> bool {
+    fn register_icon(&self, window: HWND, reason: &'static str, retry: u8) -> bool {
         let Ok(icon) = Icon::load(self.icon.get(), self.dpi.get()) else {
+            diagnostic::event(format_args!(
+                "event=tray_register reason={reason} retry={retry} result=icon_load_failed"
+            ));
             return false;
         };
         let mut data = icon_data(window);
@@ -263,26 +267,40 @@ impl State {
         data.hIcon = icon.0;
         data.szTip = self.tooltip.get();
 
-        // A DPI change can also broadcast TaskbarCreated while retaining the icon.
-        let had_icon = self.callbacks.take().is_some();
-        if !(shell_notify(NIM_ADD, &data) || (had_icon && shell_notify(NIM_MODIFY, &data))) {
+        // Explorer can keep the icon across TaskbarCreated or a transient Shell failure.
+        // Keep decoding its callbacks until we successfully replace or delete it.
+        let added = shell_notify(NIM_ADD, &data);
+        if !added && !shell_notify(NIM_MODIFY, &data) {
+            diagnostic::event(format_args!(
+                "event=tray_register reason={reason} retry={retry} result=failed callbacks={}",
+                self.callbacks.get().is_some()
+            ));
             return false;
         }
         let mut version = icon_data(window);
         version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        let format = if shell_notify(NIM_SETVERSION, &version) {
+        let version_set = shell_notify(NIM_SETVERSION, &version);
+        // MODIFY leaves the existing protocol in place if SETVERSION fails.
+        let format = if version_set {
             CallbackFormat::Version4
-        } else {
+        } else if added {
             CallbackFormat::Legacy
+        } else {
+            self.callbacks.get().unwrap_or(CallbackFormat::Legacy)
         };
         self.callbacks.set(Some(format));
+        let result = if added { "added" } else { "modified" };
+        diagnostic::event(format_args!(
+            "event=tray_register reason={reason} retry={retry} result={result} format={format:?} version_set={version_set}"
+        ));
         self.relocate(window);
         true
     }
 
     fn delete_icon(&self, window: HWND) {
-        self.callbacks.set(None);
-        shell_notify(NIM_DELETE, &icon_data(window));
+        if shell_notify(NIM_DELETE, &icon_data(window)) {
+            self.callbacks.set(None);
+        }
     }
 
     fn modify_icon(&self, window: HWND) {
@@ -297,25 +315,39 @@ impl State {
     }
 
     fn modify(&self, window: HWND, data: &NOTIFYICONDATAW) {
-        if self.callbacks.get().is_some() && !shell_notify(NIM_MODIFY, data) {
-            self.restore(window);
+        // A pending full registration will publish the latest icon and tooltip.
+        // Frequent status changes must not restart the retry budget.
+        if self.retries.get() == 0
+            && self.callbacks.get().is_some()
+            && !shell_notify(NIM_MODIFY, data)
+        {
+            self.restore(window, "modify_failed");
         }
     }
 
-    fn restore(&self, window: HWND) {
+    fn restore(&self, window: HWND, reason: &'static str) {
         stop_timer(window, RETRY_TIMER);
         self.retries.set(0);
-        if !self.add_icon(window) && set_timer(window, RETRY_TIMER) {
+        if self.register_icon(window, reason, 0) {
+            return;
+        }
+        if set_timer(window, RETRY_TIMER) {
             self.retries.set(MAX_RETRIES);
+        } else {
+            diagnostic::event(format_args!("event=tray_retry_stopped reason=timer_failed"));
         }
     }
 
     fn retry(&self, window: HWND) {
         let remaining = self.retries.get();
         if remaining != 0 {
-            if self.add_icon(window) || remaining == 1 {
+            let restored = self.register_icon(window, "retry", MAX_RETRIES - remaining + 1);
+            if restored || remaining == 1 {
                 self.retries.set(0);
                 stop_timer(window, RETRY_TIMER);
+                if !restored {
+                    diagnostic::event(format_args!("event=tray_retry_stopped reason=exhausted"));
+                }
             } else {
                 self.retries.set(remaining - 1);
             }
@@ -334,7 +366,7 @@ impl State {
                 stop_timer(window, PROMOTION_TIMER);
                 if result == Promotion::Promoted {
                     self.delete_icon(window);
-                    self.restore(window);
+                    self.restore(window, "promotion");
                 }
             }
         }
@@ -362,33 +394,51 @@ impl State {
     }
 
     fn post_action(&self, action: TrayAction) {
+        diagnostic::event(format_args!("event=tray_action action={action:?}"));
         post(self.receiver, self.action_message, action as WPARAM);
     }
 
     fn callback(&self, window: HWND, wparam: WPARAM, lparam: LPARAM) {
-        let Some(format) = self.callbacks.get() else {
-            return;
-        };
-        let input = match format {
-            CallbackFormat::Version4 if (lparam as u32 >> 16) & 0xffff == ICON_ID => {
-                lparam as u16 as u32
+        let input = lparam as u16 as u32;
+        let expected = self.callbacks.get();
+        let Some(format) = expected.filter(|format| match format {
+            CallbackFormat::Version4 => (lparam as u32 >> 16) == ICON_ID,
+            CallbackFormat::Legacy => wparam == ICON_ID as usize && lparam as u32 == input,
+        }) else {
+            // Do not log pointer motion, coordinates, or the raw callback payload.
+            if matches!(
+                input,
+                NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU | WM_LBUTTONUP | WM_RBUTTONUP
+            ) {
+                diagnostic::event(format_args!(
+                    "event=tray_input_ignored expected={expected:?} input={input}"
+                ));
             }
-            CallbackFormat::Legacy if wparam == ICON_ID as usize => lparam as u32,
-            _ => return,
+            return;
         };
         match (format, input) {
             (CallbackFormat::Version4, NIN_SELECT | NIN_KEYSELECT)
             | (CallbackFormat::Legacy, WM_LBUTTONUP) => {
+                let kind = if input == NIN_KEYSELECT {
+                    "keyboard"
+                } else {
+                    "select"
+                };
+                diagnostic::event(format_args!(
+                    "event=tray_input kind={kind} format={format:?}"
+                ));
                 post(window, WM_RELOCATE, 0);
                 self.post_action(TrayAction::OpenHistory);
             }
-            (CallbackFormat::Version4, WM_CONTEXTMENU) => {
-                if let Some(point) = context_point(window, wparam) {
-                    self.show_menu(window, point);
-                }
-            }
-            (CallbackFormat::Legacy, WM_RBUTTONUP) => {
-                if let Some(point) = cursor_point() {
+            (CallbackFormat::Version4, WM_CONTEXTMENU) | (CallbackFormat::Legacy, WM_RBUTTONUP) => {
+                diagnostic::event(format_args!(
+                    "event=tray_input kind=context format={format:?}"
+                ));
+                let point = match format {
+                    CallbackFormat::Version4 => context_point(window, wparam),
+                    CallbackFormat::Legacy => cursor_point(),
+                };
+                if let Some(point) = point {
                     self.show_menu(window, point);
                 }
             }
@@ -479,7 +529,7 @@ unsafe extern "system" fn window_proc(
         }
         match message {
             WM_CALLBACK => state.callback(window, wparam, lparam),
-            WM_RESTORE => state.restore(window),
+            WM_RESTORE => state.restore(window, "taskbar_created"),
             WM_TIMER if wparam == RETRY_TIMER => state.retry(window),
             WM_TIMER if wparam == PROMOTION_TIMER => state.promote(window),
             WM_DPICHANGED => {
@@ -579,7 +629,13 @@ fn stop_timer(window: HWND, id: usize) {
 
 fn post(window: HWND, message: u32, wparam: WPARAM) {
     // SAFETY: Only opaque identifiers and value data are passed.
-    unsafe { PostMessageW(window, message, wparam, 0) };
+    if unsafe { PostMessageW(window, message, wparam, 0) } == 0 {
+        // SAFETY: Read this thread's error immediately after the failed post.
+        let code = unsafe { GetLastError() };
+        diagnostic::event(format_args!(
+            "event=tray_post_failed message={message} code={code}"
+        ));
+    }
 }
 
 fn fit_utf16<const N: usize>(text: &str) -> [u16; N] {

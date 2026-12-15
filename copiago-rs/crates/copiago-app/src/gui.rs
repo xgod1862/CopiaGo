@@ -150,7 +150,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
     host.publish();
     diagnostic::event(format_args!("event=ready paired={paired}"));
     if !minimized || !paired {
-        host.show(Screen::History, Instant::now());
+        host.show(Screen::History, Instant::now(), "startup");
     }
 
     let result = host.message_loop(&window, launch.instance.activation_handle());
@@ -239,7 +239,7 @@ impl Host<'_> {
             }
 
             match window::next_message(Some(activation), self.deadline())? {
-                DesktopMessage::Activate => self.show(Screen::History, Instant::now()),
+                DesktopMessage::Activate => self.show(Screen::History, Instant::now(), "instance"),
                 DesktopMessage::Quit => break,
                 DesktopMessage::Timeout => {}
                 DesktopMessage::Native(message) => {
@@ -272,8 +272,8 @@ impl Host<'_> {
 
     fn tray_action(&mut self, action: TrayAction, now: Instant) {
         match action {
-            TrayAction::OpenHistory => self.show(Screen::History, now),
-            TrayAction::OpenSettings => self.show(Screen::Settings, now),
+            TrayAction::OpenHistory => self.show(Screen::History, now, "tray"),
+            TrayAction::OpenSettings => self.show(Screen::Settings, now, "tray"),
             TrayAction::UseLatest => {
                 self.use_latest();
                 self.redraw(now);
@@ -282,7 +282,7 @@ impl Host<'_> {
         }
     }
 
-    fn show(&mut self, screen: Screen, now: Instant) {
+    fn show(&mut self, screen: Screen, now: Instant, source: &'static str) {
         let screen = if screen == Screen::History && self.settings.connection().show_guide() {
             Screen::Guide
         } else {
@@ -330,7 +330,9 @@ impl Host<'_> {
                 Screen::Settings => "settings",
                 Screen::Guide => "pairing",
             };
-            diagnostic::event(format_args!("event=popup_shown page={page}"));
+            diagnostic::event(format_args!(
+                "event=popup_shown page={page} source={source}"
+            ));
         }
     }
 
@@ -492,7 +494,7 @@ impl Host<'_> {
         match event {
             Some(UpdateEvent::DialogClosed) => {
                 // The dialog took focus and dismissed the popup; bring the card back.
-                self.show(Screen::Settings, now);
+                self.show(Screen::Settings, now, "update_dialog");
                 return;
             }
             Some(UpdateEvent::Finished(notice)) if !self.popup.visible() => {

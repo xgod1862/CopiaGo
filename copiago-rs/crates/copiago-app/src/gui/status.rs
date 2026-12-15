@@ -322,7 +322,7 @@ impl Host<'_> {
         self.set_status(message, tone);
         self.settings.set_connection(connection);
         if show_guide {
-            self.show(Screen::Guide, now);
+            self.show(Screen::Guide, now, "connection");
         }
     }
 

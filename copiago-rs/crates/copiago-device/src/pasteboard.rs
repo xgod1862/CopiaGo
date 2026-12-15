@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use copiago_core::{
-    clip::{Clip, FileOffer, PasteboardChange},
+    clip::{Clip, FileDelivery, FileOffer, MAX_OUTBOUND_BYTES, PasteboardChange},
     files::ReceivedFile,
     i18n::{Language, Message},
 };
@@ -54,6 +54,10 @@ pub enum PasteboardError {
     RequestTimeout,
     MetadataUnresponsive,
     UnsupportedPush,
+    FileSuperseded,
+    FileVerificationFailed,
+    ShortcutUnavailable,
+    ShortcutRejected,
     Disconnected,
     PushBusy,
 }
@@ -67,7 +71,11 @@ impl fmt::Display for PasteboardError {
             Self::RequestFailed => "pasteboard request failed",
             Self::RequestTimeout => "pasteboard request timed out",
             Self::MetadataUnresponsive => "device tunnel stopped responding to pasteboard polls",
-            Self::UnsupportedPush => "pasteboard push requires text or a prepared PNG",
+            Self::UnsupportedPush => "unsupported pasteboard push",
+            Self::FileSuperseded => "file_superseded",
+            Self::FileVerificationFailed => "file_verification_failed",
+            Self::ShortcutUnavailable => "shortcut_unavailable",
+            Self::ShortcutRejected => "shortcut_rejected",
             Self::Disconnected => "iPhone is not connected",
             Self::PushBusy => "the waiting pasteboard pushes exceed the queue's memory budget",
         };
@@ -104,6 +112,12 @@ trait PasteboardBackend {
         uti: &str,
     ) -> Result<Vec<u8>, PasteboardError>;
     async fn set(&mut self, item: SetItem) -> Result<Option<PasteboardChange>, PasteboardError>;
+    async fn upload(
+        &mut self,
+        file: crate::Upload,
+        id: u64,
+        progress: &mut dyn FnMut(crate::UploadProgress),
+    ) -> Result<(), crate::UploadError>;
     async fn fetch_file(
         &mut self,
         offer: FileOffer,
@@ -113,6 +127,12 @@ trait PasteboardBackend {
 
 #[derive(PartialEq, Eq)]
 enum SetItem {
+    File {
+        bytes: Vec<u8>,
+        delivery: FileDelivery,
+        digest: [u8; 32],
+        id: u64,
+    },
     Text(String),
     Png(Vec<u8>),
 }
@@ -144,7 +164,7 @@ impl PasteboardState {
         backend: &mut impl PasteboardBackend,
         clip: Clip,
     ) -> Result<(), PasteboardError> {
-        let item = self.begin_push(clip)?;
+        let item = self.begin_push(clip, None)?;
         let change = set_with_timeout(backend, item).await?;
         self.finish_push(change);
         Ok(())
@@ -152,9 +172,19 @@ impl PasteboardState {
 
     /// Validates a push and records its fingerprint before the SET starts, so a pull
     /// that reads the item back while the SET is still in flight counts as an echo.
-    fn begin_push(&mut self, clip: Clip) -> Result<SetItem, PasteboardError> {
+    fn begin_push(&mut self, clip: Clip, id: Option<u64>) -> Result<SetItem, PasteboardError> {
         let fingerprint = clip.fingerprint();
         let item = match clip {
+            Clip::OutboundFile { bytes, delivery }
+                if !bytes.is_empty() && bytes.len() <= MAX_OUTBOUND_BYTES =>
+            {
+                return Ok(SetItem::File {
+                    bytes,
+                    delivery,
+                    digest: fingerprint,
+                    id: id.unwrap_or_default(),
+                });
+            }
             Clip::Text(text) => SetItem::Text(text),
             Clip::Image { bytes, uti } if uti == PNG_UTI && !bytes.is_empty() => {
                 SetItem::Png(bytes)
@@ -277,15 +307,18 @@ async fn watch_updates(
         return Ok(None);
     }
 
-    // Three lanes that never wait for one another: reading the phone (polls and
+    // Four lanes that never wait for one another: reading the phone (polls and
     // change notifications, in order), writing to it (pushes, in order), and file
-    // downloads. Before, one slow image read or a large file held up every push.
+    // downloads and uploads. Before, one slow image read or a large file held up every push.
     // A lane's backend is `None` while its request runs and comes back with the result.
     let mut reader = Some(backend.fork());
     let mut writer = Some(backend.fork());
     let mut downloader = Some(backend.fork());
     let mut reading = pin!(OptionFuture::default());
     let mut writing = pin!(OptionFuture::default());
+    let mut uploading = pin!(OptionFuture::default());
+    let mut upload_active = false;
+    let (upload_tx, mut uploads) = mpsc::unbounded_channel();
     let mut fetching = pin!(OptionFuture::default());
     let (progress_sender, mut progress) = mpsc::unbounded_channel();
     // A command taken from the queue whose lane is busy. No more are taken until it
@@ -300,12 +333,23 @@ async fn watch_updates(
     let mut read_started_at_write = writes;
     let mut poll_started_at_write = writes;
 
+    let mut writing_file = false;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     let mut retry = None;
     let mut failures = 0;
     loop {
         tokio::select! {
             command = next_command(), if deferred.is_none() => match command {
+                Some(DeviceCommand::Upload(file, id)) => {
+                    if upload_active {
+                        if emit(DeviceEvent::UploadResult(id, Err(crate::UploadError::Busy))).is_break() {
+                            return Ok(None);
+                        }
+                    } else {
+                        upload_active = true;
+                        uploading.set(Some(upload_lane(backend.fork(), file, id, upload_tx.clone())).into());
+                    }
+                }
                 Some(command @ (DeviceCommand::Push(..) | DeviceCommand::FetchOffer(..))) => {
                     deferred = Some(command);
                 }
@@ -315,13 +359,31 @@ async fn watch_updates(
             Some((lane, id, result)) = writing.as_mut(), if writer.is_none() => {
                 writing.set(None.into());
                 writer = Some(lane);
+                writing_file=false;
                 let result: Result<Option<PasteboardChange>, PasteboardError> = result;
                 // A timed-out SET may still have reached the phone.
-                if matches!(result, Ok(_) | Err(PasteboardError::RequestTimeout)) {
+                if matches!(result, Ok(_) | Err(PasteboardError::RequestTimeout | PasteboardError::ShortcutRejected | PasteboardError::FileSuperseded | PasteboardError::FileVerificationFailed)) {
                     writes += 1;
                 }
                 let result = result.map(|change| state.finish_push(change));
                 if emit(DeviceEvent::PushResult(id, result)).is_break() {
+                    return Ok(None);
+                }
+            }
+            Some((id, result)) = uploading.as_mut(), if upload_active => {
+                uploading.set(None.into());
+                upload_active = false;
+                while let Ok((id, report)) = uploads.try_recv() {
+                    if emit(DeviceEvent::UploadProgress(id, report)).is_break() {
+                        return Ok(None);
+                    }
+                }
+                if emit(DeviceEvent::UploadResult(id, result)).is_break() {
+                    return Ok(None);
+                }
+            }
+            Some((id, report)) = uploads.recv() => {
+                if emit(DeviceEvent::UploadProgress(id, report)).is_break() {
                     return Ok(None);
                 }
             }
@@ -430,7 +492,10 @@ async fn watch_updates(
                 poll_started_at_write = writes;
                 reading.set(Some(read_lane(lane, ReadJob::Poll, &language)).into());
             }
-            _ = changed.notified(), if retry.is_none() && reader.is_some() => {
+            // File SET also verifies the pasteboard change ID. Defer classification
+            // of its notification until that ID is known, otherwise our ZIP looks
+            // like an unsupported phone copy. Notify retains a pending change.
+            _ = changed.notified(), if !writing_file && retry.is_none() && reader.is_some() => {
                 let lane = reader.take().unwrap();
                 let job = ReadJob::Changed(state.last_change.clone());
                 read_started_at_write = writes;
@@ -443,18 +508,20 @@ async fn watch_updates(
         }
 
         match deferred.take() {
-            Some(DeviceCommand::Push(clip, id)) if writer.is_some() => match state.begin_push(clip)
-            {
-                Ok(item) => {
-                    let lane = writer.take().unwrap();
-                    writing.set(Some(write_lane(lane, item, id)).into());
-                }
-                Err(error) => {
-                    if emit(DeviceEvent::PushResult(id, Err(error))).is_break() {
-                        return Ok(None);
+            Some(DeviceCommand::Push(clip, id)) if writer.is_some() => {
+                match state.begin_push(clip, id) {
+                    Ok(item) => {
+                        writing_file = matches!(item, SetItem::File { .. });
+                        let lane = writer.take().unwrap();
+                        writing.set(Some(write_lane(lane, item, id)).into());
+                    }
+                    Err(error) => {
+                        if emit(DeviceEvent::PushResult(id, Err(error))).is_break() {
+                            return Ok(None);
+                        }
                     }
                 }
-            },
+            }
             Some(DeviceCommand::FetchOffer(offer, id)) if downloader.is_some() => {
                 let lane = downloader.take().unwrap();
                 fetching.set(Some(fetch_lane(lane, offer, id, progress_sender.clone())).into());
@@ -517,8 +584,29 @@ async fn write_lane<B: PasteboardBackend>(
     Option<u64>,
     Result<Option<PasteboardChange>, PasteboardError>,
 ) {
+    let file = matches!(item, SetItem::File { .. });
     let result = set_with_timeout(&mut lane, item).await;
+    if file && matches!(result, Err(PasteboardError::RequestTimeout)) {
+        copiago_core::diagnostic::event(format_args!(
+            "event=file_push id={} result=timeout",
+            id.unwrap_or_default()
+        ));
+    }
     (lane, id, result)
+}
+
+async fn upload_lane(
+    mut lane: impl PasteboardBackend,
+    file: crate::Upload,
+    id: u64,
+    progress: mpsc::UnboundedSender<(u64, crate::UploadProgress)>,
+) -> (u64, Result<(), crate::UploadError>) {
+    let result = lane
+        .upload(file, id, &mut |report| {
+            let _ = progress.send((id, report));
+        })
+        .await;
+    (id, result)
 }
 
 async fn fetch_lane<B: PasteboardBackend>(

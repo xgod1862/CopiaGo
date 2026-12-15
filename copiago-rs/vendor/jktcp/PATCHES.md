@@ -2,6 +2,11 @@
 
 Unmodified crates.io `jktcp` 0.1.8 (MIT, Jackson Coxson) except:
 
+- `AdapterHandle::listen_once` reserves one passive TCP stream inside the tunnel.
+  It admits the configured peer only, limits inbound data to 16 KiB and exposes
+  cumulative per-stream payload ACKs. Abandoned accept results release their
+  underlying connection. No OS listening socket is created.
+
 - `Adapter::set_advertised_mss` makes `send_syn` advertise an MSS in addition to window
   scaling. Upstream sends no MSS option, so the iPhone falls back to the IPv6 default of
   1220 bytes whatever the tunnel MTU. The default (`None`) keeps upstream's SYN.

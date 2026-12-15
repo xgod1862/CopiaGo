@@ -1,5 +1,5 @@
 //! History popup driven by synthetic previews. No database, clipboard or phone.
-//! Usage: history_page [phone|pc|offer|transfer|progress|retry|off|many] [left] [top] [--timed|--probe]
+//! Usage: history_page [phone|pc|files|offer|transfer|progress|retry|off|many] [left] [top] [--timed|--probe]
 
 #[cfg(not(windows))]
 fn main() {
@@ -28,8 +28,9 @@ mod example {
         components::{ProgressState, Status},
         composition::{CompositionThread, POPUP_SETTINGS_CHANGED, PopupHost, PopupScene},
         history::{
-            HistoryAction, HistoryLayout, HistoryList, HistoryOffer, HistoryPage, HistoryStatus,
-            HistoryTarget, HistoryView, StatusTone, ThumbnailPixels, ThumbnailRequest,
+            FileHint, FileHintAction, HistoryAction, HistoryLayout, HistoryList, HistoryOffer,
+            HistoryPage, HistoryStatus, HistoryTarget, HistoryView, StatusTone, ThumbnailPixels,
+            ThumbnailRequest,
         },
     };
     use copiago_win::image::decode_scaled;
@@ -117,11 +118,23 @@ mod example {
             ),
             entry(2, old, "09:19", "text", t("跨年保留的示例条目", "An item kept from last year").as_bytes()),
         ];
-        let pc = vec![
+        let mut pc = vec![
             entry(12, today, "15:04", "text", b"Release checklist: verify the portable build, inspect the release notes, and update the sample"),
             entry(11, date(1), "17:42", "image", PREVIEW),
             entry(10, date(7), "16:56", "text", t("从电脑复制的项目备注", "Project notes copied on the PC").as_bytes()),
         ];
+        if sample == "files" {
+            pc.insert(
+                0,
+                entry(
+                    13,
+                    today,
+                    "15:05",
+                    "pc_files",
+                    t("行程单.pdf", "Itinerary.pdf").as_bytes(),
+                ),
+            );
+        }
         let mut page = HistoryPage::new(language());
         page.set_status(HistoryStatus {
             connection: Status::Connected,
@@ -158,7 +171,7 @@ mod example {
         };
         page.set_entries(snapshot(&lists[0]), snapshot(&lists[1]));
         match sample {
-            "pc" => {
+            "pc" | "files" => {
                 page.activate(HistoryTarget::Tab(Source::Pc), Instant::now());
             }
             "offer" => {
@@ -289,7 +302,18 @@ mod example {
             let index = |source| usize::from(source == Source::Pc);
             match action {
                 HistoryAction::Copy(id) => self.page.copied(id),
-                HistoryAction::Send(id) => self.page.sent(id),
+                HistoryAction::Send(id) => {
+                    self.page.sent(id);
+                    self.page.show_file_hint(id, FileHint::Paste);
+                }
+                HistoryAction::FileHint(action) => {
+                    let row = self.page.selected().unwrap();
+                    match action {
+                        FileHintAction::Setup => self.page.show_file_hint(row, FileHint::Setup),
+                        FileHintAction::Enable => self.page.show_file_hint(row, FileHint::Enabled),
+                        _ => self.page.clear_file_hint(),
+                    }
+                }
                 HistoryAction::Delete(id) => {
                     self.lists[index(id.source)]
                         .entries
@@ -375,11 +399,20 @@ mod example {
                         }),
                         _ => None,
                     };
+                    if msg.message == WM_MOUSEMOVE && self.pressed.is_none() && self.page.hover(hit)
+                    {
+                        self.refresh(scene, now)?;
+                    }
                     if let Some(target) = target {
                         self.activate(scene, target, now)?;
                     }
                 }
-                WM_MOUSELEAVE => self.hovered = None,
+                WM_MOUSELEAVE => {
+                    self.hovered = None;
+                    if self.page.hover(None) {
+                        self.refresh(scene, now)?;
+                    }
+                }
                 WM_KEYDOWN => {
                     let key = msg.wParam.0 as u16;
                     let target = match key {
@@ -451,7 +484,11 @@ mod example {
         let mode = args.next();
         let probe = mode.as_deref() == Some("--probe");
         let timed = mode.as_deref() == Some("--timed");
-        let (page, lists) = fake_page(if probe { "many" } else { &sample });
+        let (page, lists) = fake_page(if probe && sample != "files" {
+            "many"
+        } else {
+            &sample
+        });
         let mut driver = Driver {
             layout: page.layout()?,
             page,
@@ -489,6 +526,183 @@ mod example {
             rect.right - rect.left,
             rect.bottom - rect.top
         );
+        if probe && sample == "files" {
+            let scene = host.scene().unwrap();
+            for source in [Source::Phone, Source::Pc] {
+                let now = Instant::now();
+                driver.activate(scene, HistoryTarget::Tab(source), now)?;
+                let selected = driver.page.selected();
+                let controls = driver.view.as_ref().unwrap().controls(&driver.page, now);
+                let second = controls
+                    .iter()
+                    .filter(|c| matches!(c.target, HistoryTarget::Row(_)))
+                    .nth(1)
+                    .unwrap();
+                let HistoryTarget::Row(id) = second.target else {
+                    unreachable!()
+                };
+                let rect = second.bounds.unwrap();
+                let point = Vector2::new(rect.x + 10., rect.y + 12.);
+                let hit = driver.view.as_ref().unwrap().hit(point, now);
+                assert_eq!(hit, Some(second.target));
+                assert!(driver.page.hover(hit));
+                driver.refresh(scene, now)?;
+                assert_eq!(driver.page.selected(), selected);
+                let view = driver.view.as_ref().unwrap();
+                let shown = view.controls(&driver.page, now);
+                assert_eq!(
+                    shown
+                        .iter()
+                        .find(|c| c.target == second.target)
+                        .unwrap()
+                        .bounds,
+                    Some(rect)
+                );
+                for action in [
+                    HistoryAction::Copy(id),
+                    HistoryAction::Send(id),
+                    HistoryAction::Delete(id),
+                ] {
+                    let target = HistoryTarget::Action(action);
+                    let b = shown
+                        .iter()
+                        .find(|c| c.target == target)
+                        .and_then(|c| c.bounds);
+                    if source == Source::Phone && matches!(action, HistoryAction::Send(_)) {
+                        assert!(b.is_none());
+                        continue;
+                    }
+                    let b = b.expect("hover action visible without click");
+                    let button =
+                        view.hit(Vector2::new(b.x + b.width / 2., b.y + b.height / 2.), now);
+                    assert_eq!(button, Some(target));
+                    assert!(!driver.page.hover(button));
+                }
+                assert!(driver.page.hover(None));
+                driver.refresh(scene, now)?;
+                println!("hover_without_reflow={source:?}");
+            }
+            let row = driver.page.selected().unwrap();
+            for action in [
+                HistoryAction::Send(row),
+                HistoryAction::FileHint(FileHintAction::Setup),
+                HistoryAction::FileHint(FileHintAction::Enable),
+                HistoryAction::FileHint(FileHintAction::Dismiss),
+            ] {
+                let view = driver.view.as_ref().unwrap();
+                let now = Instant::now();
+                let target = HistoryTarget::Action(action);
+                let bounds = view
+                    .controls(&driver.page, now)
+                    .into_iter()
+                    .find(|c| c.target == target)
+                    .and_then(|c| c.bounds)
+                    .expect("inline control visible");
+                let point =
+                    Vector2::new(bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.);
+                assert_eq!(view.hit(point, now), Some(target));
+                driver.activate(scene, target, now)?;
+            }
+            for hint in [
+                FileHint::Paste,
+                FileHint::Unzip,
+                FileHint::FirstSave,
+                FileHint::Sent,
+                FileHint::Failed,
+                FileHint::Help,
+                FileHint::BundleSent,
+            ] {
+                driver.page.show_file_hint(row, hint);
+                driver.refresh(scene, Instant::now())?;
+                let view = driver.view.as_ref().unwrap();
+                let now = Instant::now();
+                let mut found = 0;
+                for control in view.controls(&driver.page, now) {
+                    if matches!(
+                        control.target,
+                        HistoryTarget::Action(HistoryAction::FileHint(_))
+                    ) {
+                        let bounds = control.bounds.expect("inline file action is visible");
+                        let point = Vector2::new(
+                            bounds.x + bounds.width / 2.,
+                            bounds.y + bounds.height / 2.,
+                        );
+                        assert_eq!(view.hit(point, now), Some(control.target));
+                        found += 1;
+                    }
+                }
+                assert_eq!(
+                    found,
+                    if matches!(hint, FileHint::Help | FileHint::Paste) {
+                        2
+                    } else {
+                        1
+                    }
+                );
+            }
+            driver.page.clear_file_hint();
+            for (message, progress) in [
+                (
+                    message!(
+                        "正在打包 ZIP · {done} / {total}",
+                        done = "1.2 GB",
+                        total = "5.1 GB"
+                    ),
+                    ProgressState::Determinate(0.23),
+                ),
+                (
+                    message!("等待 iPhone 下载。请解锁手机，如提示连接，请点「允许」"),
+                    ProgressState::Indeterminate,
+                ),
+                (
+                    message!(
+                        "发送中 {percent}% · {sent} / {total} · {speed}/秒",
+                        percent = 56,
+                        sent = "1.7 GB",
+                        total = "3.0 GB",
+                        speed = "22.4 MB"
+                    ),
+                    ProgressState::Determinate(0.56),
+                ),
+            ] {
+                driver.page.set_status(HistoryStatus {
+                    connection: Status::Connected,
+                    upload_id: Some(7),
+                    detail: Some(message),
+                    progress,
+                    ..Default::default()
+                });
+                let now = Instant::now();
+                driver.refresh(scene, now)?;
+                let view = driver.view.as_ref().unwrap();
+                let target = HistoryTarget::Action(HistoryAction::CancelUpload(7));
+                let rect = view
+                    .controls(&driver.page, now)
+                    .into_iter()
+                    .find(|c| c.target == target)
+                    .and_then(|c| c.bounds)
+                    .expect("upload cancel visible");
+                assert_eq!(
+                    view.hit(
+                        Vector2::new(rect.x + rect.width / 2., rect.y + rect.height / 2.),
+                        now
+                    ),
+                    Some(target)
+                );
+                assert!(
+                    driver
+                        .page
+                        .activate(HistoryTarget::Action(HistoryAction::CancelUpload(6)), now)
+                        .is_none()
+                );
+                assert_eq!(
+                    driver.page.activate(target, now),
+                    Some(HistoryAction::CancelUpload(7))
+                );
+            }
+            println!("file_send_hint_and_qr=true upload_cancel=true");
+            return Ok(());
+        }
         assert_probe_thumbnails(&host, &mut driver, probe)?;
         let started = Instant::now();
         let mut stage_started = started;

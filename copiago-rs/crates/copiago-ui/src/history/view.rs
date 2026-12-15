@@ -72,7 +72,7 @@ impl HistoryPage {
 
     fn measure_layout(&self, today: NaiveDate, available_height: f32) -> Result<HistoryLayout> {
         let measure = TextMeasurer::new()?;
-        let state = ChromeState::new(self, &measure)?;
+        let mut state = ChromeState::new(self, &measure)?;
         let progress = self.status.progress != ProgressState::Hidden;
         let tabs_top = HEADER
             + if state.detail.is_empty() {
@@ -118,14 +118,16 @@ impl HistoryPage {
             };
         let mut rows = Vec::new();
         let mut selected_title = Vec::new();
+        let action_row = self.hovered.or_else(|| self.selected());
+        let available = match self.tab {
+            Source::Phone => ItemActions::CopyDelete,
+            Source::Pc => ItemActions::CopySendDelete,
+        };
         for (index, record) in self.list(self.tab).records.iter().enumerate() {
             let selected = self.selected == index;
             let kind = kind(record);
-            let actions = if selected {
-                match self.tab {
-                    Source::Phone => ItemActions::CopyDelete,
-                    Source::Pc => ItemActions::CopySendDelete,
-                }
+            let actions = if Some(self.row_id(record)) == action_row {
+                available
             } else {
                 ItemActions::None
             };
@@ -135,7 +137,11 @@ impl HistoryPage {
                 ItemLayout::new(INNER, ItemLayout::ROW_HEIGHT, kind, actions)
             };
             if selected && matches!(kind, ItemKind::Text | ItemKind::Link) {
-                selected_title = wrap(&preview_text(record), item.wrap_width(), 3, |line| {
+                let reserved = ItemLayout {
+                    actions: available,
+                    ..item
+                };
+                selected_title = wrap(&preview_text(record), reserved.wrap_width(), 3, |line| {
                     measure.width(line, Font::Semibold, TEXT_SIZE)
                 })?;
                 item.height = ItemLayout::selected_text_height(selected_title.len());
@@ -148,6 +154,10 @@ impl HistoryPage {
                 item,
             });
             y += item.height + ItemLayout::GAP;
+            if selected && let Some(hint) = self.current_file_hint() {
+                state.file_hint = Some((hint, y));
+                y += hint.height() + ItemLayout::GAP;
+            }
         }
         let rows_empty = rows.is_empty();
         Ok(HistoryLayout {
@@ -221,6 +231,7 @@ impl HistoryLayout {
 struct RowPaint {
     revision: u64,
     selected: bool,
+    actions: ItemActions,
     language: copiago_core::i18n::Language,
     today: NaiveDate,
     copied: bool,
@@ -452,6 +463,7 @@ impl HistoryView {
             return Err(Error::new(E_INVALIDARG, "History layout is out of date"));
         }
         let tab_changed = self.chrome.state.tab != layout.state.tab;
+        let hint_changed = self.chrome.state.file_hint != layout.state.file_hint;
         if self.chrome.inline_height != layout.inline_height {
             let parent = if self.chrome.inline_height > 0.0 {
                 self.scroll.content()
@@ -517,6 +529,10 @@ impl HistoryView {
         } else if !self.animator.policy().allows_motion() {
             self.scroll.jump_to(self.scroll.target_offset(), now)?;
         }
+        if hint_changed && let Some((hint, y)) = layout.state.file_hint {
+            self.scroll
+                .reveal(&self.animator, Rect::new(PAD, y, INNER, hint.height()), now)?;
+        }
         self.fade.SetIsVisible(self.scroll.layout().limit() > 0.0)?;
         self.refresh_rows(scene, page, layout, tab_changed, now)
     }
@@ -547,6 +563,7 @@ impl HistoryView {
             let paint = RowPaint {
                 revision: record.revision,
                 selected: placed.index == page.selected,
+                actions: placed.item.actions,
                 language: page.language,
                 today: layout.today,
                 copied: page.copied == Some((placed.id, record.revision)),
@@ -876,7 +893,9 @@ impl LayoutRow {
         } else {
             style.sent.map(|mark| match mark {
                 super::SendMark::Sending => "正在发送到 iPhone…",
+                super::SendMark::Sent if self.item.kind == ItemKind::File => "已写入手机剪贴板",
                 super::SendMark::Sent => "已发送到 iPhone",
+                super::SendMark::ShortcutRequested => "已请求自动保存",
                 super::SendMark::Failed => "发送失败",
             })
         };
@@ -908,10 +927,11 @@ impl LayoutRow {
         title: &[&str],
         detail: &str,
     ) -> Result<ListItem> {
-        ListItem::new(
+        ListItem::with_selection(
             scene,
             origin,
             self.item,
+            style.selected,
             ItemContent {
                 title,
                 detail,
@@ -956,7 +976,7 @@ fn row_action(id: HistoryRowId, action: ItemAction) -> HistoryAction {
 
 fn kind(record: &Record) -> ItemKind {
     match record.entry.kind.as_str() {
-        "file" => ItemKind::File,
+        "file" | "pc_files" => ItemKind::File,
         "image" => ItemKind::Image,
         _ if record.entry.preview.starts_with(b"http://")
             || record.entry.preview.starts_with(b"https://") =>

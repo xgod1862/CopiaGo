@@ -165,6 +165,9 @@ struct ReceivedIp {
 
 #[derive(Debug)]
 struct ConnectionState {
+    // A passive stream serves a single request, with bounded input. Its sender
+    // observes acknowledgments even if the peer closes immediately after the GET.
+    passive: Option<Passive>,
     /// Next sequence number we will send.
     seq: u32,
     /// Exclusive end of original transmissions. Re-segmentation rewinds only `seq`.
@@ -201,8 +204,15 @@ struct ConnectionState {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ConnectionStatus {
     WaitingForSyn,
+    Listening,
     Connected,
     Error(ErrorKind),
+}
+
+#[derive(Debug)]
+struct Passive {
+    acknowledged: tokio::sync::watch::Sender<u64>,
+    remaining: usize,
 }
 
 impl ConnectionState {
@@ -210,6 +220,7 @@ impl ConnectionState {
         let now = Instant::now();
         let seq = rand::random();
         Self {
+            passive: None,
             seq,
             sent_end: seq,
             ack: 0,
@@ -514,6 +525,18 @@ impl Adapter {
         Ok(host_port)
     }
 
+    pub(crate) fn listen_once(&mut self, acknowledged: tokio::sync::watch::Sender<u64>) -> u16 {
+        let port = loop {
+            let p = self.allocate_host_port();
+            if p >= 49152 { break p; }
+        };
+        let mut state = ConnectionState::new(port, 0, self.peer_ip);
+        state.status = ConnectionStatus::Listening;
+        state.passive = Some(Passive { acknowledged, remaining: 16 * 1024 });
+        self.states.insert(port, state);
+        port
+    }
+
     pub(crate) fn track_close(
         &mut self,
         port: u16,
@@ -543,6 +566,7 @@ impl Adapter {
             if let Some(s) = self.states.get(&host_port) {
                 match s.status {
                     ConnectionStatus::Connected => break,
+                    ConnectionStatus::Listening => unreachable!("active open"),
                     ConnectionStatus::Error(e) => {
                         self.states.remove(&host_port);
                         return Err(std::io::Error::new(e, "failed to connect"));
@@ -765,7 +789,7 @@ impl Adapter {
             || self.states.values().any(|s| {
                 !s.unacked.is_empty()
                     || !s.write_buffer.is_empty()
-                    || matches!(s.status, ConnectionStatus::WaitingForSyn)
+                    || matches!(s.status, ConnectionStatus::WaitingForSyn | ConnectionStatus::Listening)
             })
     }
 
@@ -1026,6 +1050,13 @@ impl Adapter {
                 let ReceivedIp { source, destination, protocol, payload } = ip_packet?;
                 match protocol {
                     p if p == ProtocolNumber::Tcp as u8 => {
+                        if (source != self.peer_ip || destination != self.host_ip)
+                            && payload.len() >= 4
+                            && self.states.get(&u16::from_be_bytes([payload[2], payload[3]]))
+                                .is_some_and(|s| s.passive.is_some())
+                        {
+                            return Ok(());
+                        }
                         self.process_tcp_packet_from_payload(&payload).await
                     }
                     p if p == ProtocolNumber::Udp as u8 => {
@@ -1199,6 +1230,9 @@ impl Adapter {
             return Ok(());
         }
         match state.status {
+            ConnectionStatus::Listening if state.peer_port == 0 || !res.flags.ack
+                || res.acknowledgment_number != state.seq.wrapping_add(1) => return Ok(()),
+            ConnectionStatus::Listening => {}
             ConnectionStatus::WaitingForSyn => {
                 // We never send data in the SYN, so there is exactly one acceptable ACK.
                 if !res.flags.ack || res.acknowledgment_number != state.seq.wrapping_add(1) {
@@ -1244,6 +1278,42 @@ impl Adapter {
         let mut handshake_diag = None;
 
         if let Some(state) = self.states.get_mut(&res.destination_port) {
+            // Only the tunnel peer may initiate a connection to an explicitly
+            // reserved port. Retransmitted SYNs use the same sequence number.
+            if state.passive.is_some() {
+                if res.source_port == 0 || (state.peer_port != 0 && state.peer_port != res.source_port) {
+                    return Ok(());
+                }
+                if state.status == ConnectionStatus::Listening {
+                    if res.flags.syn && !res.flags.ack && !res.flags.fin {
+                        let next = res.sequence_number.wrapping_add(1);
+                        if state.peer_port != 0 && state.ack != next { return Ok(()); }
+                        state.peer_port = res.source_port;
+                        state.ack = next;
+                        state.peer_wscale = crate::packets::parse_window_scale(&res.options);
+                        state.advertised_peer_mss = crate::packets::parse_mss(&res.options);
+                        state.peer_mss = usize::from(state.advertised_peer_mss.unwrap_or(1220)).max(1);
+                        let mut opts = crate::packets::mss_option(self.mss.min(u16::MAX as usize) as u16).to_vec();
+                        if state.peer_wscale.is_some() {
+                            opts.extend_from_slice(&crate::packets::window_scale_option(OUR_WSCALE));
+                        }
+                        let tcp = TcpPacket::create(
+                            self.host_ip, self.peer_ip, state.host_port, state.peer_port, state.seq,
+                            state.ack, TcpFlags {syn:true, ack:true, ..Default::default()},
+                            ADVERTISED_WINDOW, &opts, &[],
+                        );
+                        return self.send_packet(self.ip_wrap(&tcp)).await;
+                    }
+                    if state.peer_port == 0 || !res.flags.ack || res.flags.syn
+                        || res.sequence_number != state.ack
+                        || res.acknowledgment_number != state.seq.wrapping_add(1) {
+                        return Ok(());
+                    }
+                    state.seq = state.seq.wrapping_add(1);
+                    state.sent_end = state.seq;
+                    state.status = ConnectionStatus::Connected;
+                }
+            }
             // ------------------------------------------------------------------
             // ACK processing: advance the unacked window.
             // The peer's acknowledgment_number is the next seq they expect from us,
@@ -1298,6 +1368,9 @@ impl Adapter {
                 }
                 // RFC 6298 §5.3: restart RTO for the remaining head segment whenever new
                 // data is acknowledged, avoiding false timeouts across large bursts.
+                if made_progress && let Some(passive) = &state.passive {
+                    passive.acknowledged.send_replace(state.bytes_acked);
+                }
                 if made_progress && let Some(front) = state.unacked.front_mut() {
                     front.sent_at = Instant::now();
                     front.retries = 0;
@@ -1311,6 +1384,7 @@ impl Adapter {
             }
 
             match state.status {
+                ConnectionStatus::Listening => return Ok(()),
                 ConnectionStatus::WaitingForSyn => {
                     // We expect a SYN-ACK.
                     if res.flags.syn && res.flags.ack {
@@ -1364,6 +1438,13 @@ impl Adapter {
                                     "overlapping data seq={} expected={} hp={}",
                                     res.sequence_number, state.ack, res.destination_port
                                 );
+                            }
+                            if let Some(passive) = &mut state.passive {
+                                let Some(remaining) = passive.remaining.checked_sub(res.payload.len() - skip) else {
+                                    state.status = ConnectionStatus::Error(ErrorKind::InvalidData);
+                                    return Ok(());
+                                };
+                                passive.remaining = remaining;
                             }
                             state.read_buffer.extend(&res.payload[skip..]);
                             state.ack = seg_end;

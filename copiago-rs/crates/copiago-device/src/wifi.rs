@@ -230,22 +230,33 @@ async fn open(
 
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut last_error = WifiProbeError::NoEndpoint;
-    for endpoint in endpoints {
+    let candidates = endpoints.len();
+    for (index, endpoint) in endpoints.into_iter().enumerate() {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        let mut reached = false;
+        // Reserve time for alternate addresses and USB fallback. With one
+        // wireless address, allow the handshake to use the remaining budget
+        // after TCP succeeds, without increasing the TCP dial timeout.
+        let dial_deadline = deadline.min(now + ENDPOINT_TIMEOUT);
+        let handshake_deadline = if candidates == 1 && options.discovery_timeout.is_none() {
+            deadline
+        } else {
+            dial_deadline
+        };
+        let mut progress = Handshake::new(now);
         let error = match timeout_at(
-            deadline.min(now + ENDPOINT_TIMEOUT),
-            open_at(endpoint, &mut record.pairing, &mut reached),
+            handshake_deadline,
+            open_at(endpoint, &mut record.pairing, dial_deadline, &mut progress),
         )
         .await
         {
             Ok(Ok(tunnel)) => {
                 // Logged, not enforced: see `PairedDevice::rsd_identity_fields`.
                 diagnostic::event(format_args!(
-                    "event=wifi_tunnel_opened mtu={} {} services={} pasteboard={} {}",
+                    "event=wifi_tunnel_opened handshake_ms={} mtu={} {} services={} pasteboard={} {}",
+                    now.elapsed().as_millis(),
                     tunnel.mtu,
                     crate::tcp_diag::format_handshake(tunnel.adapter.last_handshake()),
                     tunnel.rsd.services.len(),
@@ -256,12 +267,16 @@ async fn open(
                 return Ok((tunnel, migration));
             }
             Ok(Err(error)) => error,
-            Err(_) if reached => WifiProbeError::Timeout,
+            Err(_) if progress.step != "tcp" => WifiProbeError::Timeout,
             Err(_) => WifiProbeError::Unreachable,
         };
         diagnostic::event(format_args!(
-            "event=wifi_endpoint_failed family={} error={error:?}",
-            if endpoint.is_ipv4() { "v4" } else { "v6" }
+            "event=wifi_endpoint_failed family={} error={error:?} step={} step_ms={} total_ms={} candidate={} candidates={candidates}",
+            if endpoint.is_ipv4() { "v4" } else { "v6" },
+            progress.step,
+            progress.since.elapsed().as_millis(),
+            now.elapsed().as_millis(),
+            index + 1
         ));
         if error.connect_progress() >= last_error.connect_progress() {
             last_error = error;
@@ -289,17 +304,34 @@ fn rsd_failed(step: &str) -> WifiProbeError {
     WifiProbeError::Rsd
 }
 
-/// Sets `reached` once TCP to `endpoint` completes, so a caller that times this out can
-/// tell an unreachable phone from a stalled handshake.
+struct Handshake {
+    step: &'static str,
+    since: Instant,
+}
+impl Handshake {
+    fn new(now: Instant) -> Self {
+        Self {
+            step: "tcp",
+            since: now,
+        }
+    }
+    fn enter(&mut self, step: &'static str) {
+        self.step = step;
+        self.since = Instant::now();
+    }
+}
+
 async fn open_at(
     endpoint: SocketAddr,
     pairing: &mut RpPairingFile,
-    reached: &mut bool,
+    dial_deadline: Instant,
+    progress: &mut Handshake,
 ) -> Result<WifiTunnel, WifiProbeError> {
-    let mut control = TcpStream::connect(endpoint)
+    let mut control = timeout_at(dial_deadline, TcpStream::connect(endpoint))
         .await
+        .map_err(|_| WifiProbeError::Unreachable)?
         .map_err(|error| connect_failure(error.kind()))?;
-    *reached = true;
+    progress.enter("pair_verify");
     let local_addr = control.local_addr().ok();
     let tunnel = {
         let mut client =
@@ -308,24 +340,29 @@ async fn open_at(
             .attempt_pair_verify()
             .await
             .map_err(|_| WifiProbeError::PairVerify)?;
+        progress.enter("pair_validate");
         client
             .validate_pairing(pairing)
             .await
             .map_err(|_| WifiProbeError::PairVerify)?;
+        progress.enter("create_listener");
         let port = client
             .create_tcp_listener()
             .await
             .map_err(|_| WifiProbeError::CreateListener)?;
         let mut listener = endpoint;
         listener.set_port(port);
+        progress.enter("data_tcp");
         let data = TcpStream::connect(listener)
             .await
             .map_err(|_| WifiProbeError::Tunnel)?;
+        progress.enter("tls");
         connect_tls_psk_tunnel_native(data, client.encryption_key())
             .await
             .map_err(|_| WifiProbeError::Tunnel)?
     };
 
+    progress.enter("tunnel_info");
     let info = &tunnel.info;
     let host_ip = info
         .client_address
@@ -347,10 +384,12 @@ async fn open_at(
     adapter.set_mss(mtu - IPV6_TCP_HEADERS);
     crate::tcp_diag::attach(&mut adapter, "wifi");
     let mut adapter = adapter.to_async_handle();
+    progress.enter("rsd_connect");
     let stream = adapter
         .connect(rsd_port)
         .await
         .map_err(|_| rsd_failed("connect"))?;
+    progress.enter("rsd_handshake");
     let rsd = RsdHandshake::new(stream)
         .await
         .map_err(|_| rsd_failed("handshake"))?;

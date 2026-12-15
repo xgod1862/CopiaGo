@@ -237,6 +237,7 @@ impl Host<'_> {
                     .event("push_failed", format_args!("reason={error}"));
             }
             DeviceEvent::FileOffer(offer) => self.on_file_offer(offer),
+            DeviceEvent::UploadProgress(..) | DeviceEvent::UploadResult(..) => {}
             DeviceEvent::FileProgress(id, progress) => self.log.event(
                 "file_progress",
                 format_args!(
@@ -410,7 +411,9 @@ impl Host<'_> {
                 let result = match clip {
                     Clip::Text(text) => self.clipboard.write_text(&text),
                     Clip::Image { bytes, .. } => self.clipboard.write_image(&bytes),
-                    Clip::File(_) => unreachable!("the headless host only writes text and images"),
+                    Clip::File(_) | Clip::OutboundFile { .. } => {
+                        unreachable!("the headless host only writes text and images")
+                    }
                 };
                 match result {
                     Ok(()) => {

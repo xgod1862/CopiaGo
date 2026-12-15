@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use copiago_core::{diagnostic, history::Source, i18n::message, settings::SettingsChange};
 use copiago_device::DeviceCommand;
 use copiago_ui::{
-    history::{HistoryAction, StatusTone},
+    history::{FileHint, FileHintAction, HistoryAction, StatusTone},
     settings_page::{ConnectionState, DriverState, SettingSwitch, SettingsAction, SettingsEffect},
 };
 use copiago_win::startup;
@@ -22,12 +22,52 @@ impl Host<'_> {
                 }
                 self.redraw(now);
             }
-            Target::Settings(action) => self.settings_action(action, now),
+            Target::Settings(action) => {
+                if action == SettingsAction::Toggle(SettingSwitch::FileShortcut) {
+                    diagnostic::event(format_args!(
+                        "event=file_shortcut_requested source=settings enabled={}",
+                        !self.settings.settings().file_shortcut
+                    ));
+                }
+                self.settings_action(action, now);
+            }
         }
     }
 
     fn history_action(&mut self, action: HistoryAction, now: Instant) {
         match action {
+            HistoryAction::FileHint(action) => {
+                let Some(row) = self.history_page.selected() else {
+                    return;
+                };
+                diagnostic::event(format_args!("event=file_hint action={action:?}"));
+                match action {
+                    FileHintAction::RetryZip => self.send_from_history(row, true),
+                    FileHintAction::Setup => self.history_page.show_file_hint(row, FileHint::Setup),
+                    FileHintAction::Help => self.history_page.show_file_hint(row, FileHint::Help),
+                    FileHintAction::Dismiss => self.history_page.clear_file_hint(),
+                    FileHintAction::Enable | FileHintAction::Manual => {
+                        let enabled = action == FileHintAction::Enable;
+                        if self.settings.settings().file_shortcut != enabled {
+                            self.settings_action(
+                                if enabled {
+                                    SettingsAction::ConfirmFileShortcut
+                                } else {
+                                    SettingsAction::Toggle(SettingSwitch::FileShortcut)
+                                },
+                                now,
+                            );
+                        }
+                        if self.settings.settings().file_shortcut != enabled {
+                            return;
+                        }
+                        self.history_page.clear_file_hint();
+                        if enabled {
+                            self.history_page.show_file_hint(row, FileHint::Enabled);
+                        }
+                    }
+                }
+            }
             HistoryAction::Copy(id) => match self.copy_from_history(id) {
                 Ok(()) => {
                     self.history_page.copied(id);
@@ -35,8 +75,9 @@ impl Host<'_> {
                 }
                 Err(_) => self.set_status(message!("无法复制这条历史"), StatusTone::Warning),
             },
-            HistoryAction::Send(id) => self.send_from_history(id),
+            HistoryAction::Send(id) => self.send_from_history(id, false),
             HistoryAction::Delete(id) => {
+                self.sender.cancel_row(id);
                 if self.history.remove(id.id).is_err() {
                     self.set_status(message!("无法删除这条历史"), StatusTone::Warning);
                 } else {
@@ -44,6 +85,9 @@ impl Host<'_> {
                 }
             }
             HistoryAction::Clear(source) => {
+                if source == Source::Pc {
+                    self.sender.cancel("history_cleared");
+                }
                 if self.history.clear(Some(source)).is_err() {
                     self.set_status(message!("无法清空历史"), StatusTone::Warning);
                 } else {
@@ -60,6 +104,7 @@ impl Host<'_> {
                 }
             }
             HistoryAction::RespondToOffer { id, accept } => self.answer_file_offer(id, accept),
+            HistoryAction::CancelUpload(id) => self.cancel_upload(id),
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
             // The footer link leads to the update card at the top of Settings.
@@ -68,6 +113,14 @@ impl Host<'_> {
     }
 
     fn settings_action(&mut self, action: SettingsAction, now: Instant) {
+        if matches!(
+            action,
+            SettingsAction::ShowFileShortcut
+                | SettingsAction::CancelFileShortcut
+                | SettingsAction::ConfirmFileShortcut
+        ) {
+            diagnostic::event(format_args!("event=file_shortcut_setup action={action:?}"));
+        }
         let connection = self.settings.connection().clone();
         let was_available = self.settings.notice().is_some();
         if let Some(effect) = self.settings.activate(action, now) {
@@ -144,6 +197,14 @@ impl Host<'_> {
                 }
             }
         }
+        if matches!(
+            action,
+            SettingsAction::Toggle(SettingSwitch::FileShortcut)
+                | SettingsAction::ConfirmFileShortcut
+        ) && self.settings.notice().is_some()
+        {
+            diagnostic::event(format_args!("event=file_shortcut_set result=failed"));
+        }
         if self.popup.screen() == Screen::History
             && let Some(notice) = self.settings.notice().filter(|_| !was_available).cloned()
         {
@@ -158,12 +219,30 @@ impl Host<'_> {
             self.clipboard.sequence_number(),
         );
         match change {
+            SettingsChange::ZipSingleFile(enabled) => {
+                diagnostic::event(format_args!("event=zip_single_file_set enabled={enabled}"));
+            }
+            SettingsChange::FileShortcut(enabled) => {
+                diagnostic::event(format_args!("event=file_shortcut_set enabled={enabled}"));
+                self.sender.first = enabled;
+                self.history_page.clear_file_hint();
+                if let Some(row) = self.sender.cancel("mode_changed") {
+                    self.history_page.send_failed(row);
+                }
+            }
             SettingsChange::Language(_) => {
                 let language = self.settings.language();
                 self.history_page.set_language(language);
                 self.tray.set_menu_labels(super::menu_labels(language));
             }
-            SettingsChange::History(_) | SettingsChange::PcHistory(_) => self.refresh_entries(),
+            SettingsChange::History(_) | SettingsChange::PcHistory(_) => {
+                diagnostic::event(format_args!(
+                    "event=history_settings pc_history={} phone_history={}",
+                    self.settings.settings().pc_history,
+                    self.settings.settings().history
+                ));
+                self.refresh_entries();
+            }
             SettingsChange::Notifications(enabled) => self.tray.set_notifications_enabled(enabled),
             SettingsChange::UpdateCheck(enabled) => {
                 self.updater.set_enabled(enabled);
@@ -207,6 +286,9 @@ impl Host<'_> {
     }
 
     fn begin_forget(&mut self) {
+        if let Some(row) = self.sender.cancel("forget") {
+            self.history_page.send_failed(row);
+        }
         if self
             .worker
             .commands
@@ -235,6 +317,9 @@ impl Host<'_> {
         // Push results of the retired session are ignored, so none will end the mark.
         self.history_page.cancel_sending();
         if success {
+            if self.settings.settings().file_shortcut {
+                self.settings_action(SettingsAction::Toggle(SettingSwitch::FileShortcut), now);
+            }
             self.reset_connection_feedback();
             let mut connection = self.settings.connection().clone();
             if self.driver_install.is_none() {

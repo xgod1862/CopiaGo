@@ -23,6 +23,8 @@ const FORGET_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingSwitch {
+    FileShortcut,
+    ZipSingleFile,
     Pull,
     Push,
     PushMarked,
@@ -58,6 +60,9 @@ impl SyncDirection {
 /// A control's stable identity and the action sent by input or accessibility.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsAction {
+    ShowFileShortcut,
+    ConfirmFileShortcut,
+    CancelFileShortcut,
     Toggle(SettingSwitch),
     ChooseLanguage(LanguagePreference),
     ToggleType(SyncDirection, SyncKind),
@@ -274,6 +279,7 @@ pub struct SettingsState {
     forget_until: Option<Instant>,
     forgetting: bool,
     after_driver: Option<SettingsAction>,
+    shortcut_setup: bool,
 }
 
 impl SettingsState {
@@ -294,6 +300,7 @@ impl SettingsState {
             forget_until: None,
             forgetting: false,
             after_driver: None,
+            shortcut_setup: false,
         }
     }
 
@@ -445,6 +452,8 @@ impl SettingsState {
 
     pub fn switch(&self, setting: SettingSwitch) -> (bool, bool) {
         let checked = match setting {
+            SettingSwitch::FileShortcut => self.settings.file_shortcut,
+            SettingSwitch::ZipSingleFile => self.settings.zip_single_file,
             SettingSwitch::Pull => self.settings.pull,
             SettingSwitch::Push => self.settings.push,
             SettingSwitch::PushMarked => self.settings.push_marked,
@@ -481,6 +490,7 @@ impl SettingsState {
 
     /// Call when hiding the popup or navigating away without a page action.
     pub fn cancel_confirmation(&mut self) {
+        self.shortcut_setup = false;
         self.forget_until = None;
     }
 
@@ -556,9 +566,34 @@ impl SettingsState {
             SettingsAction::Toggle(SettingSwitch::Startup) => {
                 SettingsEffect::SetStartupEnabled(!self.switch(SettingSwitch::Startup).0)
             }
+            SettingsAction::ShowFileShortcut => {
+                self.shortcut_setup = true;
+                return None;
+            }
+            SettingsAction::CancelFileShortcut => {
+                self.shortcut_setup = false;
+                return None;
+            }
+            SettingsAction::ConfirmFileShortcut => {
+                let effect = self.save(SettingsChange::FileShortcut(true));
+                if effect.is_some() {
+                    self.shortcut_setup = false;
+                }
+                return effect;
+            }
+            SettingsAction::Toggle(SettingSwitch::FileShortcut) if !self.settings.file_shortcut => {
+                // Launching Shortcuts cannot tell whether the named workflow exists.
+                self.shortcut_setup = true;
+                return None;
+            }
             SettingsAction::Toggle(setting) => {
                 let value = !self.switch(setting).0;
                 let change = match setting {
+                    SettingSwitch::FileShortcut => {
+                        self.shortcut_setup = false;
+                        SettingsChange::FileShortcut(false)
+                    }
+                    SettingSwitch::ZipSingleFile => SettingsChange::ZipSingleFile(value),
                     SettingSwitch::Pull => SettingsChange::Pull(value),
                     SettingSwitch::Push => SettingsChange::Push(value),
                     SettingSwitch::PushMarked => SettingsChange::PushMarked(value),

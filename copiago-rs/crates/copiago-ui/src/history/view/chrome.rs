@@ -19,7 +19,8 @@ use crate::{
 };
 
 use super::*;
-use crate::history::HistoryOffer;
+use crate::history::{FileHint, FileHintAction, HistoryOffer};
+mod file_hint;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ChromeState {
@@ -34,7 +35,9 @@ pub(super) struct ChromeState {
     tone: StatusTone,
     retry_width: Option<f32>,
     retry_enabled: bool,
+    upload_id: Option<u64>,
     pub(super) copied: bool,
+    pub(super) file_hint: Option<(FileHint, f32)>,
     offer: Option<HistoryOffer>,
     offer_lines: Vec<String>,
     footer_lines: Vec<String>,
@@ -52,16 +55,29 @@ impl ChromeState {
         let hide = value.is_empty()
             || (page.status.tone == StatusTone::Success
                 && value.starts_with(tr!(language, "已连接").as_ref()));
-        let retry_width = if !hide && (page.status.can_retry || page.status.retry_hint.is_some()) {
-            Some(
-                measure
-                    .width(&tr!(language, "继续连接"), Font::Regular, NOTE_SIZE)?
-                    .ceil()
-                    + 24.0,
-            )
-        } else {
-            None
-        };
+        let uploading = page.status.upload_id.is_some();
+        let retry_width =
+            if !hide && (uploading || page.status.can_retry || page.status.retry_hint.is_some()) {
+                Some(
+                    measure
+                        .width(
+                            &tr!(
+                                language,
+                                if uploading {
+                                    "取消发送"
+                                } else {
+                                    "继续连接"
+                                }
+                            ),
+                            Font::Regular,
+                            NOTE_SIZE,
+                        )?
+                        .ceil()
+                        + 24.0,
+                )
+            } else {
+                None
+            };
         let activity = match page.status.progress {
             ProgressState::Waiting => Some("等待下一次自动重试"),
             ProgressState::Indeterminate if page.status.retry_hint.is_some() => {
@@ -106,9 +122,11 @@ impl ChromeState {
             detail,
             tone: page.status.tone,
             activity,
-            retry_enabled: page.status.can_retry,
+            retry_enabled: uploading || page.status.can_retry,
+            upload_id: page.status.upload_id,
             copied: page.status.copied,
             retry_width,
+            file_hint: None,
             offer: page.current_offer().cloned(),
             update: page.update.clone(),
             offer_lines,
@@ -303,15 +321,24 @@ impl Chrome {
                 scene,
                 Rect::new(WIDTH - PAD - width, top - 3.0, width, 26.0),
                 ButtonStyle::Neutral,
-                &tr!(language, "继续连接"),
+                &tr!(
+                    language,
+                    if style.upload_id.is_some() {
+                        "取消发送"
+                    } else {
+                        "继续连接"
+                    }
+                ),
                 &LIGHT_THEME,
             )?
             .with_enabled(style.retry_enabled)?;
             chrome.button(
                 button,
-                style
-                    .retry_enabled
-                    .then_some(HistoryTarget::Action(HistoryAction::Retry)),
+                style.retry_enabled.then_some(HistoryTarget::Action(
+                    style
+                        .upload_id
+                        .map_or(HistoryAction::Retry, HistoryAction::CancelUpload),
+                )),
                 scrolls,
             )?;
         }
@@ -347,6 +374,9 @@ impl Chrome {
         }
         chrome.tabs(scene, animator, layout, previous_tab)?;
         chrome.footer(scene, layout)?;
+        if let Some((hint, top)) = style.file_hint {
+            chrome.file_hint(scene, &layout.measure, hint, top)?;
+        }
         if let Some(offer) = &style.offer {
             chrome.offer(scene, &layout.measure, offer)?;
         } else if style.count(style.tab) == 0 {
@@ -447,9 +477,11 @@ impl Chrome {
                     HistoryTarget::Tab(Source::Phone) => "iPhone",
                     HistoryTarget::Tab(Source::Pc) => "电脑",
                     HistoryTarget::Action(action) => match action {
+                        HistoryAction::FileHint(a) => file_hint::button_label(a),
                         HistoryAction::OpenSettings => "连接与设置",
                         HistoryAction::OpenUpdate => "发现新版本 {version}，点击查看",
                         HistoryAction::Retry => "继续连接",
+                        HistoryAction::CancelUpload(_) => "取消发送",
                         HistoryAction::Clear(_) if self.state.clear => "确认清空",
                         HistoryAction::Clear(_) => "清空",
                         HistoryAction::Enable(Source::Phone) => "开启 iPhone 剪贴板历史",
@@ -775,12 +807,12 @@ impl Chrome {
             ),
             (Source::Pc, true) => (
                 "等待你在电脑上复制",
-                "在电脑上复制的文字和图片会出现在这里，可随时发到 iPhone",
+                "在电脑上复制的文字、图片和文件会出现在这里",
                 None,
             ),
             (Source::Pc, false) => (
                 "电脑剪贴板历史未开启",
-                "开启后记录在电脑上复制的内容（跳过密码等敏感内容），可随时发到 iPhone",
+                "开启后记录文字、图片和本机文件位置",
                 Some("开启电脑剪贴板历史"),
             ),
         };

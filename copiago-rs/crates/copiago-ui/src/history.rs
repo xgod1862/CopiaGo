@@ -63,6 +63,7 @@ pub struct HistoryRowId {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    FileHint(FileHintAction),
     Copy(HistoryRowId),
     Send(HistoryRowId),
     Delete(HistoryRowId),
@@ -70,8 +71,51 @@ pub enum HistoryAction {
     Enable(Source),
     RespondToOffer { id: u64, accept: bool },
     Retry,
+    CancelUpload(u64),
     OpenSettings,
     OpenUpdate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileHintAction {
+    Setup,
+    RetryZip,
+    Enable,
+    Help,
+    Manual,
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileHint {
+    BundleSent,
+    Paste,
+    Unzip,
+    Setup,
+    Enabled,
+    FirstSave,
+    Sent,
+    Help,
+    Failed,
+}
+
+impl FileHint {
+    pub(crate) fn height(self) -> f32 {
+        match self {
+            Self::Setup | Self::Help => 136.0,
+            Self::FirstSave | Self::Sent | Self::Failed => 92.0,
+            Self::BundleSent | Self::Enabled | Self::Unzip | Self::Paste => 78.0,
+        }
+    }
+
+    pub(crate) fn action(self) -> FileHintAction {
+        match self {
+            Self::Paste | Self::Unzip => FileHintAction::Setup,
+            Self::Setup | Self::Help => FileHintAction::Enable,
+            Self::Enabled | Self::BundleSent => FileHintAction::Dismiss,
+            Self::FirstSave | Self::Sent | Self::Failed => FileHintAction::Help,
+        }
+    }
 }
 
 /// A target can change the selection or tab locally, or produce an application action.
@@ -98,6 +142,7 @@ pub struct HistoryStatus {
     pub retry_hint: Option<Message>,
     pub tone: StatusTone,
     pub progress: ProgressState,
+    pub upload_id: Option<u64>,
     pub can_retry: bool,
     pub copied: bool,
 }
@@ -111,6 +156,7 @@ impl Default for HistoryStatus {
             retry_hint: None,
             tone: StatusTone::Muted,
             progress: ProgressState::Hidden,
+            upload_id: None,
             can_retry: false,
             copied: false,
         }
@@ -146,6 +192,7 @@ pub enum SendMark {
     /// Queued or waiting for the phone to confirm; the send button is disabled.
     Sending,
     Sent,
+    ShortcutRequested,
     Failed,
 }
 
@@ -156,12 +203,14 @@ pub struct HistoryPage {
     pc: List,
     tab: Source,
     selected: usize,
+    hovered: Option<HistoryRowId>,
     user_selected: bool,
     revision: u64,
     clear_until: Option<Instant>,
     copied: Option<(HistoryRowId, u64)>,
     sent: Option<(HistoryRowId, u64, SendMark)>,
     status: HistoryStatus,
+    file_hint: Option<(HistoryRowId, u64, FileHint)>,
     offer: Option<HistoryOffer>,
     update: Option<UpdateState>,
 }
@@ -174,12 +223,14 @@ impl HistoryPage {
             pc: List::default(),
             tab: Source::Phone,
             selected: 0,
+            hovered: None,
             user_selected: false,
             revision: 0,
             clear_until: None,
             copied: None,
             sent: None,
             status: HistoryStatus::default(),
+            file_hint: None,
             offer: None,
             update: None,
         }
@@ -188,6 +239,7 @@ impl HistoryPage {
     /// Reset when opening from the tray. Retain the last tab like the Python popup.
     pub fn reset_for_show(&mut self) {
         self.selected = 0;
+        self.hovered = None;
         self.user_selected = false;
         self.clear_until = None;
         self.copied = None;
@@ -225,6 +277,7 @@ impl HistoryPage {
             .map(|record| record.revision);
         replace(&mut self.phone, phone, &mut self.revision);
         replace(&mut self.pc, pc, &mut self.revision);
+        self.hovered = self.hovered.filter(|id| self.record(*id).is_some());
         let active = &self.list(self.tab).records;
         let count = active.len();
         self.selected = if self.user_selected {
@@ -259,7 +312,28 @@ impl HistoryPage {
             .map(|record| self.row_id(record))
     }
 
+    /// Hover exposes actions only. A keyboard selection, expanded preview or
+    /// file prompt must not move when the pointer crosses an adjacent row.
+    pub fn hover(&mut self, target: Option<HistoryTarget>) -> bool {
+        let next = match target {
+            Some(
+                HistoryTarget::Row(id)
+                | HistoryTarget::Action(
+                    HistoryAction::Copy(id) | HistoryAction::Send(id) | HistoryAction::Delete(id),
+                ),
+            ) if id.source == self.tab => Some(id),
+            _ => None,
+        };
+        if self.hovered == next {
+            return false;
+        }
+        let changed = self.hovered.or_else(|| self.selected()) != next.or_else(|| self.selected());
+        self.hovered = next;
+        changed
+    }
+
     pub fn move_selection(&mut self, step: isize) {
+        self.hovered = None;
         let count = self.list(self.tab).records.len();
         if count != 0 {
             self.selected = self.selected.saturating_add_signed(step).min(count - 1);
@@ -290,11 +364,17 @@ impl HistoryPage {
 
     /// Marks a manual send as waiting for the phone. Only one row carries a mark.
     pub fn sending(&mut self, id: HistoryRowId) {
+        self.file_hint = None;
+        self.copied = None;
         self.mark_send(id, SendMark::Sending);
     }
 
     pub fn sent(&mut self, id: HistoryRowId) {
         self.mark_send(id, SendMark::Sent);
+    }
+
+    pub fn shortcut_requested(&mut self, id: HistoryRowId) {
+        self.mark_send(id, SendMark::ShortcutRequested);
     }
 
     pub fn send_failed(&mut self, id: HistoryRowId) {
@@ -335,10 +415,33 @@ impl HistoryPage {
                 }
                 self.clear_until = Some(now + CONFIRM_TIMEOUT);
             }
-            HistoryTarget::Action(action) if self.can_activate(action) => return Some(action),
+            HistoryTarget::Action(action) if self.can_activate(action) => {
+                // Clicking a send button on a hovered row anchors feedback to it.
+                if let HistoryAction::Send(id) = action
+                    && let Some(index) = self.index(id)
+                {
+                    self.selected = index;
+                    self.user_selected = true;
+                }
+                return Some(action);
+            }
             _ => {}
         }
         None
+    }
+
+    pub fn show_file_hint(&mut self, id: HistoryRowId, hint: FileHint) {
+        self.file_hint = self
+            .record(id)
+            .filter(|record| id.source == Source::Pc && record.entry.kind == "pc_files")
+            .map(|rec| (id, rec.revision, hint));
+    }
+    pub fn clear_file_hint(&mut self) {
+        self.file_hint = None;
+    }
+    fn current_file_hint(&self) -> Option<FileHint> {
+        let (id, revision, hint) = self.file_hint?;
+        (self.selected() == Some(id) && self.record(id)?.revision == revision).then_some(hint)
     }
 
     fn can_activate(&self, action: HistoryAction) -> bool {
@@ -360,6 +463,13 @@ impl HistoryPage {
             HistoryAction::RespondToOffer { id, .. } => self
                 .current_offer()
                 .is_some_and(|offer| offer.id == id && !offer.busy),
+            HistoryAction::FileHint(a) => self.current_file_hint().is_some_and(|hint| {
+                hint.action() == a
+                    || a == FileHintAction::Dismiss
+                    || (a == FileHintAction::RetryZip && hint == FileHint::Paste)
+                    || (a == FileHintAction::Manual && hint == FileHint::Help)
+            }),
+            HistoryAction::CancelUpload(id) => self.status.upload_id == Some(id),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
@@ -370,6 +480,7 @@ impl HistoryPage {
     fn switch_tab(&mut self, tab: Source) {
         if self.tab != tab {
             self.tab = tab;
+            self.hovered = None;
             self.selected = 0;
             self.user_selected = false;
             self.clear_until = None;

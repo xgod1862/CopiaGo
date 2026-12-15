@@ -129,30 +129,7 @@ fn descriptor_name(archive: &[u8], expected_extension: Option<&str>) -> Option<S
 }
 
 fn extension_for(uti: &str) -> Option<&'static str> {
-    Some(match uti {
-        "com.adobe.pdf" => "pdf",
-        "org.openxmlformats.wordprocessingml.document" => "docx",
-        "org.openxmlformats.spreadsheetml.sheet" => "xlsx",
-        "org.openxmlformats.presentationml.presentation" => "pptx",
-        "com.microsoft.word.doc" => "doc",
-        "com.microsoft.excel.xls" => "xls",
-        "com.microsoft.powerpoint.ppt" => "ppt",
-        "com.apple.keynote.key" => "key",
-        "com.apple.iwork.pages.pages" => "pages",
-        "com.apple.iwork.numbers.numbers" => "numbers",
-        "public.zip-archive" => "zip",
-        "public.html" => "html",
-        "public.plain-text" | "public.utf8-plain-text" => "txt",
-        "public.rtf" => "rtf",
-        "public.json" => "json",
-        "public.comma-separated-values-text" => "csv",
-        "public.mpeg-4" => "mp4",
-        "com.apple.quicktime-movie" => "mov",
-        "public.mp3" => "mp3",
-        "public.mpeg-4-audio" => "m4a",
-        "public.jpeg" => "jpg",
-        "public.png" => "png",
-        "public.heic" => "heic",
-        _ => return None,
-    })
+    copiago_core::clip::FILE_TYPES
+        .iter()
+        .find_map(|&(ext, ty)| (ty == uti).then_some(ext))
 }

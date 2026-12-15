@@ -146,6 +146,8 @@ impl Host<'_> {
                 self.set_status(notice, StatusTone::Warning);
             }
             DeviceEvent::FileOffer(offer) => self.on_file_offer(offer),
+            DeviceEvent::UploadProgress(id, progress) => self.sender.update_upload(id, progress),
+            DeviceEvent::UploadResult(id, result) => self.upload_finished(id, result),
             DeviceEvent::FileProgress(id, progress) => self.on_file_progress(id, progress),
             DeviceEvent::FileResult(id, result) => self.on_file_result(id, result),
             DeviceEvent::PushResult(id, result) => self.on_push_result(id, result),
@@ -266,6 +268,9 @@ impl Host<'_> {
             }
         } else {
             self.clipboard_sync.connected(false);
+            if let Some(row) = self.sender.cancel("disconnected") {
+                self.history_page.send_failed(row);
+            }
             if matches!(previous, ConnectionPhase::Connected { .. }) {
                 self.connection.last_connected = Some(local_minute());
                 self.connection.disconnected_at = Some(now);
@@ -360,11 +365,13 @@ impl Host<'_> {
         let connection = self.settings.connection();
         let phase = connection.phase;
         let name = connection.device.as_ref().map(device_title).unwrap_or("");
-        let detail = self
-            .history_notice
-            .as_ref()
-            .map(|(detail, _)| detail.clone())
-            .or_else(|| connection.detail.clone());
+        let upload = self.sender.upload_status();
+        let detail = upload.as_ref().map(|(_, msg, _)| msg.clone()).or_else(|| {
+            self.history_notice
+                .as_ref()
+                .map(|(detail, _)| detail.clone())
+                .or_else(|| connection.detail.clone())
+        });
         let language = self.settings.language();
         let connected = matches!(phase, ConnectionPhase::Connected { .. });
         let icon = if connected {
@@ -397,7 +404,9 @@ impl Host<'_> {
         }
         self.tray.set_tooltip(&title);
         self.tray.set_has_latest(self.clipboard_sync.has_pending());
-        let progress = if self.connection.complete_until.is_some() {
+        let progress = if let Some((_, _, fraction)) = &upload {
+            fraction.map_or(ProgressState::Indeterminate, ProgressState::Determinate)
+        } else if self.connection.complete_until.is_some() {
             ProgressState::Complete
         } else if phase.busy() {
             connection
@@ -424,10 +433,14 @@ impl Host<'_> {
             device_name: name.to_owned(),
             retry_hint: self.settings.retry_hint().cloned(),
             detail,
-            tone: self
-                .history_notice
-                .as_ref()
-                .map_or(StatusTone::Muted, |(_, tone)| *tone),
+            upload_id: upload.as_ref().map(|(id, _, _)| *id),
+            tone: if upload.is_some() {
+                StatusTone::Muted
+            } else {
+                self.history_notice
+                    .as_ref()
+                    .map_or(StatusTone::Muted, |(_, tone)| *tone)
+            },
             progress,
             can_retry: connection.can_retry(),
             copied: self.copy_hide_at.is_some(),

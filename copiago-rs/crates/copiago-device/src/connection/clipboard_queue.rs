@@ -48,6 +48,14 @@ impl ClipboardQueue {
         self.incoming.notify_one();
     }
 
+    pub(super) fn send_upload(&self, upload: crate::Upload, id: u64) {
+        self.pending
+            .borrow_mut()
+            .commands
+            .push_back(DeviceCommand::Upload(upload, id));
+        self.incoming.notify_one();
+    }
+
     pub(super) async fn recv(&self) -> DeviceCommand {
         loop {
             if let Some(command) = self.pop() {
@@ -73,6 +81,7 @@ fn charge(clip: &Clip) -> usize {
     // metadata growth when the host submits many tiny copies.
     let payload = match clip {
         Clip::Text(text) => text.capacity(),
+        Clip::OutboundFile { bytes, .. } => bytes.capacity(),
         Clip::Image { bytes, uti } => bytes.capacity() + uti.capacity(),
         Clip::File(offer) => {
             offer.name.capacity()

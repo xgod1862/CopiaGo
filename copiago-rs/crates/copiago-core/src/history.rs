@@ -65,6 +65,8 @@ pub struct Entry {
 /// The full stored payload. The database schema does not keep pasteboard UTIs or offer metadata.
 #[derive(PartialEq, Eq)]
 pub enum StoredClip {
+    /// Windows history keeps encrypted references, not a snapshot of the files.
+    PcFiles(Vec<PathBuf>),
     Text(String),
     Image(Vec<u8>),
     File {
@@ -104,6 +106,7 @@ impl History {
         thumbnail: impl FnOnce(&[u8], u32, u32) -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
         let (kind, raw) = match clip {
+            Clip::OutboundFile { .. } => return Ok(false),
             Clip::Text(text) => (SyncKind::Text, text.as_bytes()),
             Clip::Image { bytes, .. } => (SyncKind::Image, bytes.as_slice()),
             Clip::File(offer) => match offer.data.as_deref() {
@@ -116,24 +119,48 @@ impl History {
         }
 
         let preview = Zeroizing::new(match clip {
+            Clip::OutboundFile { .. } => unreachable!(),
             Clip::Text(text) => text_preview(text),
             Clip::Image { .. } => thumbnail(raw, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)?,
             Clip::File(offer) => format!("{}\n{}", offer.name, raw.len()).into_bytes(),
         });
+        self.insert(source, kind.as_str(), raw, &preview)
+            .map(|_| true)
+    }
+
+    /// Returns false when this is already the newest entry. No duplicate is inserted.
+    pub fn add_pc_files(&self, paths: &[PathBuf]) -> io::Result<bool> {
+        if !(1..=128).contains(&paths.len()) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let first = paths[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ErrorKind::InvalidInput)?;
+        let preview = if paths.len() == 1 {
+            first.to_owned()
+        } else {
+            format!("×{} · {first}", paths.len())
+        };
+        let raw = Zeroizing::new(serde_json::to_vec(paths)?);
+        self.insert(Source::Pc, "pc_files", &raw, preview.as_bytes())
+    }
+
+    fn insert(&self, source: Source, kind: &str, raw: &[u8], preview: &[u8]) -> io::Result<bool> {
         let db = self.connect(true)?;
         db.transaction(|db| {
             if is_duplicate(db, source, kind, raw)? {
-                return Ok(true);
+                return Ok(false);
             }
             let protected = protect_history(raw)?;
-            let protected_preview = protect_history(&preview)?;
+            let protected_preview = protect_history(preview)?;
             let created = local_minute();
             db.execute(
                 c"INSERT INTO items (created, kind, preview, payload, source)
                   VALUES (?, ?, ?, ?, ?)",
                 &[
                     Param::Text(&created),
-                    Param::Text(kind.as_str()),
+                    Param::Text(kind),
                     Param::Blob(&protected_preview),
                     Param::Blob(&protected),
                     Param::Text(source.as_str()),
@@ -279,6 +306,7 @@ impl History {
         }
         let raw = unprotect_history(row.blob(1)?)?;
         let clip = match row.text(0)? {
+            "pc_files" => StoredClip::PcFiles(serde_json::from_slice(&Zeroizing::new(raw))?),
             "image" => StoredClip::Image(raw),
             "file" => {
                 let preview = Zeroizing::new(unprotect_history(row.blob(2)?)?);
@@ -422,7 +450,7 @@ fn local_minute() -> String {
     )
 }
 
-fn is_duplicate(db: &Connection, source: Source, kind: SyncKind, raw: &[u8]) -> io::Result<bool> {
+fn is_duplicate(db: &Connection, source: Source, kind: &str, raw: &[u8]) -> io::Result<bool> {
     let mut statement = db.prepare(
         c"SELECT kind, payload, location FROM items WHERE source = ? ORDER BY id DESC LIMIT 1",
         &[Param::Text(source.as_str())],
@@ -431,7 +459,7 @@ fn is_duplicate(db: &Connection, source: Source, kind: SyncKind, raw: &[u8]) -> 
         return Ok(false);
     };
     // A located file has an empty payload that would otherwise match an empty file.
-    if previous.text(0)? != kind.as_str() || !previous.blob(2)?.is_empty() {
+    if previous.text(0)? != kind || !previous.blob(2)?.is_empty() {
         return Ok(false);
     }
     // Older entries from an unavailable Windows user should not prevent any further recording.

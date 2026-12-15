@@ -247,6 +247,33 @@ fn native_clipboard_round_trip() {
     );
 
     let paths = test_paths();
+    replace(
+        external.0,
+        [(
+            CF_HDROP.into(),
+            OwnedMemory::from_bytes(&encode_file_list(&paths).unwrap()).unwrap(),
+        )],
+    );
+    assert!(
+        matches!(clipboard.read().unwrap().content,ClipboardRead::Files(found) if found==paths)
+    );
+    replace(
+        external.0,
+        [
+            (
+                CF_HDROP.into(),
+                OwnedMemory::from_bytes(&encode_file_list(&paths).unwrap()).unwrap(),
+            ),
+            (
+                clipboard.formats.excluded,
+                OwnedMemory::from_bytes(&[1, 0, 0, 0]).unwrap(),
+            ),
+        ],
+    );
+    assert!(matches!(
+        clipboard.read().unwrap().content,
+        ClipboardRead::Empty
+    ));
     clipboard
         .write_files(&paths)
         .expect("write native CF_HDROP");
@@ -437,4 +464,18 @@ impl Drop for TestWindow {
         // SAFETY: The test owns the live window on this thread.
         unsafe { DestroyWindow(self.0) };
     }
+}
+
+#[test]
+fn shell_drop_names_and_count_limit_without_touching_the_clipboard() {
+    let paths = test_paths();
+    let encoded = OwnedMemory::from_bytes(&encode_file_list(&paths).unwrap()).unwrap();
+    // SAFETY: The local owner retains the shell allocation for the call.
+    let actual = unsafe { OpenClipboardGuard::read_hdrop(encoded.handle()) }.unwrap();
+    assert_eq!(actual, paths);
+    let many = vec![paths[0].clone(); 129];
+    let encoded = OwnedMemory::from_bytes(&encode_file_list(&many).unwrap()).unwrap();
+    // SAFETY: The local owner retains the shell allocation for the call.
+    let result = unsafe { OpenClipboardGuard::read_hdrop(encoded.handle()) };
+    assert!(matches!(result, Err(ClipboardError::InvalidFileList)));
 }

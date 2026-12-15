@@ -138,6 +138,19 @@ impl FakeBackend {
 }
 
 impl PasteboardBackend for FakeBackend {
+    async fn upload(
+        &mut self,
+        mut file: crate::Upload,
+        _: u64,
+        progress: &mut dyn FnMut(crate::UploadProgress),
+    ) -> Result<(), crate::UploadError> {
+        progress(crate::UploadProgress {
+            acknowledged: 0,
+            bytes_per_second: 0,
+        });
+        let _ = (&mut file.cancel).await;
+        Err(crate::UploadError::Cancelled)
+    }
     fn fork(&self) -> Self {
         Self(Rc::clone(&self.0))
     }
@@ -280,14 +293,18 @@ fn metadata(nonce: Value, count: i64) -> Value {
     dictionary([("nonce", nonce), ("changeCount", count.into())])
 }
 
-fn snapshot<const N: usize>(count: i64, types: &[&str], entries: [(&str, Value); N]) -> Snapshot {
+pub(super) fn snapshot<const N: usize>(
+    count: i64,
+    types: &[&str],
+    entries: [(&str, Value); N],
+) -> Snapshot {
     board(
         metadata("nonce".into(), count),
         vec![item(types, dictionary(entries))],
     )
 }
 
-fn inline(bytes: &[u8]) -> Value {
+pub(super) fn inline(bytes: &[u8]) -> Value {
     dictionary([("data", Value::Data(bytes.to_vec()))])
 }
 
@@ -732,6 +749,60 @@ async fn a_slow_read_does_not_hold_up_a_push_and_is_dropped_once_superseded() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_upload_can_be_cancelled_while_text_pushes_continue() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "before"))
+        .expect_set(SetItem::Text(PUSH_TEXT.into()), Duration::ZERO, Ok(None));
+    let (cancel, token) = tokio::sync::oneshot::channel();
+    let mut cancel = Some(cancel);
+    let file = crate::Upload {
+        file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+        name: "sample".into(),
+        size: 123,
+        cancel: token,
+    };
+    let mut started = false;
+    let mut finished = false;
+    watch(
+        &mut backend,
+        async || pending().await,
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(
+            Instant::now(),
+            vec![
+                (0, DeviceCommand::Upload(file, 1)),
+                (
+                    500,
+                    DeviceCommand::Push(Clip::Text(PUSH_TEXT.into()), Some(2)),
+                ),
+            ],
+        ),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::UploadProgress(1, _) => started = true,
+                DeviceEvent::PushResult(Some(2), Ok(())) => {
+                    assert!(started);
+                    cancel.take().unwrap().send(()).unwrap();
+                }
+                DeviceEvent::UploadResult(1, Err(crate::UploadError::Cancelled)) => {
+                    finished = true;
+                    return ControlFlow::Break(());
+                }
+                _ => panic!("unexpected event"),
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(finished);
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_download_does_not_hold_up_polls_or_pushes() {
     let offer = FileOffer {
         name: "large.zip".to_owned(),
@@ -967,4 +1038,60 @@ async fn universal_clipboard_content_arriving_between_requests_is_reported_not_p
         assert!(update.change.is_none() && !update.skipped);
         assert!(matches!(update.event, Some(DeviceEvent::RemoteClipboard)));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn outbound_zip_does_not_report_its_own_notification_as_unsupported() {
+    let uti = "public.zip-archive";
+    let clip = Clip::OutboundFile {
+        delivery: FileDelivery::Shortcut,
+        bytes: vec![1, 2],
+    };
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "baseline"))
+        .expect_set(
+            SetItem::File {
+                delivery: FileDelivery::Shortcut,
+                bytes: vec![1, 2],
+                id: 11,
+                digest: clip.fingerprint(),
+            },
+            Duration::from_millis(200),
+            Ok(snapshot(2, &[uti], []).change),
+        )
+        .answer(PullPolicy::AllPromised, snapshot(2, &[uti], []))
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "new copy"));
+    let started = Instant::now();
+    let mut signals = VecDeque::from([100, 500]);
+    let mut complete = false;
+    watch(
+        &mut backend,
+        async || match signals.pop_front() {
+            Some(ms) => {
+                sleep_until(started + Duration::from_millis(ms)).await;
+                Ok(NOTIFICATIONS[0].to_owned())
+            }
+            None => pending().await,
+        },
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(started, vec![(10, DeviceCommand::Push(clip, Some(11)))]),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::PushResult(Some(11), Ok(())) => complete = true,
+                other => {
+                    assert!(complete);
+                    assert_clip(Some(other), Clip::Text("new copy".into()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    backend.verify();
 }

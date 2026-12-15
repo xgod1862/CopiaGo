@@ -89,6 +89,12 @@ impl Host<'_> {
             let _ = writeln!(text, "notice={notice}");
         }
         let _ = writeln!(text, "service: {}", service.log_fields());
+        let prefs = self.settings.settings();
+        let _ = writeln!(
+            text,
+            "pc_history={} file_shortcut={} zip_single={}",
+            prefs.pc_history, prefs.file_shortcut, prefs.zip_single_file
+        );
         let _ = writeln!(text, "--- recent log ---");
         for line in diagnostic::recent_lines(LOG_LINES, LOG_BYTES) {
             let _ = writeln!(text, "{}", redact_port_owner(&line));

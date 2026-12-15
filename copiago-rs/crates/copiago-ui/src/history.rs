@@ -71,6 +71,7 @@ pub enum HistoryAction {
     Enable(Source),
     RespondToOffer { id: u64, accept: bool },
     Retry,
+    CancelUpload(u64),
     OpenSettings,
     OpenUpdate,
 }
@@ -87,11 +88,7 @@ pub enum FileHintAction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileHint {
-    TooLarge {
-        bytes: u64,
-        packed: bool,
-        multiple: bool,
-    },
+    BundleSent,
     Paste,
     Unzip,
     Setup,
@@ -107,8 +104,7 @@ impl FileHint {
         match self {
             Self::Setup | Self::Help => 136.0,
             Self::FirstSave | Self::Sent | Self::Failed => 92.0,
-            Self::Enabled | Self::Unzip | Self::Paste => 78.0,
-            Self::TooLarge { .. } => 58.0,
+            Self::BundleSent | Self::Enabled | Self::Unzip | Self::Paste => 78.0,
         }
     }
 
@@ -116,7 +112,7 @@ impl FileHint {
         match self {
             Self::Paste | Self::Unzip => FileHintAction::Setup,
             Self::Setup | Self::Help => FileHintAction::Enable,
-            Self::Enabled | Self::TooLarge { .. } => FileHintAction::Dismiss,
+            Self::Enabled | Self::BundleSent => FileHintAction::Dismiss,
             Self::FirstSave | Self::Sent | Self::Failed => FileHintAction::Help,
         }
     }
@@ -146,6 +142,7 @@ pub struct HistoryStatus {
     pub retry_hint: Option<Message>,
     pub tone: StatusTone,
     pub progress: ProgressState,
+    pub upload_id: Option<u64>,
     pub can_retry: bool,
     pub copied: bool,
 }
@@ -159,6 +156,7 @@ impl Default for HistoryStatus {
             retry_hint: None,
             tone: StatusTone::Muted,
             progress: ProgressState::Hidden,
+            upload_id: None,
             can_retry: false,
             copied: false,
         }
@@ -471,6 +469,7 @@ impl HistoryPage {
                     || (a == FileHintAction::RetryZip && hint == FileHint::Paste)
                     || (a == FileHintAction::Manual && hint == FileHint::Help)
             }),
+            HistoryAction::CancelUpload(id) => self.status.upload_id == Some(id),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),

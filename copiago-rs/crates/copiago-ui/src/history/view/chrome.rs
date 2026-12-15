@@ -35,6 +35,7 @@ pub(super) struct ChromeState {
     tone: StatusTone,
     retry_width: Option<f32>,
     retry_enabled: bool,
+    upload_id: Option<u64>,
     pub(super) copied: bool,
     pub(super) file_hint: Option<(FileHint, f32)>,
     offer: Option<HistoryOffer>,
@@ -54,16 +55,29 @@ impl ChromeState {
         let hide = value.is_empty()
             || (page.status.tone == StatusTone::Success
                 && value.starts_with(tr!(language, "已连接").as_ref()));
-        let retry_width = if !hide && (page.status.can_retry || page.status.retry_hint.is_some()) {
-            Some(
-                measure
-                    .width(&tr!(language, "继续连接"), Font::Regular, NOTE_SIZE)?
-                    .ceil()
-                    + 24.0,
-            )
-        } else {
-            None
-        };
+        let uploading = page.status.upload_id.is_some();
+        let retry_width =
+            if !hide && (uploading || page.status.can_retry || page.status.retry_hint.is_some()) {
+                Some(
+                    measure
+                        .width(
+                            &tr!(
+                                language,
+                                if uploading {
+                                    "取消发送"
+                                } else {
+                                    "继续连接"
+                                }
+                            ),
+                            Font::Regular,
+                            NOTE_SIZE,
+                        )?
+                        .ceil()
+                        + 24.0,
+                )
+            } else {
+                None
+            };
         let activity = match page.status.progress {
             ProgressState::Waiting => Some("等待下一次自动重试"),
             ProgressState::Indeterminate if page.status.retry_hint.is_some() => {
@@ -108,7 +122,8 @@ impl ChromeState {
             detail,
             tone: page.status.tone,
             activity,
-            retry_enabled: page.status.can_retry,
+            retry_enabled: uploading || page.status.can_retry,
+            upload_id: page.status.upload_id,
             copied: page.status.copied,
             retry_width,
             file_hint: None,
@@ -306,15 +321,24 @@ impl Chrome {
                 scene,
                 Rect::new(WIDTH - PAD - width, top - 3.0, width, 26.0),
                 ButtonStyle::Neutral,
-                &tr!(language, "继续连接"),
+                &tr!(
+                    language,
+                    if style.upload_id.is_some() {
+                        "取消发送"
+                    } else {
+                        "继续连接"
+                    }
+                ),
                 &LIGHT_THEME,
             )?
             .with_enabled(style.retry_enabled)?;
             chrome.button(
                 button,
-                style
-                    .retry_enabled
-                    .then_some(HistoryTarget::Action(HistoryAction::Retry)),
+                style.retry_enabled.then_some(HistoryTarget::Action(
+                    style
+                        .upload_id
+                        .map_or(HistoryAction::Retry, HistoryAction::CancelUpload),
+                )),
                 scrolls,
             )?;
         }
@@ -457,6 +481,7 @@ impl Chrome {
                         HistoryAction::OpenSettings => "连接与设置",
                         HistoryAction::OpenUpdate => "发现新版本 {version}，点击查看",
                         HistoryAction::Retry => "继续连接",
+                        HistoryAction::CancelUpload(_) => "取消发送",
                         HistoryAction::Clear(_) if self.state.clear => "确认清空",
                         HistoryAction::Clear(_) => "清空",
                         HistoryAction::Enable(Source::Phone) => "开启 iPhone 剪贴板历史",

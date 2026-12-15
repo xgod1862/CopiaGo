@@ -138,6 +138,19 @@ impl FakeBackend {
 }
 
 impl PasteboardBackend for FakeBackend {
+    async fn upload(
+        &mut self,
+        mut file: crate::Upload,
+        _: u64,
+        progress: &mut dyn FnMut(crate::UploadProgress),
+    ) -> Result<(), crate::UploadError> {
+        progress(crate::UploadProgress {
+            acknowledged: 0,
+            bytes_per_second: 0,
+        });
+        let _ = (&mut file.cancel).await;
+        Err(crate::UploadError::Cancelled)
+    }
     fn fork(&self) -> Self {
         Self(Rc::clone(&self.0))
     }
@@ -732,6 +745,60 @@ async fn a_slow_read_does_not_hold_up_a_push_and_is_dropped_once_superseded() {
     .await
     .unwrap();
     assert_eq!(pushed_at, Some(Duration::from_secs(1)));
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_can_be_cancelled_while_text_pushes_continue() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "before"))
+        .expect_set(SetItem::Text(PUSH_TEXT.into()), Duration::ZERO, Ok(None));
+    let (cancel, token) = tokio::sync::oneshot::channel();
+    let mut cancel = Some(cancel);
+    let file = crate::Upload {
+        file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+        name: "sample".into(),
+        size: 123,
+        cancel: token,
+    };
+    let mut started = false;
+    let mut finished = false;
+    watch(
+        &mut backend,
+        async || pending().await,
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(
+            Instant::now(),
+            vec![
+                (0, DeviceCommand::Upload(file, 1)),
+                (
+                    500,
+                    DeviceCommand::Push(Clip::Text(PUSH_TEXT.into()), Some(2)),
+                ),
+            ],
+        ),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::UploadProgress(1, _) => started = true,
+                DeviceEvent::PushResult(Some(2), Ok(())) => {
+                    assert!(started);
+                    cancel.take().unwrap().send(()).unwrap();
+                }
+                DeviceEvent::UploadResult(1, Err(crate::UploadError::Cancelled)) => {
+                    finished = true;
+                    return ControlFlow::Break(());
+                }
+                _ => panic!("unexpected event"),
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(finished);
     backend.verify();
 }
 

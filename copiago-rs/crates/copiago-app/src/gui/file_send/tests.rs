@@ -1,4 +1,17 @@
 use super::*;
+mod paired;
+
+fn prepare(
+    paths: &[PathBuf],
+    shortcut: bool,
+    zip_single: bool,
+    id: u64,
+) -> Result<(Vec<u8>, FileDelivery), PrepareError> {
+    match prepare_payload(paths, shortcut, zip_single, id, |_, _| Ok(()))? {
+        Payload::Inline(bytes, delivery) => Ok((bytes, delivery)),
+        Payload::Stream { .. } => panic!("expected inline payload"),
+    }
+}
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -66,10 +79,6 @@ fn file_delivery_preserves_names_and_blocks_non_local_input() {
         .read_to_string(&mut contents)
         .unwrap();
     assert_eq!(contents, "hello");
-    assert!(matches!(
-        read_local(&file, 4),
-        Err(PrepareError::TooLarge { multiple: true, .. })
-    ));
     let large = dir.sample("size-check.bin", b"");
     fs::OpenOptions::new()
         .write(true)
@@ -77,14 +86,39 @@ fn file_delivery_preserves_names_and_blocks_non_local_input() {
         .unwrap()
         .set_len(238663304)
         .unwrap();
-    assert_eq!(
-        prepare(&[large], true, true, 1),
-        Err(PrepareError::TooLarge {
-            bytes: 238663304,
-            packed: false,
-            multiple: false
-        })
-    );
+    let Payload::Stream {
+        file: handle,
+        size,
+        name,
+        bundle: false,
+    } = prepare_payload(std::slice::from_ref(&large), true, true, 1, |_, _| Ok(())).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(name, "size-check.bin");
+    assert_eq!(size, 238663304);
+    assert!(fs::OpenOptions::new().write(true).open(&large).is_err());
+    drop(handle);
+    assert!(matches!(
+        prepare_payload(
+            &[large.clone(), file.clone()],
+            false,
+            true,
+            1,
+            |_, _| panic!("must not stage before setup")
+        ),
+        Err(PrepareError::NeedsShortcut)
+    ));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len(MAX_OUTBOUND_BYTES as u64)
+        .unwrap();
+    assert!(matches!(
+        prepare_payload(&[large], true, true, 1, |_, _| Ok(())),
+        Ok(Payload::Stream { .. })
+    ));
     for path in [
         r"\\host\file",
         r"C:\test\..\secret",
@@ -169,4 +203,221 @@ fn paired_file_send() {
             .unwrap();
     });
     assert_eq!(result.get(), Some(Ok(())));
+}
+
+#[test]
+fn small_auto_batches_keep_one_zip_even_with_empty_files() {
+    let dir = Fixture::new();
+    let first = dir.sample("说明.txt", b"hello");
+    let empty = dir.sample("empty.bin", b"");
+    for (id, paths, expected) in [
+        (11, [first.clone(), empty.clone()], "hello"),
+        (12, [dir.sample("blank.txt", b""), empty], ""),
+    ] {
+        let Payload::Stream {
+            file,
+            size,
+            name,
+            bundle: true,
+        } = prepare_payload(&paths, true, id == 11, id, |n, total| {
+            assert!(total > 0 && n <= total);
+            Ok(())
+        })
+        .unwrap()
+        else {
+            panic!("auto-save must download a ZIP even for tiny batches")
+        };
+        assert!(name.starts_with("CopiaGo-") && name.ends_with(".zip"));
+        assert!(size > 0 && size < MAX_OUTBOUND_BYTES as u64);
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut text = String::new();
+        archive
+            .by_index(0)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, expected);
+        assert_eq!(archive.by_name("empty.bin").unwrap().size(), 0);
+        let (_, mode) = prepare(&paths, false, false, id).unwrap();
+        assert_eq!(mode, FileDelivery::Zip);
+    }
+    let (_, mode) = prepare(&[first], true, false, 13).unwrap();
+    assert_eq!(mode, FileDelivery::Shortcut);
+}
+
+#[test]
+fn multi_file_zip_crosses_the_inline_boundary_with_headers_and_releases_storage() {
+    let dir = Fixture::new();
+    let first = dir.sample("a.bin", b"hello");
+    let second = dir.sample("b.bin", b"world");
+    let paths = [first.clone(), second.clone()];
+    // Two stored entries, each with a five-byte name.
+    let limit = MAX_OUTBOUND_BYTES as u64;
+    let overhead = 22 + 2 * (30 + 46 + 2 * 5);
+    let resize = |path: &Path, len| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap()
+    };
+    resize(&first, limit / 2);
+    resize(&second, limit / 2 - overhead);
+    // The boundary matters only for manual paste. Auto-save always keeps the ZIP.
+    let (data, delivery) = prepare(&paths, false, false, 2).unwrap();
+    assert_eq!(delivery, FileDelivery::Zip);
+    assert_eq!(data.len() as u64, limit);
+    drop(data);
+    assert!(matches!(
+        prepare_payload(&paths, true, false, 2, |_, _| Ok(())),
+        Ok(Payload::Stream {size, bundle:true, ..}) if size == limit
+    ));
+    resize(&second, limit / 2 - overhead + 1);
+    assert!(matches!(
+        prepare_payload(&paths, false, false, 2, |_, _| Ok(())),
+        Err(PrepareError::NeedsShortcut)
+    ));
+    let mut last = 0;
+    let Payload::Stream {
+        file,
+        size,
+        name,
+        bundle: true,
+    } = prepare_payload(&paths, true, false, 3, |done, total| {
+        assert!(done >= last && done <= total && done - last <= 256 * 1024);
+        last = done;
+        Ok(())
+    })
+    .unwrap()
+    else {
+        panic!("one byte over should stream")
+    };
+    assert_eq!(size, limit + 1);
+    assert_eq!(last, size - overhead);
+    assert!(name.starts_with("CopiaGo-") && name.ends_with(".zip"));
+    let temp = std::env::temp_dir().join(format!("copiago-{}-3-{name}.tmp", std::process::id()));
+    assert!(temp.exists());
+    assert!(fs::File::open(&temp).is_err());
+    assert_eq!(file.metadata().unwrap().len(), size);
+    let mut file = file;
+    use std::io::Seek;
+    assert_eq!(file.stream_position().unwrap(), 0);
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(zip.len(), 2);
+    for (index, prefix) in [b"hello", b"world"].iter().enumerate() {
+        let mut entry = zip.by_index(index).unwrap();
+        assert_eq!(
+            entry.name(),
+            paths[index].file_name().unwrap().to_str().unwrap()
+        );
+        let mut start = [0; 5];
+        entry.read_exact(&mut start).unwrap();
+        assert_eq!(&start, *prefix);
+        let expected = entry.size() - 5;
+        assert_eq!(io::copy(&mut entry, &mut io::sink()).unwrap(), expected);
+    }
+    drop(zip);
+    assert!(!temp.exists());
+}
+
+#[test]
+fn big_bundle_cancels_and_checks_sources_before_upload() {
+    let dir = Fixture::new();
+    let large = dir.sample("示例.mp4", b"");
+    let second = dir.sample("readme.txt", b"sample");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len((MAX_OUTBOUND_BYTES + 1) as u64)
+        .unwrap();
+    let paths = [large.clone(), second.clone()];
+    let prefix = format!("copiago-{}-4444-CopiaGo-", std::process::id());
+    let staged = || {
+        std::env::temp_dir()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+    };
+    let cancelled = prepare_payload(&paths, true, false, 4444, |n, _| {
+        if n > 0 {
+            assert!(staged());
+            return Err(PrepareError::Cancelled);
+        }
+        Ok(())
+    });
+    assert!(matches!(cancelled, Err(PrepareError::Cancelled)));
+    assert!(!staged());
+    let changed = prepare_payload(&paths, true, true, 4444, |done, _| {
+        if done == 0 {
+            fs::write(&second, b"changed").unwrap();
+        }
+        Ok(())
+    });
+    assert!(matches!(changed, Err(PrepareError::Changed)));
+    assert!(!staged());
+    let Payload::Stream {
+        file, bundle: true, ..
+    } = prepare_payload(&[large.clone(), large, second], true, true, 4444, |_, _| {
+        Ok(())
+    })
+    .unwrap()
+    else {
+        panic!()
+    };
+    let zip = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(
+        zip.file_names().collect::<HashSet<_>>(),
+        HashSet::from(["示例.mp4", "示例 (2).mp4", "readme.txt"])
+    );
+    drop(zip);
+    assert!(!staged());
+}
+
+#[test]
+#[ignore = "requires 9 GiB of free space in the Windows temp folder"]
+fn zip64_bundle_round_trip() {
+    let dir = Fixture::new();
+    let large = dir.sample("movie.bin", b"leading");
+    let size = (1u64 << 32) + 731;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let note = dir.sample("tail.txt", b"end");
+    let Payload::Stream {
+        file,
+        size: zipped,
+        bundle: true,
+        ..
+    } = prepare_payload(&[large, note], true, true, 9090, |_, _| Ok(())).unwrap()
+    else {
+        panic!()
+    };
+    assert!(zipped > size);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let file = runtime.block_on(async {
+        let file = tokio::fs::File::from_std(file);
+        assert_eq!(file.metadata().await.unwrap().len(), zipped);
+        file.into_std().await
+    });
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(zip.len(), 2);
+    let mut tail = String::new();
+    zip.by_name("tail.txt")
+        .unwrap()
+        .read_to_string(&mut tail)
+        .unwrap();
+    assert_eq!(tail, "end");
+    let mut entry = zip.by_name("movie.bin").unwrap();
+    assert_eq!(entry.size(), size);
+    assert_eq!(io::copy(&mut entry, &mut io::sink()).unwrap(), size);
 }

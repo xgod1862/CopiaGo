@@ -130,8 +130,8 @@ impl Settings {
             language: LanguagePreference::from_setting(&language),
             history: read_bool(document, "history", false),
             pc_history: read_bool(document, "pc_history", false),
-            // An older preview allowed turning this on without an installation prompt.
-            file_shortcut: read_bool(document, "file_shortcut_confirmed", false),
+            // The legacy ZIP-only shortcut cannot accept a download URL. Confirm the merged one separately.
+            file_shortcut: read_bool(document, "merged_file_shortcut_confirmed", false),
             zip_single_file: read_bool(document, "zip_single_file", true),
             pull: read_bool(document, "pull", true),
             push: read_bool(document, "push", false),
@@ -151,7 +151,7 @@ impl SettingsChange {
             Self::Language(value) => ("language", to_raw_value(value.as_str())),
             Self::History(value) => ("history", to_raw_value(&value)),
             Self::PcHistory(value) => ("pc_history", to_raw_value(&value)),
-            Self::FileShortcut(value) => ("file_shortcut_confirmed", to_raw_value(&value)),
+            Self::FileShortcut(value) => ("merged_file_shortcut_confirmed", to_raw_value(&value)),
             Self::ZipSingleFile(value) => ("zip_single_file", to_raw_value(&value)),
             Self::Pull(value) => ("pull", to_raw_value(&value)),
             Self::Push(value) => ("push", to_raw_value(&value)),

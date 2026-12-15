@@ -1,4 +1,5 @@
 mod outbound;
+mod upload;
 
 use std::{ops::ControlFlow, path::Path};
 
@@ -165,6 +166,14 @@ impl RsdPasteboard<'_> {
 }
 
 impl PasteboardBackend for RsdPasteboard<'_> {
+    async fn upload(
+        &mut self,
+        file: crate::Upload,
+        id: u64,
+        progress: &mut dyn FnMut(crate::UploadProgress),
+    ) -> Result<(), crate::UploadError> {
+        self.stream_upload(file, id, progress).await
+    }
     fn fork(&self) -> Self {
         Self {
             adapter: self.adapter.clone(),

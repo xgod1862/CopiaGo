@@ -24,7 +24,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
 ] }
 plist = { version = "1", default-features = false }
 sha2 = { version = "0.10", default-features = false }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros", "sync", "io-util"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros", "sync", "io-util", "fs"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 uuid = { version = "1", default-features = false, features = ["v3", "v4"] }
 windows-sys = { version = "0.59", features = [

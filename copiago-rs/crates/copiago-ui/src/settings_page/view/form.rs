@@ -374,7 +374,7 @@ impl Builder<'_> {
             label(
                 scene,
                 self.target(true),
-                &tr!(language, "请在 iPhone 上添加「CopiaGo收文件」"),
+                &tr!(language, "请在 iPhone 上添加「CopiaGo传文件」"),
                 Rect::new(PAD + 16., y, INNER - 146., 27.),
                 Font::Regular,
                 12.,

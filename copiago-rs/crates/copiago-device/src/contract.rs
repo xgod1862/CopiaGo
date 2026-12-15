@@ -28,6 +28,8 @@ pub enum DeviceEvent {
         clip: Clip,
         while_disconnected: bool,
     },
+    UploadProgress(u64, UploadProgress),
+    UploadResult(u64, Result<(), UploadError>),
     FileOffer(FileOffer),
     FileProgress(u64, FileProgress),
     FileResult(u64, Result<ReceivedFile, FileTransferError>),
@@ -72,10 +74,38 @@ pub enum DeviceCommand {
     Push(Clip, Option<u64>),
     /// The host-supplied id is echoed by progress and the terminal result.
     FetchOffer(FileOffer, u64),
+    Upload(Upload, u64),
     /// Pair one USB iPhone when no record exists, or retry a paused connection.
     RequestPair,
     /// Cancel the current operation and remove CopiaGo's wireless pairing records and cached device info.
     Forget,
     Retry,
     Shutdown,
+}
+
+/// One local handle, never a path to be reopened by the device worker.
+/// Dropping the host's sender cancels the queued or active request.
+pub struct Upload {
+    pub file: std::fs::File,
+    pub name: String,
+    pub size: u64,
+    pub cancel: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadProgress {
+    pub acknowledged: u64,
+    pub bytes_per_second: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadError {
+    Busy,
+    Disconnected,
+    Cancelled,
+    Shortcut,
+    AuthorizationTimeout,
+    InvalidRequest,
+    Read,
+    Stalled,
 }

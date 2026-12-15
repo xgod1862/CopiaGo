@@ -25,7 +25,9 @@ pub use connection::{
     WIFI_UNREACHABLE, run_device,
 };
 #[cfg(windows)]
-pub use contract::{ConnState, DeviceCommand, DeviceEvent, FileProgress};
+pub use contract::{
+    ConnState, DeviceCommand, DeviceEvent, FileProgress, Upload, UploadError, UploadProgress,
+};
 #[cfg(windows)]
 pub use pasteboard::{FileTransferError, PasteboardError};
 #[cfg(windows)]

@@ -44,7 +44,7 @@ fn file_shortcut_requires_confirmation_and_can_be_reinstalled() {
     let now = Instant::now();
     fs::write(
         fixture.path().join("settings.json"),
-        br#"{"file_shortcut":true}"#,
+        br#"{"file_shortcut":true,"file_shortcut_confirmed":true}"#,
     )
     .unwrap();
     let mut state = SettingsState::load(fixture.path(), "test");

@@ -104,6 +104,7 @@ impl Host<'_> {
                 }
             }
             HistoryAction::RespondToOffer { id, accept } => self.answer_file_offer(id, accept),
+            HistoryAction::CancelUpload(id) => self.cancel_upload(id),
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
             // The footer link leads to the update card at the top of Settings.

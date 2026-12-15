@@ -27,42 +27,18 @@ impl Chrome {
             &parent,
             Rect::new(PAD, y, INNER, hint.height()),
             12.,
-            if matches!(hint, FileHint::TooLarge { .. }) {
+            if matches!(hint, FileHint::BundleSent) {
                 LIGHT_THEME.file_tint
             } else {
                 LIGHT_THEME.tint
             },
         )?;
-        let size_title;
         let (title, note, extra) = match hint {
-            FileHint::TooLarge {
-                bytes,
-                packed,
-                multiple,
-            } => {
-                let size = format!("{:.1} MiB", bytes as f64 / 1048576.0);
-                size_title = tr!(
-                    lang,
-                    if packed {
-                        "打包后 {size}，上限 32 MiB"
-                    } else if multiple {
-                        "合计至少 {size}，上限 32 MiB"
-                    } else {
-                        "文件 {size}，上限 32 MiB"
-                    },
-                    size = size
-                )
-                .into_owned();
-                (
-                    size_title.as_str(),
-                    if multiple {
-                        "请减少文件数量后再发"
-                    } else {
-                        "文件过大，未发送到 iPhone"
-                    },
-                    "",
-                )
-            }
+            FileHint::BundleSent => (
+                "多个文件已打包发送",
+                "在 iPhone「文件」中打开 下载 › CopiaGo",
+                "轻点 CopiaGo 开头的 ZIP 解压",
+            ),
             FileHint::Paste => (
                 "在 iPhone 的「文件」里长按空白处粘贴",
                 "文件名可能会变",
@@ -82,18 +58,18 @@ impl Chrome {
             FileHint::FirstSave => (
                 "iPhone 提示保存文件时，点「允许一次」或「始终允许」",
                 "打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo",
-                "还没添加「CopiaGo收文件」？",
+                "还没添加「CopiaGo传文件」？",
             ),
             FileHint::Sent => (
                 "请在 iPhone 上确认文件是否已保存",
                 "打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo",
-                "还没添加「CopiaGo收文件」？",
+                "还没添加「CopiaGo传文件」？",
             ),
             FileHint::Help => (ADD_STEPS[0], ADD_STEPS[1], "添加后，回电脑重新发送文件"),
             FileHint::Failed => (
-                "无法启动 iPhone 上的「CopiaGo收文件」",
+                "无法启动 iPhone 上的「CopiaGo传文件」",
                 "请解锁 iPhone 后重新发送",
-                "还没添加「CopiaGo收文件」？",
+                "还没添加「CopiaGo传文件」？",
             ),
         };
         let action = hint.action();

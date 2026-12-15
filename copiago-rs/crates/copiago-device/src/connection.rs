@@ -844,6 +844,7 @@ async fn attempt(
         ready: Cell::new(false),
         outstanding_pushes: RefCell::default(),
         outstanding_file: Cell::new(None),
+        outstanding_upload: Cell::new(None),
         commands: ClipboardQueue::new(MAX_QUEUED_PUSH_BYTES),
     };
     let session = backend.session(
@@ -856,6 +857,10 @@ async fn attempt(
                 DeviceEvent::Status(ConnState::Connected { .. }, _) => active.ready.set(true),
                 DeviceEvent::PushResult(id, _) => {
                     let queued = active.outstanding_pushes.borrow_mut().pop_front();
+                    debug_assert_eq!(queued, Some(*id));
+                }
+                DeviceEvent::UploadResult(id, _) => {
+                    let queued = active.outstanding_upload.take();
                     debug_assert_eq!(queued, Some(*id));
                 }
                 DeviceEvent::FileResult(id, _) => {
@@ -891,6 +896,12 @@ async fn attempt(
             DeviceEvent::PushResult(id, Err(PasteboardError::Disconnected)),
         )?;
     }
+    if let Some(id) = active.outstanding_upload.get() {
+        emit_event(
+            emit,
+            DeviceEvent::UploadResult(id, Err(crate::UploadError::Disconnected)),
+        )?;
+    }
     if let Some(id) = active.outstanding_file.get() {
         emit_event(
             emit,
@@ -906,6 +917,7 @@ struct ActiveSession<'a> {
     ready: Cell<bool>,
     outstanding_pushes: RefCell<VecDeque<Option<u64>>>,
     outstanding_file: Cell<Option<u64>>,
+    outstanding_upload: Cell<Option<u64>>,
     commands: ClipboardQueue,
 }
 
@@ -1057,6 +1069,20 @@ impl Phase<'_> {
                 if result.is_err() {
                     emit_event(emit, DeviceEvent::PushResult(id, result))?;
                 }
+            }
+            Input::Command(DeviceCommand::Upload(upload, id)) => {
+                let error = match self {
+                    Self::Session(active) if active.ready.get() => {
+                        if active.outstanding_upload.get().is_none() {
+                            active.outstanding_upload.set(Some(id));
+                            active.commands.send_upload(upload, id);
+                            return Ok(());
+                        }
+                        crate::UploadError::Busy
+                    }
+                    _ => crate::UploadError::Disconnected,
+                };
+                emit_event(emit, DeviceEvent::UploadResult(id, Err(error)))?;
             }
             Input::Command(DeviceCommand::FetchOffer(offer, id)) => {
                 let result = match self {

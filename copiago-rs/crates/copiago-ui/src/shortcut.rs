@@ -3,11 +3,11 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use windows::{UI::Composition::ContainerVisual, core::Result};
 use windows_numerics::Vector2;
 
-const SHARE_URL: &str = "https://www.icloud.com/shortcuts/4c8823d5be0e4e90b03ac69b904f09b1";
+const SHARE_URL: &str = "https://www.icloud.com/shortcuts/aaa4348b3ce648c88b07a9564a03c124";
 /// Shared by the settings and history QR panels. Each item is a single visible line.
 pub(crate) const ADD_STEPS: [&str; 3] = [
     "用 iPhone 自带的「相机」扫码",
-    "点链接添加「CopiaGo收文件」",
+    "点链接添加「CopiaGo传文件」",
     "保留指令原名，回电脑点「已添加」",
 ];
 pub(crate) fn draw_qr(scene: &PopupScene, parent: &ContainerVisual, x: f32, y: f32) -> Result<()> {

@@ -34,7 +34,7 @@ impl RsdPasteboard<'_> {
                 log("shortcut", "service_missing");
                 return Err(PasteboardError::ShortcutUnavailable);
             }
-            Some(launch_request().inspect_err(|_| log("shortcut", "encode_failed"))?)
+            Some(launch_request(None).inspect_err(|_| log("shortcut", "encode_failed"))?)
         } else {
             None
         };
@@ -109,12 +109,7 @@ impl RsdPasteboard<'_> {
                 PasteboardError::ShortcutRejected
             })?;
             if !launch_accepted(&result) {
-                let code = result
-                    .as_dictionary()
-                    .and_then(|d| d.get("CoreDevice.error"))
-                    .and_then(Value::as_dictionary)
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_signed_integer);
+                let code = launch_error_code(&result);
                 diagnostic::event(format_args!(
                     "event=file_push id={id} stage=shortcut result=rejected code={code:?} duration_ms={}",
                     started.elapsed().as_millis()
@@ -140,7 +135,17 @@ fn check_payload(snapshot: &mut Snapshot, uti: &str, digest: [u8; 32]) -> (Optio
     )
 }
 
-fn launch_accepted(reply: &Value) -> bool {
+// The rest of the error object can include the invocation URL.
+pub(super) fn launch_error_code(reply: &Value) -> Option<i64> {
+    reply
+        .as_dictionary()?
+        .get("CoreDevice.error")?
+        .as_dictionary()?
+        .get("code")?
+        .as_signed_integer()
+}
+
+pub(super) fn launch_accepted(reply: &Value) -> bool {
     reply.as_dictionary().is_some_and(|d| {
         !d.contains_key("CoreDevice.error")
             && d.get("CoreDevice.output")
@@ -149,7 +154,7 @@ fn launch_accepted(reply: &Value) -> bool {
     })
 }
 
-fn launch_request() -> Result<XPCObject, PasteboardError> {
+pub(super) fn launch_request(download: Option<&str>) -> Result<XPCObject, PasteboardError> {
     let mut platform = plist::Dictionary::new();
     platform.insert(
         "__ActivateSuspended".to_owned(),
@@ -160,8 +165,15 @@ fn launch_request() -> Result<XPCObject, PasteboardError> {
     Value::Dictionary(platform)
         .to_writer_xml(&mut opts)
         .map_err(|_| PasteboardError::ShortcutUnavailable)?;
-    // Exact shared shortcut name: CopiaGo收文件. Never interpolate clipboard data.
-    let uri = "shortcuts://run-shortcut?name=CopiaGo%E6%94%B6%E6%96%87%E4%BB%B6";
+    // Exact shared shortcut name: CopiaGo传文件. Never interpolate clipboard data.
+    let uri = "shortcuts://run-shortcut?name=CopiaGo%E4%BC%A0%E6%96%87%E4%BB%B6";
+    let with_input;
+    let uri = if let Some(url) = download {
+        with_input = format!("{uri}&input=text&text={}", super::upload::escape(url));
+        with_input.as_str()
+    } else {
+        uri
+    };
     let args = idevice::xpc!({
         "CoreDevice.CoreDeviceDDIProtocolVersion": XPCObject::Int64(2),
         "CoreDevice.coreDeviceVersion": {
@@ -217,7 +229,7 @@ mod tests {
     }
     #[test]
     fn fixed_shortcut_launch_and_file_types() {
-        let req = launch_request().unwrap();
+        let req = launch_request(None).unwrap();
         let options = req.as_dictionary().unwrap()["CoreDevice.input"]
             .as_dictionary()
             .unwrap()["options"]
@@ -225,7 +237,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             options["payloadURL"].as_dictionary().unwrap()["relative"].as_string(),
-            Some("shortcuts://run-shortcut?name=CopiaGo%E6%94%B6%E6%96%87%E4%BB%B6")
+            Some("shortcuts://run-shortcut?name=CopiaGo%E4%BC%A0%E6%96%87%E4%BB%B6")
         );
         let XPCObject::Data(b) = &options["platformSpecificOptions"] else {
             panic!()

@@ -1098,7 +1098,7 @@ fn push_error(error: PasteboardError, kind: SyncKind) -> Message {
             message!("无法核对 iPhone 剪贴板里的文件，请重新发送")
         }
         PasteboardError::ShortcutRejected | PasteboardError::ShortcutUnavailable => {
-            message!("无法启动「CopiaGo收文件」，请在 CopiaGo 设置中重新添加快捷指令")
+            message!("无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令")
         }
         PasteboardError::UnsupportedPush => {
             message!("暂不支持发送这种内容")

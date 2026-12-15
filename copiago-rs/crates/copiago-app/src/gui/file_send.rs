@@ -1,12 +1,16 @@
 //! PC file history is metadata only. Read the files off the UI thread after Send.
+mod archive;
 #[cfg(test)]
 mod tests;
+mod upload;
+use archive::prepare_payload;
 
 use super::Host;
 use crate::window::WindowWaker;
 use copiago_core::{
     clip::{Clip, FileDelivery, MAX_OUTBOUND_BYTES},
     diagnostic,
+    files::human_size,
     i18n::{Message, message},
 };
 use copiago_ui::history::{FileHint, HistoryRowId, StatusTone};
@@ -26,7 +30,29 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-type Prepared = Result<(Vec<u8>, FileDelivery), PrepareError>;
+use copiago_device::{DeviceCommand, Upload, UploadError, UploadProgress};
+use tokio::sync::oneshot;
+
+enum Payload {
+    Inline(Vec<u8>, FileDelivery),
+    Stream {
+        file: fs::File,
+        name: String,
+        size: u64,
+        bundle: bool,
+    },
+}
+type Prepared = Result<Payload, PrepareError>;
+
+struct ActiveUpload {
+    row: HistoryRowId,
+    id: u64,
+    size: u64,
+    started: Instant,
+    bundle: bool,
+    progress: Option<UploadProgress>,
+    cancel: oneshot::Sender<()>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum PrepareError {
@@ -38,11 +64,10 @@ enum PrepareError {
     ReparsePoint,
     Offline,
     Unsupported,
-    TooLarge {
-        bytes: u64,
-        packed: bool,
-        multiple: bool,
-    },
+    NeedsShortcut,
+    Cancelled,
+    Storage,
+    NoSpace(u64),
     Changed,
     Archive,
 }
@@ -62,10 +87,15 @@ impl PrepareError {
             Self::NonLocalDrive | Self::ReparsePoint | Self::Unsupported => {
                 message!("请先将文件另存到本机，再复制发送")
             }
-            Self::TooLarge { bytes, .. } => message!(
-                "文件过大：{size}，上限 32 MiB",
-                size = format!("{:.1} MiB", *bytes as f64 / 1048576.0)
+            Self::NeedsShortcut => {
+                message!("大文件需要「CopiaGo传文件」。添加快捷指令后，请重新发送")
+            }
+            Self::Cancelled => message!("已取消发送"),
+            Self::NoSpace(bytes) => message!(
+                "电脑临时目录空间不足，打包需要约 {size}",
+                size = human_size(*bytes)
             ),
+            Self::Storage => message!("无法创建临时 ZIP，请检查电脑临时目录的空间和权限"),
             Self::Empty => message!("发送空文件前，请在设置中开启「单文件打包为 ZIP」"),
             Self::Changed => message!("文件已更改，请重新复制"),
             Self::Archive => message!("打包失败，请重新复制"),
@@ -78,16 +108,23 @@ impl From<io::Error> for PrepareError {
     }
 }
 
+enum JobMessage {
+    Packing(u64, u64),
+    Ready(Prepared),
+}
+
 struct Job {
     row: HistoryRowId,
     id: u64,
     started: Instant,
-    rx: mpsc::Receiver<Prepared>,
+    rx: mpsc::Receiver<JobMessage>,
+    packing: Option<(u64, u64)>,
 }
 
 pub(super) struct FileSender {
     wake: WindowWaker,
     job: Option<Job>,
+    upload: Option<ActiveUpload>,
     pub(super) first: bool,
 }
 
@@ -96,16 +133,30 @@ impl FileSender {
         Self {
             wake,
             job: None,
+            upload: None,
             first: false,
         }
     }
     pub(super) fn cancel_row(&mut self, row: HistoryRowId) {
-        if self.job.as_ref().is_some_and(|j| j.row == row) {
+        if self.job.as_ref().is_some_and(|j| j.row == row)
+            || self.upload.as_ref().is_some_and(|j| j.row == row)
+        {
             self.cancel("row_deleted");
         }
     }
 
     pub(super) fn cancel(&mut self, reason: &'static str) -> Option<HistoryRowId> {
+        if let Some(task) = self.upload.take() {
+            diagnostic::event(format_args!(
+                "event=file_upload id={} stage=cancel reason={reason} bundle={} queue_to_cancel_ms={} acknowledged={}",
+                task.id,
+                task.bundle,
+                task.started.elapsed().as_millis(),
+                task.progress.map_or(0, |p| p.acknowledged)
+            ));
+            let _ = task.cancel.send(());
+            return Some(task.row);
+        }
         let job = self.job.take()?;
         diagnostic::event(format_args!(
             "event=file_push id={} stage=prepare result=cancelled reason={reason} duration_ms={}",
@@ -163,14 +214,14 @@ impl Host<'_> {
         paths: Vec<PathBuf>,
         retry_zip: bool,
     ) {
-        if self.sender.job.is_some() || self.pushes.file_pending() {
+        if self.sender.job.is_some() || self.sender.upload.is_some() || self.pushes.file_pending() {
             diagnostic::event(format_args!("event=file_push stage=prepare result=busy"));
             self.set_status(message!("文件正在发送，请稍候"), StatusTone::Muted);
             return;
         }
         let shortcut = !retry_zip && self.settings.settings().file_shortcut;
         let zip_single = retry_zip || self.settings.settings().zip_single_file;
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel();
         let wake = self.sender.wake;
         let started = Instant::now();
         let id = self.pushes.allocate();
@@ -181,8 +232,17 @@ impl Host<'_> {
         let thread = thread::Builder::new()
             .name("file-send".into())
             .spawn(move || {
-                let result = prepare(&paths, shortcut, zip_single, id);
-                if tx.send(result).is_ok() && !wake.file_answer() {
+                let mut last = None;
+                let result = prepare_payload(&paths, shortcut, zip_single, id, |done, total| {
+                    if last.is_none_or(|t: Instant| t.elapsed().as_millis() >= 200) {
+                        tx.send(JobMessage::Packing(done, total))
+                            .map_err(|_| PrepareError::Cancelled)?;
+                        last = Some(Instant::now());
+                        wake.file_answer();
+                    }
+                    Ok(())
+                });
+                if tx.send(JobMessage::Ready(result)).is_ok() && !wake.file_answer() {
                     diagnostic::event(format_args!(
                         "event=file_push id={id} stage=prepare result=wake_failed"
                     ));
@@ -201,6 +261,7 @@ impl Host<'_> {
             row,
             id,
             started,
+            packing: None,
             rx,
         });
         self.history_page.sending(row);
@@ -212,36 +273,99 @@ impl Host<'_> {
     }
 
     pub(super) fn file_prepared(&mut self, now: Instant) {
-        let Some(job) = self.sender.job.take() else {
+        let Some(mut job) = self.sender.job.take() else {
             return;
         };
-        let result = match job.rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => {
-                self.sender.job = Some(job);
-                return;
+        let mut changed = false;
+        let result = loop {
+            match job.rx.try_recv() {
+                Ok(JobMessage::Ready(result)) => break result,
+                Ok(JobMessage::Packing(done, total)) => {
+                    job.packing = Some((done, total));
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.sender.job = Some(job);
+                    if changed {
+                        self.redraw(now);
+                    }
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break Err(PrepareError::WorkerExited),
             }
-            Err(mpsc::TryRecvError::Disconnected) => Err(PrepareError::WorkerExited),
         };
         let Job {
             row, id, started, ..
         } = job;
         let ms = started.elapsed().as_millis();
-        if self.settings.forgetting()
-            || !matches!(
-                self.settings.connection().phase,
-                copiago_ui::settings_page::ConnectionPhase::Connected { .. }
-            )
-        {
-            diagnostic::event(format_args!(
-                "event=file_push id={id} stage=enqueue result=disconnected duration_ms={ms}"
-            ));
-            self.history_page.send_failed(row);
-            self.redraw(now);
-            return;
-        }
+        let phase = self.settings.connection().phase;
+        let transport = match phase {
+            copiago_ui::settings_page::ConnectionPhase::Connected { wireless }
+                if !self.settings.forgetting() =>
+            {
+                if wireless {
+                    "wifi"
+                } else {
+                    "usb"
+                }
+            }
+            _ => {
+                diagnostic::event(format_args!(
+                    "event=file_push id={id} stage=enqueue result=disconnected duration_ms={ms}"
+                ));
+                self.history_page.send_failed(row);
+                self.redraw(now);
+                return;
+            }
+        };
         match result {
-            Ok((bytes, delivery)) => {
+            Ok(Payload::Stream {
+                file,
+                name,
+                size,
+                bundle,
+            }) => {
+                let (cancel, rx) = oneshot::channel();
+                let upload = Upload {
+                    file,
+                    name,
+                    size,
+                    cancel: rx,
+                };
+                match self
+                    .worker
+                    .commands
+                    .try_send(DeviceCommand::Upload(upload, id))
+                {
+                    Ok(()) => {
+                        diagnostic::event(format_args!(
+                            "event=file_upload id={id} stage=queued transport={transport} bundle={bundle} total={size} prepare_ms={ms}"
+                        ));
+                        self.sender.upload = Some(ActiveUpload {
+                            row,
+                            id,
+                            size,
+                            started: Instant::now(),
+                            bundle,
+                            progress: None,
+                            cancel,
+                        });
+                    }
+                    Err(error) => {
+                        use tokio::sync::mpsc::error::TrySendError;
+                        let reason = match error {
+                            TrySendError::Full(_) => "full",
+                            TrySendError::Closed(_) => "closed",
+                        };
+                        diagnostic::event(format_args!(
+                            "event=file_upload id={id} stage=queue result=failed reason={reason} transport={transport} bundle={bundle} total={size} prepare_ms={ms}"
+                        ));
+                        self.history_page.send_failed(row);
+                        self.report_send(message!("无法准备文件，请重试"));
+                    }
+                }
+            }
+            Ok(Payload::Inline(bytes, delivery)) => {
                 diagnostic::event(format_args!(
                     "event=file_push id={id} stage=prepared mode={} bytes={} duration_ms={ms}",
                     delivery.label(),
@@ -258,35 +382,13 @@ impl Host<'_> {
                 diagnostic::event(format_args!(
                     "event=file_push id={id} stage=prepare result={err:?} duration_ms={ms}"
                 ));
-                self.history_page.send_failed(row);
-                if let PrepareError::TooLarge {
-                    bytes,
-                    packed,
-                    multiple,
-                } = err
-                {
-                    diagnostic::event(format_args!(
-                        "event=file_limit id={id} bytes={bytes} limit_bytes={MAX_OUTBOUND_BYTES} packed={packed} multiple={multiple}"
-                    ));
-                    self.history_page.show_file_hint(
-                        row,
-                        FileHint::TooLarge {
-                            bytes,
-                            packed,
-                            multiple,
-                        },
-                    );
-                    if self.popup.visible()
-                        && self.popup.screen() == super::Screen::History
-                        && self.history_page.selected() == Some(row)
-                    {
-                        self.history_notice = None;
-                    } else {
-                        self.report_send(err.notice());
-                    }
+                if err == PrepareError::NeedsShortcut {
+                    self.history_page.cancel_sending();
+                    self.history_page.show_file_hint(row, FileHint::Setup);
                 } else {
-                    self.report_send(err.notice());
+                    self.history_page.send_failed(row);
                 }
+                self.report_send(err.notice());
             }
         }
         self.redraw(now);
@@ -307,7 +409,7 @@ impl Host<'_> {
             FileDelivery::Shortcut if std::mem::take(&mut self.sender.first) => (
                 FileHint::FirstSave,
                 message!(
-                    "若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo收文件」时，可在电脑设置中重新添加快捷指令。"
+                    "若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo传文件」时，可在电脑设置中重新添加快捷指令。"
                 ),
             ),
             FileDelivery::Shortcut => (
@@ -352,7 +454,7 @@ fn normal_path(path: &Path) -> bool {
             .all(|part| !part.is_empty() && !part.ends_with([' ', '.']))
 }
 
-fn local_file(path: &Path) -> Result<fs::File, PrepareError> {
+fn check_local_drive(path: &Path) -> Result<(), PrepareError> {
     if !normal_path(path) {
         return Err(PrepareError::Unsupported);
     }
@@ -361,6 +463,12 @@ fn local_file(path: &Path) -> Result<fs::File, PrepareError> {
     if !matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3) {
         return Err(PrepareError::NonLocalDrive);
     }
+    Ok(())
+}
+
+fn open_local(path: &Path, inline_limit: u64) -> Result<(fs::File, u64), PrepareError> {
+    check_local_drive(path)?;
+    let mut stream = false;
     for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let meta = fs::symlink_metadata(component)?;
         if meta.file_attributes() & FILE_ATTRIBUTE_OFFLINE != 0 {
@@ -369,6 +477,9 @@ fn local_file(path: &Path) -> Result<fs::File, PrepareError> {
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(PrepareError::ReparsePoint);
         }
+        if component == path && meta.len() > inline_limit {
+            stream = true;
+        }
         if component == path && meta.is_dir() {
             return Err(PrepareError::Directory);
         }
@@ -376,7 +487,12 @@ fn local_file(path: &Path) -> Result<fs::File, PrepareError> {
             return Err(PrepareError::Unsupported);
         }
     }
-    let file = fs::OpenOptions::new()
+    let mut options = fs::OpenOptions::new();
+    if stream {
+        // No writes or replacements for the lifetime of a streaming download.
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let file = options
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -384,111 +500,9 @@ fn local_file(path: &Path) -> Result<fs::File, PrepareError> {
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(PrepareError::Unsupported);
     }
-    Ok(file)
-}
-
-fn read_local(path: &Path, remaining: usize) -> Result<Vec<u8>, PrepareError> {
-    let mut file = local_file(path)?;
-    let before = file.metadata()?;
-    if before.len() > remaining as u64 {
-        let multiple = before.len() <= MAX_OUTBOUND_BYTES as u64;
-        let bytes = if multiple {
-            (MAX_OUTBOUND_BYTES - remaining) as u64 + before.len()
-        } else {
-            before.len()
-        };
-        return Err(PrepareError::TooLarge {
-            bytes,
-            packed: false,
-            multiple,
-        });
-    }
-    let mut bytes = Vec::with_capacity(before.len() as usize);
-    (&mut file).take(before.len() + 1).read_to_end(&mut bytes)?;
-    if before.len() != bytes.len() as u64
-        || before.last_write_time() != file.metadata()?.last_write_time()
-    {
+    // Fail closed if a small source grew across the stream boundary before open.
+    if !stream && meta.len() > inline_limit {
         return Err(PrepareError::Changed);
     }
-    Ok(bytes)
-}
-
-fn prepare(paths: &[PathBuf], shortcut: bool, zip_single: bool, id: u64) -> Prepared {
-    if !(1..=128).contains(&paths.len()) {
-        return Err(PrepareError::Unsupported);
-    }
-    let mut names = HashSet::new();
-    let mut renamed = 0;
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let mut remaining = MAX_OUTBOUND_BYTES;
-    for (index, path) in paths.iter().enumerate() {
-        let name = path
-            .file_name()
-            .and_then(|x| x.to_str())
-            .ok_or(PrepareError::Unsupported)?;
-        let data = read_local(path, remaining).inspect_err(|_| {
-            diagnostic::event(format_args!(
-                "event=file_push id={id} stage=read result=failed item={} bytes_before_failure={}",
-                index + 1,
-                MAX_OUTBOUND_BYTES - remaining
-            ))
-        })?;
-        if !shortcut && !zip_single && paths.len() == 1 {
-            if data.is_empty() {
-                return Err(PrepareError::Empty);
-            }
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let uti = copiago_core::clip::FILE_TYPES
-                .iter()
-                .find_map(|&(suffix, ty)| ext.eq_ignore_ascii_case(suffix).then_some(ty))
-                .unwrap_or("public.data");
-            return Ok((data, FileDelivery::Direct(uti)));
-        }
-        remaining -= data.len();
-        // ZIP entries never contain paths. Keep both files on case-insensitive volumes.
-        let mut unique = name.to_owned();
-        let mut n = 2;
-        while !names.insert(unique.to_lowercase()) {
-            unique = match name.rsplit_once('.') {
-                Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-                _ => format!("{name} ({n})"),
-            };
-            n += 1;
-        }
-        if n > 2 {
-            renamed += 1;
-        }
-        zip.start_file(unique, opts)
-            .map_err(|_| PrepareError::Archive)?;
-        zip.write_all(&data).map_err(|_| PrepareError::Archive)?;
-    }
-    diagnostic::event(format_args!(
-        "event=file_push id={id} stage=archive input_bytes={} renamed={}",
-        MAX_OUTBOUND_BYTES - remaining,
-        renamed
-    ));
-    let mut data = zip
-        .finish()
-        .map_err(|_| PrepareError::Archive)?
-        .into_inner();
-    if data.len() > MAX_OUTBOUND_BYTES {
-        return Err(PrepareError::TooLarge {
-            bytes: data.len() as u64,
-            packed: true,
-            multiple: paths.len() > 1,
-        });
-    }
-    data.shrink_to_fit();
-    Ok((
-        data,
-        if shortcut {
-            FileDelivery::Shortcut
-        } else {
-            FileDelivery::Zip
-        },
-    ))
+    Ok((file, meta.len()))
 }

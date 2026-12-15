@@ -167,6 +167,12 @@ async fn deliver(
 ) {
     let mut dead = Vec::new();
     for (&hp, tx) in handles.iter() {
+        // The connecting side may abandon an accepted stream while its
+        // result is still in the oneshot, before any StreamHandle exists.
+        if tx.is_closed() {
+            dead.push(hp);
+            continue;
+        }
         match adapter.uncache_all(hp) {
             Ok(buf) if !buf.is_empty() => {
                 if tx.send(Ok(buf)).is_err() {
@@ -531,13 +537,7 @@ impl AdapterHandle {
     }
 }
 
-/// A `Send + Sync + 'static` stream produced by [`AdapterHandle::connect`].
-///
-/// Implements [`tokio::io::AsyncRead`] and [`tokio::io::AsyncWrite`], so it can
-/// be used anywhere a Tokio I/O stream is expected.
-///
-/// Dropping this handle automatically sends a `Close` message to the background
-/// task, which sends a TCP FIN and cleans up connection state.
+/// A single inbound connection reserved within the current tunnel.
 pub struct IncomingStream {
     port: u16,
     result: oneshot::Receiver<ConnectResult>,
@@ -562,6 +562,13 @@ impl IncomingStream {
     }
 }
 
+/// A `Send + Sync + 'static` stream produced by [`AdapterHandle::connect`].
+///
+/// Implements [`tokio::io::AsyncRead`] and [`tokio::io::AsyncWrite`], so it can
+/// be used anywhere a Tokio I/O stream is expected.
+///
+/// Dropping this handle automatically sends a `Close` message to the background
+/// task, which sends a TCP FIN and cleans up connection state.
 #[derive(Debug)]
 pub struct StreamHandle {
     host_port: u16,

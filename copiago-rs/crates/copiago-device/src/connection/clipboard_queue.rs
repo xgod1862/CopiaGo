@@ -48,6 +48,14 @@ impl ClipboardQueue {
         self.incoming.notify_one();
     }
 
+    pub(super) fn send_upload(&self, upload: crate::Upload, id: u64) {
+        self.pending
+            .borrow_mut()
+            .commands
+            .push_back(DeviceCommand::Upload(upload, id));
+        self.incoming.notify_one();
+    }
+
     pub(super) async fn recv(&self) -> DeviceCommand {
         loop {
             if let Some(command) = self.pop() {

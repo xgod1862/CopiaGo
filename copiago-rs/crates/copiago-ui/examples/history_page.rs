@@ -610,11 +610,7 @@ mod example {
                 FileHint::Sent,
                 FileHint::Failed,
                 FileHint::Help,
-                FileHint::TooLarge {
-                    bytes: 238663304,
-                    packed: false,
-                    multiple: false,
-                },
+                FileHint::BundleSent,
             ] {
                 driver.page.show_file_hint(row, hint);
                 driver.refresh(scene, Instant::now())?;
@@ -644,7 +640,67 @@ mod example {
                     }
                 );
             }
-            println!("file_send_hint_and_qr=true");
+            driver.page.clear_file_hint();
+            for (message, progress) in [
+                (
+                    message!(
+                        "正在打包 ZIP · {done} / {total}",
+                        done = "1.2 GB",
+                        total = "5.1 GB"
+                    ),
+                    ProgressState::Determinate(0.23),
+                ),
+                (
+                    message!("等待 iPhone 下载。请解锁手机，如提示连接，请点「允许」"),
+                    ProgressState::Indeterminate,
+                ),
+                (
+                    message!(
+                        "发送中 {percent}% · {sent} / {total} · {speed}/秒",
+                        percent = 56,
+                        sent = "1.7 GB",
+                        total = "3.0 GB",
+                        speed = "22.4 MB"
+                    ),
+                    ProgressState::Determinate(0.56),
+                ),
+            ] {
+                driver.page.set_status(HistoryStatus {
+                    connection: Status::Connected,
+                    upload_id: Some(7),
+                    detail: Some(message),
+                    progress,
+                    ..Default::default()
+                });
+                let now = Instant::now();
+                driver.refresh(scene, now)?;
+                let view = driver.view.as_ref().unwrap();
+                let target = HistoryTarget::Action(HistoryAction::CancelUpload(7));
+                let rect = view
+                    .controls(&driver.page, now)
+                    .into_iter()
+                    .find(|c| c.target == target)
+                    .and_then(|c| c.bounds)
+                    .expect("upload cancel visible");
+                assert_eq!(
+                    view.hit(
+                        Vector2::new(rect.x + rect.width / 2., rect.y + rect.height / 2.),
+                        now
+                    ),
+                    Some(target)
+                );
+                assert!(
+                    driver
+                        .page
+                        .activate(HistoryTarget::Action(HistoryAction::CancelUpload(6)), now)
+                        .is_none()
+                );
+                assert_eq!(
+                    driver.page.activate(target, now),
+                    Some(HistoryAction::CancelUpload(7))
+                );
+            }
+            println!("file_send_hint_and_qr=true upload_cancel=true");
             return Ok(());
         }
         assert_probe_thumbnails(&host, &mut driver, probe)?;

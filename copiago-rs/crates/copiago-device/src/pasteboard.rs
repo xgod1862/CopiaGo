@@ -112,6 +112,12 @@ trait PasteboardBackend {
         uti: &str,
     ) -> Result<Vec<u8>, PasteboardError>;
     async fn set(&mut self, item: SetItem) -> Result<Option<PasteboardChange>, PasteboardError>;
+    async fn upload(
+        &mut self,
+        file: crate::Upload,
+        id: u64,
+        progress: &mut dyn FnMut(crate::UploadProgress),
+    ) -> Result<(), crate::UploadError>;
     async fn fetch_file(
         &mut self,
         offer: FileOffer,
@@ -301,15 +307,18 @@ async fn watch_updates(
         return Ok(None);
     }
 
-    // Three lanes that never wait for one another: reading the phone (polls and
+    // Four lanes that never wait for one another: reading the phone (polls and
     // change notifications, in order), writing to it (pushes, in order), and file
-    // downloads. Before, one slow image read or a large file held up every push.
+    // downloads and uploads. Before, one slow image read or a large file held up every push.
     // A lane's backend is `None` while its request runs and comes back with the result.
     let mut reader = Some(backend.fork());
     let mut writer = Some(backend.fork());
     let mut downloader = Some(backend.fork());
     let mut reading = pin!(OptionFuture::default());
     let mut writing = pin!(OptionFuture::default());
+    let mut uploading = pin!(OptionFuture::default());
+    let mut upload_active = false;
+    let (upload_tx, mut uploads) = mpsc::unbounded_channel();
     let mut fetching = pin!(OptionFuture::default());
     let (progress_sender, mut progress) = mpsc::unbounded_channel();
     // A command taken from the queue whose lane is busy. No more are taken until it
@@ -331,6 +340,16 @@ async fn watch_updates(
     loop {
         tokio::select! {
             command = next_command(), if deferred.is_none() => match command {
+                Some(DeviceCommand::Upload(file, id)) => {
+                    if upload_active {
+                        if emit(DeviceEvent::UploadResult(id, Err(crate::UploadError::Busy))).is_break() {
+                            return Ok(None);
+                        }
+                    } else {
+                        upload_active = true;
+                        uploading.set(Some(upload_lane(backend.fork(), file, id, upload_tx.clone())).into());
+                    }
+                }
                 Some(command @ (DeviceCommand::Push(..) | DeviceCommand::FetchOffer(..))) => {
                     deferred = Some(command);
                 }
@@ -348,6 +367,23 @@ async fn watch_updates(
                 }
                 let result = result.map(|change| state.finish_push(change));
                 if emit(DeviceEvent::PushResult(id, result)).is_break() {
+                    return Ok(None);
+                }
+            }
+            Some((id, result)) = uploading.as_mut(), if upload_active => {
+                uploading.set(None.into());
+                upload_active = false;
+                while let Ok((id, report)) = uploads.try_recv() {
+                    if emit(DeviceEvent::UploadProgress(id, report)).is_break() {
+                        return Ok(None);
+                    }
+                }
+                if emit(DeviceEvent::UploadResult(id, result)).is_break() {
+                    return Ok(None);
+                }
+            }
+            Some((id, report)) = uploads.recv() => {
+                if emit(DeviceEvent::UploadProgress(id, report)).is_break() {
                     return Ok(None);
                 }
             }
@@ -557,6 +593,20 @@ async fn write_lane<B: PasteboardBackend>(
         ));
     }
     (lane, id, result)
+}
+
+async fn upload_lane(
+    mut lane: impl PasteboardBackend,
+    file: crate::Upload,
+    id: u64,
+    progress: mpsc::UnboundedSender<(u64, crate::UploadProgress)>,
+) -> (u64, Result<(), crate::UploadError>) {
+    let result = lane
+        .upload(file, id, &mut |report| {
+            let _ = progress.send((id, report));
+        })
+        .await;
+    (id, result)
 }
 
 async fn fetch_lane<B: PasteboardBackend>(

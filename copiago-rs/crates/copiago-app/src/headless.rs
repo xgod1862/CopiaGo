@@ -237,6 +237,7 @@ impl Host<'_> {
                     .event("push_failed", format_args!("reason={error}"));
             }
             DeviceEvent::FileOffer(offer) => self.on_file_offer(offer),
+            DeviceEvent::UploadProgress(..) | DeviceEvent::UploadResult(..) => {}
             DeviceEvent::FileProgress(id, progress) => self.log.event(
                 "file_progress",
                 format_args!(

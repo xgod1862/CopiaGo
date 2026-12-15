@@ -361,19 +361,19 @@ CopiaGo 新版本下载失败	Could not download the new version of CopiaGo.
 无法核对 iPhone 剪贴板里的文件，请重新发送	Could not verify the iPhone clipboard. Send again.
 在「文件」中粘贴，再轻点 ZIP 解压	Paste in Files, then tap the ZIP to unzip.
 用 iPhone 自带的「相机」扫码	Scan with your iPhone Camera.
-点链接添加「CopiaGo收文件」	Tap the link to add CopiaGo收文件.
+点链接添加「CopiaGo传文件」	Tap the link to add CopiaGo传文件.
 保留指令原名，回电脑点「已添加」	Keep its name. Click Added on PC.
 下次发送时，iPhone 会自动保存文件	iPhone will auto-save future files.
 如果 iPhone 询问能否保存文件，	If iPhone asks to save files, tap
 点「允许一次」或「始终允许」	Allow Once or Always Allow.
 iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPhone, tap Allow Once or Always Allow to save.
 打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo	Files › Browse › On My iPhone › Downloads › CopiaGo.
-还没添加「CopiaGo收文件」？	Missing CopiaGo收文件?
+还没添加「CopiaGo传文件」？	Missing CopiaGo传文件?
 请在 iPhone 上确认文件是否已保存	Check if the file was saved on your iPhone.
 添加后，回电脑重新发送文件	Then resend the file on your PC.
-无法启动 iPhone 上的「CopiaGo收文件」	Could not start CopiaGo收文件 on your iPhone.
+无法启动 iPhone 上的「CopiaGo传文件」	Could not start CopiaGo传文件 on your iPhone.
 请解锁 iPhone 后重新发送	Unlock your iPhone and send again.
-无法启动「CopiaGo收文件」，请在 CopiaGo 设置中重新添加快捷指令	Could not run CopiaGo收文件. Re-add the shortcut in CopiaGo settings.
+无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令	Could not run CopiaGo传文件. Re-add the shortcut in CopiaGo settings.
 通过快捷指令自动保存文件	Auto-save files via Shortcuts
 手机剪贴板已变化，请重新发送	Phone clipboard changed. Send again.
 暂不支持发送这种内容	This content cannot be sent.
@@ -383,18 +383,20 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 不能直接发送文件夹，请先在电脑上压缩为 ZIP	Zip the folder on your PC before sending it.
 请先把云端文件下载到电脑，再复制发送	Download the cloud file to your PC, then copy and send it.
 请先将文件另存到本机，再复制发送	Save a local copy on your PC, then copy and send it.
-文件过大：{size}，上限 32 MiB	Too large: {size}. Limit: 32 MiB.
-文件 {size}，上限 32 MiB	File: {size}. Limit: 32 MiB.
-打包后 {size}，上限 32 MiB	ZIP: {size}. Limit: 32 MiB.
-合计至少 {size}，上限 32 MiB	At least {size}. Limit: 32 MiB.
-请减少文件数量后再发	Send fewer files at a time.
-文件过大，未发送到 iPhone	Too large to send to iPhone.
+电脑临时目录空间不足，打包需要约 {size}	Not enough space in the PC temp folder. Packing needs about {size}.
+无法创建临时 ZIP，请检查电脑临时目录的空间和权限	Could not create the temporary ZIP. Check free space and permissions for the PC’s temp folder.
+正在打包 ZIP · {done} / {total}	Packing ZIP · {done} / {total}
+已发送 ZIP，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中轻点解压	ZIP sent. In Files → On My iPhone → Downloads → CopiaGo, tap the ZIP to extract it.
+已发送 ZIP，请在 iPhone 上轻点解压	ZIP sent. Tap it on your iPhone to extract it.
+多个文件已打包发送	Files sent as one ZIP
+在 iPhone「文件」中打开 下载 › CopiaGo	In Files, open Downloads › CopiaGo
+轻点 CopiaGo 开头的 ZIP 解压	Tap the CopiaGo ZIP to extract it.
 文件已更改，请重新复制	File changed. Copy it again.
 打包失败，请重新复制	Could not create the ZIP. Copy again.
 无法记录文件，请复制本机文件	Could not record files. Copy local files.
 文件正在发送，请稍候	A file is being sent. Please wait.
 请在 iPhone 的「文件」中查看「我的 iPhone → 下载 → CopiaGo」。未找到文件时，可在 CopiaGo 设置中重新添加快捷指令。	Check Files › On My iPhone › Downloads › CopiaGo. If the file is missing, re-add the shortcut in CopiaGo settings.
-若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo收文件」时，可在电脑设置中重新添加快捷指令。	If iPhone asks to save, tap Allow Once or Always Allow. If CopiaGo收文件 is missing, re-add it in CopiaGo settings on your PC.
+若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo传文件」时，可在电脑设置中重新添加快捷指令。	If iPhone asks to save, tap Allow Once or Always Allow. If CopiaGo传文件 is missing, re-add it in CopiaGo settings on your PC.
 已请求自动保存	Auto-save requested
 已把文件打包成 ZIP	Sent as a ZIP archive.
 在 iPhone 的「文件」里长按空白处粘贴	In Files on iPhone, hold to paste.
@@ -403,7 +405,18 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 在 iPhone 的「文件」里长按空白处粘贴。没有「粘贴」时，回电脑点「改发 ZIP」。	Touch and hold in Files on iPhone. If Paste is missing, click Send as ZIP on the PC.
 手动粘贴时，单文件打包为 ZIP	ZIP single files for manual paste
 关闭后，iPhone 可能更改文件名	When off, iPhone may rename files.
-请在 iPhone 上添加「CopiaGo收文件」	Add CopiaGo收文件 on iPhone.
+请在 iPhone 上添加「CopiaGo传文件」	Add CopiaGo传文件 on iPhone.
 发送空文件前，请在设置中开启「单文件打包为 ZIP」	Turn on ZIP single files for manual paste in Settings before sending empty files.
 在电脑上复制的文字、图片和文件会出现在这里	Text, images and files copied on this PC appear here.
 开启后记录文字、图片和本机文件位置	Save text, images and local file references.
+取消发送	Cancel
+已取消发送	Sending cancelled
+大文件需要「CopiaGo传文件」。添加快捷指令后，请重新发送	Large files require CopiaGo传文件. Add the shortcut, then send again.
+等待 iPhone 下载。请解锁手机，如提示连接，请点「允许」	Waiting for your iPhone. Unlock it and allow the connection if asked.
+发送中 {percent}% · {sent} / {total} · {speed}/秒	Sending {percent}% · {sent} / {total} · {speed}/s
+电脑已发送，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中确认	Sent from PC. Check Files → On My iPhone → Downloads → CopiaGo.
+电脑已发送，请在 iPhone 上确认保存	Sent from PC. Check the saved file on your iPhone.
+未收到下载请求。请解锁 iPhone，确认已添加快捷指令后重发	No download request. Unlock your iPhone, check the shortcut and send again.
+下载请求无效，请重新发送文件	Invalid download request. Send the file again.
+文件发送中断，请在 iPhone 连接后重新发送	Transfer interrupted. Reconnect your iPhone and send again.
+文件发送超时，请检查连接后重新发送	Transfer timed out. Check the connection and send again.

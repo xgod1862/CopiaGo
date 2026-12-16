@@ -50,6 +50,8 @@ pub struct Settings {
     pub history: bool,
     pub pc_history: bool,
     pub file_shortcut: bool,
+    /// The installed shortcut understands versioned manifests and save receipts.
+    pub unified_file_shortcut: bool,
     pub zip_single_file: bool,
     pub pull: bool,
     pub push: bool,
@@ -77,6 +79,7 @@ pub enum SettingsChange {
     History(bool),
     PcHistory(bool),
     FileShortcut(bool),
+    ConfirmUnifiedShortcut,
     ZipSingleFile(bool),
     Pull(bool),
     Push(bool),
@@ -100,9 +103,14 @@ impl Settings {
         Ok(Self::from_document(&document))
     }
 
-    /// Updates one key atomically and returns the effective settings after the update.
+    /// Updates the requested setting atomically, including its protocol selection.
     /// A missing or malformed document is replaced with a new object.
     pub fn update(data_dir: &Path, change: SettingsChange) -> io::Result<Self> {
+        let shortcut = match &change {
+            SettingsChange::ConfirmUnifiedShortcut => Some(true),
+            SettingsChange::FileShortcut(_) => Some(false),
+            _ => None,
+        };
         let (key, value) = change.into_entry()?;
         let _guard = WRITE_LOCK
             .lock()
@@ -117,6 +125,16 @@ impl Settings {
             Err(error) => return Err(error),
         };
         document.insert(key.to_owned(), value);
+        if let Some(unified) = shortcut {
+            if unified {
+                document.insert(
+                    "manifest_file_shortcut_confirmed".into(),
+                    to_raw_value(&true)?,
+                );
+            } else {
+                document.remove("manifest_file_shortcut_confirmed");
+            }
+        }
         let bytes = serde_json::to_vec(&document)?;
         paths::ensure_data_dir(data_dir)?;
         atomic::write(&path, &bytes)?;
@@ -126,12 +144,15 @@ impl Settings {
     fn from_document(document: &Document) -> Self {
         let language =
             serde_json::from_str::<String>(raw_setting(document, "language")).unwrap_or_default();
+        let file_shortcut = read_bool(document, "merged_file_shortcut_confirmed", false);
         Self {
             language: LanguagePreference::from_setting(&language),
             history: read_bool(document, "history", false),
             pc_history: read_bool(document, "pc_history", false),
             // The legacy ZIP-only shortcut cannot accept a download URL. Confirm the merged one separately.
-            file_shortcut: read_bool(document, "merged_file_shortcut_confirmed", false),
+            file_shortcut,
+            unified_file_shortcut: file_shortcut
+                && read_bool(document, "manifest_file_shortcut_confirmed", false),
             zip_single_file: read_bool(document, "zip_single_file", true),
             pull: read_bool(document, "pull", true),
             push: read_bool(document, "push", false),
@@ -152,6 +173,7 @@ impl SettingsChange {
             Self::History(value) => ("history", to_raw_value(&value)),
             Self::PcHistory(value) => ("pc_history", to_raw_value(&value)),
             Self::FileShortcut(value) => ("merged_file_shortcut_confirmed", to_raw_value(&value)),
+            Self::ConfirmUnifiedShortcut => ("merged_file_shortcut_confirmed", to_raw_value(&true)),
             Self::ZipSingleFile(value) => ("zip_single_file", to_raw_value(&value)),
             Self::Pull(value) => ("pull", to_raw_value(&value)),
             Self::Push(value) => ("push", to_raw_value(&value)),

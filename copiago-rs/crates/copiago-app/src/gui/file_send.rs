@@ -392,7 +392,11 @@ impl Host<'_> {
 
     pub(super) fn prepare_files(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
         let settings = self.settings.settings();
-        let mode = Mode::new(settings.file_shortcut, settings.zip_single_file);
+        let mode = if settings.file_shortcut && settings.unified_file_shortcut {
+            Mode::Unified
+        } else {
+            Mode::new(settings.file_shortcut, settings.zip_single_file)
+        };
         self.start_file(Request::new(row, paths, mode), None, None);
     }
 

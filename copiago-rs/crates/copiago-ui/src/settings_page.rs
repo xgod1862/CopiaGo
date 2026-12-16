@@ -62,6 +62,7 @@ impl SyncDirection {
 pub enum SettingsAction {
     ShowFileShortcut,
     ConfirmFileShortcut,
+    ConfirmUnifiedShortcut,
     CancelFileShortcut,
     Toggle(SettingSwitch),
     ChooseLanguage(LanguagePreference),
@@ -93,6 +94,16 @@ pub enum SettingsAction {
     OpenSettings,
     Back,
     Close,
+}
+
+impl SettingsAction {
+    pub fn confirm_qr_shortcut() -> Self {
+        if crate::shortcut::UNIFIED_SHARE_URL.is_some() {
+            Self::ConfirmUnifiedShortcut
+        } else {
+            Self::ConfirmFileShortcut
+        }
+    }
 }
 
 /// Work for the host after a successful activation.
@@ -574,8 +585,19 @@ impl SettingsState {
                 self.shortcut_setup = false;
                 return None;
             }
-            SettingsAction::ConfirmFileShortcut => {
-                let effect = self.save(SettingsChange::FileShortcut(true));
+            SettingsAction::ConfirmFileShortcut | SettingsAction::ConfirmUnifiedShortcut => {
+                let unified = action == SettingsAction::ConfirmUnifiedShortcut;
+                // Closing the guide for the current protocol must not retire a
+                // running transfer or discard a batch's individual retry buttons.
+                if self.settings.file_shortcut && self.settings.unified_file_shortcut == unified {
+                    self.shortcut_setup = false;
+                    return None;
+                }
+                let effect = self.save(if unified {
+                    SettingsChange::ConfirmUnifiedShortcut
+                } else {
+                    SettingsChange::FileShortcut(true)
+                });
                 if effect.is_some() {
                     self.shortcut_setup = false;
                 }

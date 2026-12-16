@@ -196,6 +196,13 @@ iPhone 文件 {timestamp}.{extension}	iPhone file {timestamp}.{extension}
 {count} 字	{count} chars
 Apple 连接服务不可用或无法读取设备。修复将请求管理员权限，启动或重启该服务并恢复为自动启动，可能暂时中断其他 Apple 软件的设备连接。	The Apple connection service is unavailable or cannot list devices. Repair requires administrator permission. It starts or restarts the service and sets it to start automatically, which may briefly interrupt other Apple apps connected to your device.
 正在处理…	Working…
+扫码添加旧版快捷指令	Scan for the legacy shortcut
+使用旧版	Use legacy shortcut
+已安装新版（逐项保存和回执）	I installed V2 (save receipts)
+新版 · 逐项保存和回执	V2 · Per-file save receipts
+旧版 · 兼容模式	Legacy · Compatibility mode
+请解锁 iPhone 并检查新版「CopiaGo传文件」	Unlock your iPhone and check CopiaGo传文件 V2.
+请更新「CopiaGo传文件」，或在设置中选择旧版	Update CopiaGo传文件 or select the legacy version in Settings.
 修复连接服务	Repair connection service
 正在修复 Apple 连接服务，请完成 Windows 管理员授权。	Repairing the Apple connection service. Approve the Windows administrator prompt.
 复制诊断信息	Copy diagnostics

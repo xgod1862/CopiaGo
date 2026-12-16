@@ -345,17 +345,24 @@ impl Builder<'_> {
                     if line == 0 { THEME.ink } else { THEME.muted },
                 )?;
             }
-            for (i, (action, source, style)) in [
+            let primary = SettingsAction::confirm_qr_shortcut();
+            let (alternate, alternate_label) = if primary == SettingsAction::ConfirmUnifiedShortcut
+            {
+                (SettingsAction::ConfirmFileShortcut, "使用旧版")
+            } else {
                 (
-                    SettingsAction::ConfirmFileShortcut,
-                    "已添加",
-                    ButtonStyle::Primary,
-                ),
+                    SettingsAction::ConfirmUnifiedShortcut,
+                    "已安装新版（逐项保存和回执）",
+                )
+            };
+            for (i, (action, source, style)) in [
+                (primary, "已添加", ButtonStyle::Primary),
                 (
                     SettingsAction::CancelFileShortcut,
                     "取消",
                     ButtonStyle::Neutral,
                 ),
+                (alternate, alternate_label, ButtonStyle::Tinted),
             ]
             .into_iter()
             .enumerate()
@@ -363,7 +370,11 @@ impl Builder<'_> {
                 let text = tr!(language, source);
                 let button = Button::text(
                     scene,
-                    Rect::new(x + i as f32 * 94., y + 80., 86., 32.),
+                    if i == 2 {
+                        Rect::new(x, y + 117., INNER - 150., 32.)
+                    } else {
+                        Rect::new(x + i as f32 * 94., y + 79., 86., 32.)
+                    },
                     style,
                     &text,
                     &THEME,
@@ -374,7 +385,16 @@ impl Builder<'_> {
             label(
                 scene,
                 self.target(true),
-                &tr!(language, "请在 iPhone 上添加「CopiaGo传文件」"),
+                &tr!(
+                    language,
+                    if self.state.settings().unified_file_shortcut {
+                        "新版 · 逐项保存和回执"
+                    } else if self.state.settings().file_shortcut {
+                        "旧版 · 兼容模式"
+                    } else {
+                        "请在 iPhone 上添加「CopiaGo传文件」"
+                    }
+                ),
                 Rect::new(PAD + 16., y, INNER - 146., 27.),
                 Font::Regular,
                 12.,
@@ -404,7 +424,7 @@ impl Builder<'_> {
             return Ok(ROW_HEIGHT
                 + match setting {
                     SettingSwitch::ZipSingleFile => 21.,
-                    SettingSwitch::FileShortcut if self.state.shortcut_setup => 130.,
+                    SettingSwitch::FileShortcut if self.state.shortcut_setup => 160.,
                     SettingSwitch::FileShortcut => 38.,
                     _ => 0.,
                 });

@@ -198,7 +198,14 @@ impl SettingsView {
             );
             self.layout = next_layout;
             if opening {
-                self.reveal(animator, SettingsAction::ConfirmFileShortcut, now)?;
+                let bottom = if SettingsAction::confirm_qr_shortcut()
+                    == SettingsAction::ConfirmFileShortcut
+                {
+                    SettingsAction::ConfirmUnifiedShortcut
+                } else {
+                    SettingsAction::ConfirmFileShortcut
+                };
+                self.reveal(animator, bottom, now)?;
             }
         }
         if self.policy != animator.policy() && !animator.policy().allows_motion() {
@@ -338,6 +345,7 @@ enum ContentKey {
         push_types: Vec<SyncKind>,
         file_ask_mb: u8,
         shortcut_setup: bool,
+        shortcut_version: Option<bool>,
         update: Option<Box<UpdateState>>,
     },
     Guide {
@@ -362,6 +370,9 @@ impl LayoutKey {
                 push_types: settings.push_types.clone(),
                 file_ask_mb: settings.file_ask_mb,
                 shortcut_setup: state.shortcut_setup,
+                shortcut_version: settings
+                    .file_shortcut
+                    .then_some(settings.unified_file_shortcut),
                 update: state.update().map(|update| Box::new(update.layout_key())),
             },
             SettingsScreen::PairingGuide => ContentKey::Guide {

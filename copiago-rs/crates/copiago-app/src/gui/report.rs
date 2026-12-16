@@ -90,9 +90,10 @@ impl Host<'_> {
         let prefs = self.settings.settings();
         let _ = writeln!(
             text,
-            "pc_history={} file_shortcut={} zip_single={} verbose={}",
+            "pc_history={} file_shortcut={} unified_file_shortcut={} zip_single={} verbose={}",
             prefs.pc_history,
             prefs.file_shortcut,
+            prefs.unified_file_shortcut,
             prefs.zip_single_file,
             diagnostic::verbose()
         );

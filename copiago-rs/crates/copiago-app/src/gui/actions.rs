@@ -63,17 +63,24 @@ impl Host<'_> {
                     }
                     FileHintAction::Enable | FileHintAction::Manual => {
                         let enabled = action == FileHintAction::Enable;
-                        if self.settings.settings().file_shortcut != enabled {
+                        let confirmation = SettingsAction::confirm_qr_shortcut();
+                        let unified =
+                            enabled && confirmation == SettingsAction::ConfirmUnifiedShortcut;
+                        let matches_selection = |settings: &copiago_core::settings::Settings| {
+                            settings.file_shortcut == enabled
+                                && settings.unified_file_shortcut == unified
+                        };
+                        if !matches_selection(self.settings.settings()) {
                             self.settings_action(
                                 if enabled {
-                                    SettingsAction::ConfirmFileShortcut
+                                    confirmation
                                 } else {
                                     SettingsAction::Toggle(SettingSwitch::FileShortcut)
                                 },
                                 now,
                             );
                         }
-                        if self.settings.settings().file_shortcut != enabled {
+                        if !matches_selection(self.settings.settings()) {
                             return;
                         }
                         self.history_page.clear_file_hint();
@@ -133,6 +140,7 @@ impl Host<'_> {
             SettingsAction::ShowFileShortcut
                 | SettingsAction::CancelFileShortcut
                 | SettingsAction::ConfirmFileShortcut
+                | SettingsAction::ConfirmUnifiedShortcut
         ) {
             diagnostic::event(format_args!("event=file_shortcut_setup action={action:?}"));
         }
@@ -216,6 +224,7 @@ impl Host<'_> {
             action,
             SettingsAction::Toggle(SettingSwitch::FileShortcut)
                 | SettingsAction::ConfirmFileShortcut
+                | SettingsAction::ConfirmUnifiedShortcut
         ) && self.settings.notice().is_some()
         {
             diagnostic::event(format_args!("event=file_shortcut_set result=failed"));
@@ -240,7 +249,10 @@ impl Host<'_> {
         {
             self.sender.invalidate_picker();
         }
-        if matches!(change, SettingsChange::FileShortcut(_)) {
+        if matches!(
+            change,
+            SettingsChange::FileShortcut(_) | SettingsChange::ConfirmUnifiedShortcut
+        ) {
             self.history_page.clear_file_hint();
             self.sender.invalidate_picker();
             if !self.stop_receipt_wait() {
@@ -268,6 +280,12 @@ impl Host<'_> {
             SettingsChange::FileShortcut(enabled) => {
                 diagnostic::event(format_args!("event=file_shortcut_set enabled={enabled}"));
                 self.sender.first = enabled;
+            }
+            SettingsChange::ConfirmUnifiedShortcut => {
+                diagnostic::event(format_args!(
+                    "event=file_shortcut_set enabled=true protocol=2"
+                ));
+                self.sender.first = false;
             }
             SettingsChange::Language(_) => {
                 let language = self.settings.language();

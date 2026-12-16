@@ -1,7 +1,7 @@
 use std::{collections::HashMap, io, time::Instant};
 
 use copiago_core::{
-    clip::{Clip, FileDelivery, FileOffer, PasteboardChange},
+    clip::{Clip, FileDelivery, FileOffer, FileWrite, PasteboardChange},
     diagnostic,
     files::{self, Confirmation, OfferDecision, ReceivedFile, human_size, short_name},
     history::{Source, StoredClip},
@@ -177,7 +177,7 @@ pub(super) struct PushTracker {
 struct PendingPush {
     kind: SyncKind,
     row: Option<HistoryRowId>,
-    delivery: Option<FileDelivery>,
+    delivery: Option<(FileDelivery, FileWrite)>,
     started: Instant,
 }
 impl PushTracker {
@@ -195,7 +195,11 @@ impl PushTracker {
         self.next_id
     }
     pub(super) fn file_pending(&self) -> bool {
-        self.pending.values().any(|p| p.delivery.is_some())
+        self.pending.values().any(|p| {
+            p.delivery
+                .as_ref()
+                .is_some_and(|(_, write)| !write.cancelled())
+        })
     }
 }
 
@@ -293,12 +297,15 @@ impl Host<'_> {
         row: Option<HistoryRowId>,
     ) {
         let delivery = match &clip {
-            Clip::OutboundFile { delivery, .. } => Some(*delivery),
+            Clip::OutboundFile {
+                delivery, write, ..
+            } => Some((*delivery, write.clone())),
             _ => None,
         };
+        let manual = row.is_some() || delivery.is_some();
         match self
             .clipboard_sync
-            .queue_push(clip, Some(id), row.is_some(), &self.worker.commands)
+            .queue_push(clip, Some(id), manual, &self.worker.commands)
         {
             Ok(true) => {
                 self.pushes.pending.insert(
@@ -313,13 +320,13 @@ impl Host<'_> {
                 diagnostic::event(format_args!(
                     "event=push_queued id={id} kind={} manual={}",
                     kind.as_str(),
-                    row.is_some()
+                    manual
                 ));
                 if let Some(row) = row {
                     self.history_page.sending(row);
                 }
                 // Text arrives at once; announce only what the user may wait for.
-                if delivery.is_none() && (row.is_some() || kind != SyncKind::Text) {
+                if kind != SyncKind::File && (row.is_some() || kind != SyncKind::Text) {
                     self.set_status(
                         message!("正在发送{kind}到 iPhone…", kind = kind_name(kind)),
                         StatusTone::Muted,
@@ -336,21 +343,28 @@ impl Host<'_> {
                     "event=push_failed id={id} reason={reason} kind={}",
                     kind.as_str()
                 ));
-                if let Some(row) = row {
-                    self.history_page.send_failed(row);
+                if row.is_some() || delivery.is_some() {
                     let notice = match error {
+                        PushQueueError::Full if delivery.is_some() => {
+                            message!("发送队列已满，请稍后重试")
+                        }
                         PushQueueError::Full => {
                             message!("前面还有内容在发送，暂时无法加入。请稍后再点「发送」")
                         }
                         PushQueueError::Closed => message!("iPhone 未连接，无法发送"),
                     };
-                    self.report_send(notice);
+                    if delivery.is_some() {
+                        self.fail_file(id, notice, Some(crate::file_task::Retry::Same));
+                    } else if let Some(row) = row {
+                        self.history_page.send_failed(row);
+                        self.report_send(notice);
+                    }
                 }
             }
         }
     }
 
-    pub(super) fn send_from_history(&mut self, row: HistoryRowId, retry_zip: bool) {
+    pub(super) fn send_from_history(&mut self, row: HistoryRowId) {
         if !matches!(
             self.settings.connection().phase,
             copiago_ui::settings_page::ConnectionPhase::Connected { .. }
@@ -367,7 +381,7 @@ impl Host<'_> {
                 Err(message!("无法读取这条历史"))
             }
             Ok(Some(StoredClip::PcFiles(paths))) if row.source == Source::Pc => {
-                self.prepare_files(row, paths,retry_zip);
+                self.prepare_files(Some(row), paths);
                 return;
             }
             Ok(Some(StoredClip::Text(text))) => Ok(Clip::Text(text)),
@@ -422,6 +436,18 @@ impl Host<'_> {
             ));
             return;
         };
+        // A withdrawn command still receives its one terminal response in FIFO
+        // order. It must not change a newer task or its clipboard deduplication.
+        if delivery
+            .as_ref()
+            .is_some_and(|(_, write)| write.cancelled())
+        {
+            diagnostic::event(format_args!(
+                "event=file_push id={id} stage=queue result=cancelled"
+            ));
+            return;
+        }
+        let delivery = delivery.map(|(mode, _)| mode);
         match result {
             Ok(()) => {
                 if delivery == Some(FileDelivery::Shortcut) {
@@ -443,10 +469,11 @@ impl Host<'_> {
                         row.is_some()
                     ));
                 }
-                if let (Some(row), Some(mode)) = (row, delivery) {
-                    self.sent_file(id, row, mode);
+                if let Some(mode) = delivery {
+                    self.sent_file(id, mode);
                     return;
                 }
+                self.invalidate_paste();
                 let notice = message!("已发送{kind}到 iPhone", kind = kind_name(kind));
                 if let Some(id) = row {
                     self.history_page.sent(id);
@@ -465,20 +492,34 @@ impl Host<'_> {
                     started.elapsed().as_millis(),
                     kind.as_str()
                 ));
+                if delivery.is_some() {
+                    let notice = match error {
+                        PasteboardError::Disconnected => {
+                            message!("文件发送中断，请在 iPhone 连接后重新发送")
+                        }
+                        PasteboardError::ServiceMissing
+                        | PasteboardError::NotificationsUnavailable
+                        | PasteboardError::NotificationsClosed
+                        | PasteboardError::MetadataUnresponsive => {
+                            message!("iPhone 剪贴板服务没有响应，请在重新连接后重试")
+                        }
+                        _ => push_error(error, kind),
+                    };
+                    let retry = (error != PasteboardError::UnsupportedPush)
+                        .then_some(crate::file_task::Retry::Same);
+                    if let Some(row) = self.fail_file(id, notice, retry)
+                        && matches!(
+                            error,
+                            PasteboardError::ShortcutUnavailable
+                                | PasteboardError::ShortcutRejected
+                        )
+                    {
+                        self.history_page.show_file_hint(row, FileHint::Failed);
+                    }
+                    return;
+                }
                 if let Some(id) = row {
                     self.history_page.send_failed(id);
-                }
-                if let Some(row) = row
-                    && matches!(
-                        error,
-                        PasteboardError::ShortcutUnavailable | PasteboardError::ShortcutRejected
-                    )
-                {
-                    self.history_page.show_file_hint(row, FileHint::Failed);
-                    if self.popup.visible() {
-                        self.history_notice = None;
-                        return;
-                    }
                 }
                 let notice = push_error(error, kind);
                 self.notify(&notice, true, NotificationKind::Standard);
@@ -488,6 +529,7 @@ impl Host<'_> {
     }
 
     pub(super) fn on_phone_copy(&mut self, clip: Clip, stale: bool) {
+        self.invalidate_paste();
         self.clear_waiting_offer();
         let bytes = payload_bytes(&clip);
         let outcome =
@@ -1139,4 +1181,23 @@ fn history_preview(bytes: &[u8], width: u32, height: u32) -> io::Result<Vec<u8>>
         Err(ImageError::ImageTooLarge) => Ok(Vec::new()),
         Err(other) => Err(io::Error::other(other)),
     }
+}
+
+#[test]
+fn cancelled_file_does_not_block_another_while_its_fifo_reply_is_pending() {
+    let mut pushes = PushTracker::default();
+    let write = FileWrite::default();
+    pushes.pending.insert(
+        1,
+        PendingPush {
+            kind: SyncKind::File,
+            row: None,
+            delivery: Some((FileDelivery::Zip, write.clone())),
+            started: Instant::now(),
+        },
+    );
+    assert!(pushes.file_pending());
+    assert!(write.cancel());
+    assert!(!pushes.file_pending());
+    assert!(pushes.pending.contains_key(&1));
 }

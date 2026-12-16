@@ -1,81 +1,261 @@
 use super::*;
+use copiago_ui::history::SendMark;
 
 impl FileSender {
     pub(in crate::gui) fn update_upload(&mut self, id: u64, progress: UploadProgress) {
-        if let Some(task) = self.upload.as_mut().filter(|t| t.id == id) {
+        if let Task::Active {
+            id: active,
+            phase: Phase::Upload(task),
+            ..
+        } = &mut self.task
+            && *active == id
+        {
             task.progress = Some(progress);
         }
     }
 
-    pub(in crate::gui) fn upload_status(&self) -> Option<(u64, Message, Option<f32>)> {
-        if let Some(job) = &self.job
-            && let Some((done, total)) = job.packing
+    pub(in crate::gui) fn awaiting_receipt(&self) -> bool {
+        matches!(&self.task, Task::Active { phase: Phase::Upload(task), .. } if task.receipt.as_ref().is_some_and(|r| r.requested() && r.sent()))
+    }
+
+    pub(in crate::gui) fn delivery_possible(&self) -> bool {
+        matches!(&self.task, Task::Active { phase: Phase::Upload(task), .. } if task.receipt.as_ref().is_some_and(SaveReceipt::may_have_arrived))
+    }
+
+    pub(in crate::gui) fn upload_status(&self) -> Option<(Option<u64>, Message, Option<f32>)> {
+        let (cancel, detail, percent) = self.progress()?;
+        let detail = if self.show_busy {
+            message!("文件正在发送，请稍候 · {progress}", progress = detail)
+        } else {
+            detail
+        };
+        Some((cancel, detail, percent))
+    }
+
+    fn progress(&self) -> Option<(Option<u64>, Message, Option<f32>)> {
+        let Task::Active { id, phase, .. } = &self.task else {
+            return None;
+        };
+        let task = match phase {
+            Phase::Inline(inline) => {
+                return Some((
+                    inline.write.queued().then_some(*id),
+                    message!("正在发送到 iPhone…"),
+                    None,
+                ));
+            }
+            Phase::Preparing(job) => {
+                let Some((done, total)) = job.packing.filter(|&(_, total)| total > 0) else {
+                    return Some((Some(*id), message!("正在准备文件…"), None));
+                };
+                return Some((
+                    Some(*id),
+                    message!(
+                        "正在打包 ZIP · {done} / {total}",
+                        done = human_size(done),
+                        total = human_size(total)
+                    ),
+                    Some(done as f32 / total as f32),
+                ));
+            }
+            Phase::Upload(task) => task,
+        };
+        if let Some(receipt) = &task.receipt
+            && receipt.sent()
         {
+            if !receipt.requested() {
+                return Some((None, message!("已发送，保存未确认"), None));
+            }
             return Some((
-                job.id,
-                message!(
-                    "正在打包 ZIP · {done} / {total}",
-                    done = human_size(done),
-                    total = human_size(total)
-                ),
-                Some(done as f32 / total as f32),
+                Some(*id),
+                if receipt.is_probe() {
+                    message!("已发送，等待快捷指令回调")
+                } else {
+                    message!("已发送，等待 iPhone 确认保存")
+                },
+                None,
             ));
         }
-        let task = self.upload.as_ref()?;
         let Some(progress) = task.progress else {
             return Some((
-                task.id,
+                Some(*id),
                 message!("等待 iPhone 下载。请解锁手机，如提示连接，请点「允许」"),
                 None,
             ));
         };
-        let n = progress.acknowledged.min(task.size);
-        let percent = (u128::from(n) * 100 / u128::from(task.size)) as u8;
-        let detail = message!(
-            "发送中 {percent}% · {sent} / {total} · {speed}/秒",
-            percent = percent,
-            sent = human_size(n),
-            total = human_size(task.size),
-            speed = human_size(progress.bytes_per_second)
-        );
-        Some((task.id, detail, Some(n as f32 / task.size as f32)))
+        let (detail, fraction) = upload_detail(task.size, progress);
+        Some((Some(*id), detail, fraction))
     }
 }
 
+fn upload_detail(size: u64, progress: UploadProgress) -> (Message, Option<f32>) {
+    if size == 0 {
+        return (message!("正在发送到 iPhone…"), None);
+    }
+    let n = progress.acknowledged.min(size);
+    let percent = (u128::from(n) * 100 / u128::from(size)) as u8;
+    let detail = message!(
+        "发送中 {percent}% · {sent} / {total} · {speed}/秒",
+        percent = percent,
+        sent = human_size(n),
+        total = human_size(size),
+        speed = human_size(progress.bytes_per_second)
+    );
+    (detail, Some(n as f32 / size as f32))
+}
+
 impl Host<'_> {
-    pub(in crate::gui) fn cancel_upload(&mut self, id: u64) {
-        if self.sender.upload.as_ref().is_some_and(|t| t.id == id)
-            || self.sender.job.as_ref().is_some_and(|j| j.id == id)
+    /// Changing settings or forgetting the phone cannot undo a delivered file.
+    pub(in crate::gui) fn stop_receipt_wait(&mut self) -> bool {
+        if let Task::Active {
+            id,
+            phase: Phase::Upload(task),
+            ..
+        } = &self.sender.task
+            && let Some(receipt) = &task.receipt
+            && !receipt.prevent_final_write()
         {
-            self.sender.cancel("user");
-            self.history_page.cancel_sending();
+            self.cancel_upload(*id);
+        } else {
+            return false;
+        }
+        // A failed save can become visible during cancellation. Neither a
+        // single nor a batch retry may outlive a target or protocol change.
+        if let Task::Finished { retry, .. } = &mut self.sender.task {
+            *retry = None;
+        }
+        true
+    }
+
+    pub(in crate::gui) fn cancel_upload(&mut self, id: u64) {
+        if let Task::Active {
+            id: active,
+            phase: Phase::Upload(task),
+            ..
+        } = &self.sender.task
+            && *active == id
+            && let Some(receipt) = &task.receipt
+            && !receipt.prevent_final_write()
+        {
+            receipt.cancel();
+            self.upload_finished(id, Err(UploadError::Cancelled));
+            return;
+        }
+        if matches!(self.sender.task, Task::Active { id: active, .. } if active == id) {
+            if !self.sender.cancel_before_write() {
+                diagnostic::event(format_args!(
+                    "event=file_push id={id} stage=cancel result=already_writing"
+                ));
+                return;
+            }
+            if let Some(row) = self.sender.cancel("user") {
+                self.history_page.cancel_send(row);
+            }
             self.set_status(message!("已取消发送"), StatusTone::Muted);
         }
     }
 
     pub(in crate::gui) fn upload_finished(&mut self, id: u64, result: Result<(), UploadError>) {
-        let Some(task) = self.sender.upload.take_if(|t| t.id == id) else {
+        let Task::Active {
+            id: active,
+            phase: Phase::Upload(task),
+            request,
+        } = &self.sender.task
+        else {
             return;
         };
-        let row = task.row;
+        if *active != id {
+            return;
+        }
+        // The worker may be dropped during receipt I/O, even before its last
+        // queued progress report arrives. The task's ACK boundary survives.
+        let possible = self.sender.delivery_possible();
+        let save = task.receipt.as_ref().and_then(SaveReceipt::result);
+        let uncertain = possible && save.is_none() && result.is_err();
+        let label = match save {
+            Some(SaveResult::Saved) => "saved",
+            Some(SaveResult::Failed) => "failed",
+            _ => "unconfirmed",
+        };
         diagnostic::event(format_args!(
-            "event=file_upload id={id} stage=finished result={result:?} bundle={} queue_to_result_ms={} total={} acknowledged={} save=unconfirmed",
+            "event=file_upload id={id} stage=finished transport_result={result:?} bundle={} queue_to_result_ms={} total={} acknowledged={} delivery_uncertain={uncertain} save={label}",
             task.bundle,
             task.started.elapsed().as_millis(),
             task.size,
-            task.progress.map_or(0, |p| p.acknowledged)
+            if save.is_some() {
+                task.size
+            } else {
+                task.progress.map_or(0, |p| p.acknowledged)
+            }
         ));
+        if uncertain {
+            let row = request.row;
+            let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
+            self.sender
+                .task
+                .finish(id, None, (notice.clone(), StatusTone::Warning));
+            if let Some(row) = row {
+                self.history_page
+                    .mark_send(row, SendMark::DeliveryUnconfirmed);
+            }
+            if !self.popup.visible() {
+                self.notify(
+                    &notice,
+                    false,
+                    copiago_win::tray::NotificationKind::Standard,
+                );
+            }
+            return;
+        }
+        if let Some(save) = save
+            && task.receipt.as_ref().is_some_and(SaveReceipt::requested)
+        {
+            let (mark, notice, tone) = match save {
+                SaveResult::Saved => (
+                    SendMark::Saved,
+                    if task.bundle {
+                        message!("ZIP 已保存，请在 iPhone 上轻点解压")
+                    } else {
+                        message!("已保存到 iPhone")
+                    },
+                    StatusTone::Success,
+                ),
+                SaveResult::Failed => (
+                    SendMark::SaveFailed,
+                    message!("已发送，iPhone 保存失败"),
+                    StatusTone::Warning,
+                ),
+                SaveResult::Unconfirmed => (
+                    SendMark::SaveUnconfirmed,
+                    message!("已发送，保存未确认"),
+                    StatusTone::Warning,
+                ),
+            };
+            let row = request.row;
+            let retry = (request.mode == Mode::Unified && save == SaveResult::Failed)
+                .then_some(Retry::Same);
+            self.sender.task.finish(id, retry, (notice.clone(), tone));
+            if let Some(row) = row {
+                self.history_page.mark_send(row, mark);
+            }
+            if !self.popup.visible() {
+                self.notify(
+                    &notice,
+                    false,
+                    copiago_win::tray::NotificationKind::Standard,
+                );
+            }
+            return;
+        }
+        // A stale cancellation or disconnect event cannot undo a fully ACKed download.
+        let result = if save.is_some() { Ok(()) } else { result };
         match result {
             Ok(()) => {
-                self.history_page.sent(row);
-                self.history_page.show_file_hint(
-                    row,
-                    if task.bundle {
-                        FileHint::BundleSent
-                    } else {
-                        FileHint::Sent
-                    },
-                );
+                let hint = if task.bundle {
+                    FileHint::BundleSent
+                } else {
+                    FileHint::Sent
+                };
                 let notice = if task.bundle {
                     message!(
                         "已发送 ZIP，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中轻点解压"
@@ -83,49 +263,76 @@ impl Host<'_> {
                 } else {
                     message!("电脑已发送，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中确认")
                 };
-                if !self.popup.visible() {
-                    self.notify(
-                        &notice,
-                        false,
-                        copiago_win::tray::NotificationKind::Standard,
-                    );
-                }
-                self.set_status(
-                    if task.bundle {
-                        message!("已发送 ZIP，请在 iPhone 上轻点解压")
-                    } else {
-                        message!("电脑已发送，请在 iPhone 上确认保存")
-                    },
-                    StatusTone::Success,
-                );
+                self.complete_file(id, hint, notice, false);
             }
             Err(error) => {
-                self.history_page.send_failed(row);
                 if matches!(
                     error,
                     UploadError::Shortcut | UploadError::AuthorizationTimeout
-                ) {
+                ) && let Some(receipt) = &task.receipt
+                    && receipt.requested()
+                {
+                    let notice = if request.mode == Mode::Unified {
+                        message!("请解锁 iPhone 并检查新版「CopiaGo传文件」")
+                    } else if receipt.is_probe() {
+                        message!("发送失败，请解锁 iPhone 并检查「CopiaGo回调实验」")
+                    } else {
+                        message!("发送失败，请解锁 iPhone 并检查「CopiaGo保存回执」")
+                    };
+                    self.fail_file(id, notice, Some(Retry::Same));
+                    return;
+                }
+                let notice = upload_error(error);
+                let retry = (!matches!(error, UploadError::Cancelled | UploadError::Read))
+                    .then_some(Retry::Same);
+                if let Some(row) = self.fail_file(id, notice, retry)
+                    && matches!(
+                        error,
+                        UploadError::Shortcut | UploadError::AuthorizationTimeout
+                    )
+                {
                     self.history_page.show_file_hint(row, FileHint::Help);
                 }
-                self.report_send(match error {
-                    UploadError::Shortcut => {
-                        message!("无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令")
-                    }
-                    UploadError::AuthorizationTimeout => {
-                        message!("未收到下载请求。请解锁 iPhone，确认已添加快捷指令后重发")
-                    }
-                    UploadError::ShortcutVersion | UploadError::InvalidRequest => {
-                        message!("下载请求无效，请重新发送文件")
-                    }
-                    UploadError::Disconnected => {
-                        message!("文件发送中断，请在 iPhone 连接后重新发送")
-                    }
-                    UploadError::Stalled => message!("文件发送超时，请检查连接后重新发送"),
-                    UploadError::Busy => message!("文件正在发送，请稍候"),
-                    UploadError::Read => message!("无法读取文件，请在电脑上重新复制"),
-                    UploadError::Cancelled => message!("已取消发送"),
-                });
             }
         }
     }
+}
+
+fn upload_error(error: UploadError) -> Message {
+    match error {
+        UploadError::ShortcutVersion => message!("请更新「CopiaGo传文件」，或在设置中选择旧版"),
+        UploadError::Shortcut => {
+            message!("无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令")
+        }
+        UploadError::AuthorizationTimeout => {
+            message!("未收到下载请求。请解锁 iPhone，确认已添加快捷指令后重发")
+        }
+        UploadError::InvalidRequest => message!("下载请求无效，请重新发送文件"),
+        UploadError::Disconnected => {
+            message!("文件发送中断，请在 iPhone 连接后重新发送")
+        }
+        UploadError::Stalled => message!("文件发送超时，请检查连接后重新发送"),
+        UploadError::Busy => message!("文件正在发送，请稍候"),
+        UploadError::Read => message!("无法读取文件，请重新选择文件"),
+        UploadError::Cancelled => message!("已取消发送"),
+    }
+}
+
+#[test]
+fn empty_upload_shows_only_a_stage_until_the_result() {
+    let progress = UploadProgress {
+        item: None,
+        acknowledged: 0,
+        bytes_per_second: 0,
+    };
+    assert_eq!(
+        upload_detail(0, progress),
+        (message!("正在发送到 iPhone…"), None)
+    );
+    let half = UploadProgress {
+        item: None,
+        acknowledged: 1,
+        ..progress
+    };
+    assert_eq!(upload_detail(2, half).1, Some(0.5));
 }

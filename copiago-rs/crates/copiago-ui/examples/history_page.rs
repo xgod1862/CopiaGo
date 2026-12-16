@@ -28,9 +28,9 @@ mod example {
         components::{ProgressState, Status},
         composition::{CompositionThread, POPUP_SETTINGS_CHANGED, PopupHost, PopupScene},
         history::{
-            FileHint, FileHintAction, HistoryAction, HistoryLayout, HistoryList, HistoryOffer,
-            HistoryPage, HistoryStatus, HistoryTarget, HistoryView, StatusTone, ThumbnailPixels,
-            ThumbnailRequest,
+            FileHint, FileHintAction, FileResult, FileRetry, HistoryAction, HistoryLayout,
+            HistoryList, HistoryOffer, HistoryPage, HistoryStatus, HistoryTarget, HistoryView,
+            StatusTone, ThumbnailPixels, ThumbnailRequest,
         },
     };
     use copiago_win::image::decode_scaled;
@@ -700,7 +700,50 @@ mod example {
                     Some(HistoryAction::CancelUpload(7))
                 );
             }
-            println!("file_send_hint_and_qr=true upload_cancel=true");
+            driver
+                .page
+                .set_entries(HistoryList::default(), HistoryList::default());
+            for language in [Language::ZhCn, Language::En] {
+                driver.page.set_language(language);
+                driver.page.set_status(HistoryStatus {
+                    connection: Status::Connected,
+                    file_result: Some(FileResult {
+                        id: 8,
+                        notice: message!("已发送到 iPhone 剪贴板。{instructions}", instructions = message!("在 iPhone 的「文件」里长按空白处粘贴。没有「粘贴」时，回电脑点「改发 ZIP」。")),
+                        tone: StatusTone::Success,
+                        retry: Some(FileRetry::Zip),
+                    }),
+                    ..Default::default()
+                });
+                let now = Instant::now();
+                driver.refresh(scene, now)?;
+                let view = driver.view.as_ref().unwrap();
+                let controls = view.controls(&driver.page, now);
+                for action in [HistoryAction::RetryFile(8), HistoryAction::DismissFile(8)] {
+                    let target = HistoryTarget::Action(action);
+                    let rect = controls
+                        .iter()
+                        .find(|c| c.target == target)
+                        .and_then(|c| c.bounds)
+                        .expect("file control visible with history off");
+                    assert_eq!(
+                        view.hit(
+                            Vector2::new(rect.x + rect.width / 2., rect.y + rect.height / 2.),
+                            now
+                        ),
+                        Some(target)
+                    );
+                    assert_eq!(driver.page.activate(target, now), Some(action));
+                }
+                for stale in [HistoryAction::RetryFile(7), HistoryAction::DismissFile(7)] {
+                    assert_eq!(
+                        driver.page.activate(HistoryTarget::Action(stale), now),
+                        None
+                    );
+                }
+                assert_eq!(driver.page.selected(), None);
+            }
+            println!("file_send_hint_and_qr=true upload_cancel=true tray_file_controls=true");
             return Ok(());
         }
         assert_probe_thumbnails(&host, &mut driver, probe)?;

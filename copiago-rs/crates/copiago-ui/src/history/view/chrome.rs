@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::*;
-use crate::history::{FileHint, FileHintAction, HistoryOffer};
+use crate::history::{FileHint, FileHintAction, FileResult, FileRetry, HistoryOffer};
 mod file_hint;
 
 #[derive(Clone, PartialEq)]
@@ -36,6 +36,9 @@ pub(super) struct ChromeState {
     retry_width: Option<f32>,
     retry_enabled: bool,
     upload_id: Option<u64>,
+    awaiting_receipt: bool,
+    pub(super) result: Option<FileResult>,
+    result_lines: Vec<String>,
     pub(super) copied: bool,
     pub(super) file_hint: Option<(FileHint, f32)>,
     offer: Option<HistoryOffer>,
@@ -63,7 +66,9 @@ impl ChromeState {
                         .width(
                             &tr!(
                                 language,
-                                if uploading {
+                                if page.status.awaiting_receipt {
+                                    "停止等待"
+                                } else if uploading {
                                     "取消发送"
                                 } else {
                                     "继续连接"
@@ -102,6 +107,12 @@ impl ChromeState {
                 detail = lines;
             }
         }
+        // Transfers alternate between short receipt messages and two-line
+        // progress. Keep both live labels so each item updates in place,
+        // instead of moving the tabs and crossfading the entire panel.
+        if uploading && detail.len() == 1 {
+            detail.push(String::new());
+        }
         let offer_lines = if let Some(offer) = page.current_offer() {
             measure.lines(
                 &offer.reason.render(language),
@@ -124,6 +135,17 @@ impl ChromeState {
             activity,
             retry_enabled: uploading || page.status.can_retry,
             upload_id: page.status.upload_id,
+            awaiting_receipt: page.status.awaiting_receipt,
+            result: page.status.file_result.clone(),
+            result_lines: match &page.status.file_result {
+                Some(result) => measure.lines(
+                    &result.notice.render(language),
+                    INNER - 4.,
+                    Font::Regular,
+                    NOTE_SIZE,
+                )?,
+                None => Vec::new(),
+            },
             copied: page.status.copied,
             retry_width,
             file_hint: None,
@@ -193,6 +215,14 @@ impl ChromeState {
             state
         }
         frame(self) == frame(other)
+    }
+
+    pub(super) fn result_height(&self) -> f32 {
+        if self.result.is_some() {
+            self.result_lines.len() as f32 * 18. + 42.
+        } else {
+            0.
+        }
     }
 
     pub(super) fn footer_height(&self) -> f32 {
@@ -305,6 +335,51 @@ impl Chrome {
         } else {
             61.0
         };
+        if let Some(result) = &style.result {
+            let color = match result.tone {
+                StatusTone::Success => LIGHT_THEME.connected.text,
+                StatusTone::Warning => LIGHT_THEME.disconnected.text,
+                StatusTone::Muted => LIGHT_THEME.muted,
+            };
+            for (index, line) in style.result_lines.iter().enumerate() {
+                label(
+                    scene,
+                    chrome.layer(scrolls),
+                    Rect::new(PAD, top + index as f32 * 18., INNER, 18.),
+                    line,
+                    (Font::Regular, NOTE_SIZE),
+                    color,
+                    false,
+                )?;
+            }
+            let mut x = PAD;
+            let mut actions = Vec::new();
+            if let Some(retry) = result.retry {
+                actions.push((
+                    HistoryAction::RetryFile(result.id),
+                    if retry == FileRetry::Zip {
+                        "改发 ZIP"
+                    } else {
+                        "重试"
+                    },
+                    ButtonStyle::Tinted,
+                ));
+            }
+            actions.push((
+                HistoryAction::DismissFile(result.id),
+                "关闭",
+                ButtonStyle::Neutral,
+            ));
+            for (action, source, kind) in actions {
+                let title = tr!(language, source);
+                let width = button_width(&layout.measure, &title, 24.)?;
+                let bounds = Rect::new(x, top + style.result_height() - 37., width, 28.);
+                let button = Button::text(scene, bounds, kind, &title, &LIGHT_THEME)?;
+                chrome.button(button, Some(HistoryTarget::Action(action)), scrolls)?;
+                x += width + 8.;
+            }
+        }
+        let top = top + style.result_height();
         for (index, line) in style.detail.iter().enumerate() {
             let label = LiveLabel::new(
                 scene,
@@ -323,7 +398,9 @@ impl Chrome {
                 ButtonStyle::Neutral,
                 &tr!(
                     language,
-                    if style.upload_id.is_some() {
+                    if style.awaiting_receipt {
+                        "停止等待"
+                    } else if style.upload_id.is_some() {
                         "取消发送"
                     } else {
                         "继续连接"
@@ -477,10 +554,19 @@ impl Chrome {
                     HistoryTarget::Tab(Source::Phone) => "iPhone",
                     HistoryTarget::Tab(Source::Pc) => "电脑",
                     HistoryTarget::Action(action) => match action {
+                        HistoryAction::RetryFile(_)
+                            if self.state.result.as_ref().and_then(|r| r.retry)
+                                == Some(FileRetry::Zip) =>
+                        {
+                            "改发 ZIP"
+                        }
+                        HistoryAction::RetryFile(_) => "重试",
+                        HistoryAction::DismissFile(_) => "关闭",
                         HistoryAction::FileHint(a) => file_hint::button_label(a),
                         HistoryAction::OpenSettings => "连接与设置",
                         HistoryAction::OpenUpdate => "发现新版本 {version}，点击查看",
                         HistoryAction::Retry => "继续连接",
+                        HistoryAction::CancelUpload(_) if self.state.awaiting_receipt => "停止等待",
                         HistoryAction::CancelUpload(_) => "取消发送",
                         HistoryAction::Clear(_) if self.state.clear => "确认清空",
                         HistoryAction::Clear(_) => "清空",
@@ -548,10 +634,11 @@ impl Chrome {
         previous: Source,
     ) -> Result<()> {
         let y = layout.tabs_top();
+        let tabs_width = INNER;
         shape(
             scene,
             self.layer(layout.scroll_all),
-            Rect::new(PAD, y, INNER, 32.0),
+            Rect::new(PAD, y, tabs_width, 32.0),
             16.0,
             LIGHT_THEME.control,
         )?;
@@ -559,12 +646,12 @@ impl Chrome {
             PAD + if tab == Source::Phone {
                 0.0
             } else {
-                INNER / 2.0
+                tabs_width / 2.0
             }
         };
         let indicator = rounded_rectangle(
             scene.compositor(),
-            Vector2::new(INNER / 2.0 - 6.0, 26.0),
+            Vector2::new(tabs_width / 2.0 - 6.0, 26.0),
             13.0,
             LIGHT_THEME.white,
         )?;
@@ -586,7 +673,7 @@ impl Chrome {
                 Cow::Owned(format!("{name} · {count}"))
             };
             let selected = self.state.tab == tab;
-            let bounds = Rect::new(x(tab), y, INNER / 2.0, 32.0);
+            let bounds = Rect::new(x(tab), y, tabs_width / 2.0, 32.0);
             label(
                 scene,
                 self.layer(layout.scroll_all),
@@ -937,4 +1024,50 @@ fn shape(
     let shape = rounded_rectangle(scene.compositor(), bounds.size(), radius, color)?;
     shape.visual.SetOffset(xy(bounds.x, bounds.y))?;
     parent.Children()?.InsertAtTop(&shape.visual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::HistoryStatus;
+    use copiago_core::i18n::message;
+
+    #[test]
+    fn batch_item_transitions_keep_the_live_labels_and_tab_positions() {
+        let measure = TextMeasurer::new().unwrap();
+        for language in [Language::ZhCn, Language::En] {
+            let frame = |detail| {
+                let mut page = HistoryPage::new(language);
+                page.set_status(HistoryStatus {
+                    upload_id: Some(9),
+                    detail: Some(detail),
+                    progress: ProgressState::Indeterminate,
+                    ..Default::default()
+                });
+                ChromeState::new(&page, &measure).unwrap()
+            };
+            let waiting = frame(message!(
+                "等待 iPhone 下载。请解锁手机，如提示连接，请点「允许」"
+            ));
+            for status in [
+                message!("已发送，等待 iPhone 确认保存"),
+                message!("正在发送到 iPhone…"),
+                message!(
+                    "发送中 {percent}% · {sent} / {total} · {speed}/秒",
+                    percent = 75,
+                    sent = "192 MB",
+                    total = "256 MB",
+                    speed = "23.5 MB"
+                ),
+            ] {
+                let active = frame(message!(
+                    "第 {item}/{total} 项 · {status}",
+                    item = 105,
+                    total = 128,
+                    status = status
+                ));
+                assert!(waiting.same_frame(&active));
+            }
+        }
+    }
 }

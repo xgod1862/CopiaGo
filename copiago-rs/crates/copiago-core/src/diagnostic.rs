@@ -22,6 +22,7 @@ pub const LOG_FILE: &str = "diagnostic.log";
 pub const OLD_LOG_FILE: &str = "diagnostic.old.log";
 /// Rotate once the current log exceeds this size, bounding disk use to about twice it.
 const MAX_LOG_BYTES: u64 = 512 * 1024;
+const RETAINED_BYTES: u64 = 2 * (MAX_LOG_BYTES + 4096);
 
 struct Log {
     path: PathBuf,
@@ -39,6 +40,21 @@ struct WriteState {
 }
 
 static DIAGNOSTIC: OnceLock<Log> = OnceLock::new();
+
+/// Opt in per process for reproducing a problem. Never relax redaction.
+pub fn verbose() -> bool {
+    static VERBOSE: OnceLock<bool> = OnceLock::new();
+    *VERBOSE.get_or_init(|| {
+        env::var_os("ICB_DIAGNOSTIC_VERBOSE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Routine milestones that have a separate terminal event or summary.
+pub fn detail(details: fmt::Arguments<'_>) {
+    if verbose() {
+        event(details);
+    }
+}
 
 fn redirected_path() -> Option<PathBuf> {
     env::var_os("ICB_DIAGNOSTIC_FILE")
@@ -65,7 +81,11 @@ fn open_log(path: PathBuf) -> &'static Log {
 pub fn init(data_dir: &Path, version: &str) {
     let log = open_log(redirected_path().unwrap_or_else(|| data_dir.join(LOG_FILE)));
     if let Ok(mut state) = log.write.lock() {
-        let line = format!("{} event=log_opened version={version}", utc_now());
+        let line = format!(
+            "{} event=log_opened version={version} verbose={}",
+            utc_now(),
+            verbose()
+        );
         write_line(&log.path, &mut state, MAX_LOG_BYTES, &line);
     }
 }
@@ -92,7 +112,12 @@ fn write_line(path: &Path, state: &mut WriteState, limit: u64, line: &str) {
         match fs::rename(path, old_path(path)) {
             Ok(()) => state.size = 0,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.size = 0,
-            Err(_) => state.rotation_failed = true,
+            Err(_) => {
+                // Do not append without bound while the previous file is locked.
+                state.rotation_failed = true;
+                state.missed = state.missed.saturating_add(1);
+                return;
+            }
         }
     }
     let note = if state.missed > 0 || state.rotation_failed {
@@ -117,10 +142,15 @@ pub fn log_path() -> Option<&'static Path> {
     DIAGNOSTIC.get().map(|log| log.path.as_path())
 }
 
+/// Scan both files only when a report is requested. Rotation happens before
+/// the next write, so allow for a final line crossing each size threshold.
+pub fn retained_lines() -> Vec<String> {
+    recent_lines(usize::MAX, RETAINED_BYTES)
+}
+
 /// The last `max_lines` lines across the rotated and current log, oldest first.
 ///
-/// Reads at most `max_bytes` from the end of each file so a report stays small enough
-/// to paste into an issue.
+/// Share one byte budget across both files, including line breaks.
 pub fn recent_lines(max_lines: usize, max_bytes: u64) -> Vec<String> {
     let Some(log) = DIAGNOSTIC.get() else {
         return Vec::new();
@@ -128,13 +158,11 @@ pub fn recent_lines(max_lines: usize, max_bytes: u64) -> Vec<String> {
     let state = log.write.lock().unwrap_or_else(|p| p.into_inner());
     let mut lines = read_recent(&log.path, max_lines, max_bytes);
     if state.missed > 0 && max_lines > 0 {
-        if lines.len() == max_lines {
-            lines.remove(0);
-        }
         lines.push(format!(
-            "event=log_write_failed log_missed={}",
-            state.missed
+            "event=log_write_failed log_missed={} log_rotation_failed={}",
+            state.missed, state.rotation_failed
         ));
+        trim_report(&mut lines, max_lines, max_bytes);
     }
     lines
 }
@@ -144,8 +172,24 @@ fn read_recent(path: &Path, max_lines: usize, max_bytes: u64) -> Vec<String> {
     for file in [old_path(path).as_path(), path] {
         lines.extend(read_tail(file, max_bytes));
     }
-    let skip = lines.len().saturating_sub(max_lines);
-    lines.split_off(skip)
+    trim_report(&mut lines, max_lines, max_bytes);
+    lines
+}
+
+fn trim_report(lines: &mut Vec<String>, max_lines: usize, mut remaining: u64) {
+    let keep = lines
+        .iter()
+        .rev()
+        .take(max_lines)
+        .take_while(|line| {
+            let Some(left) = remaining.checked_sub(line.len() as u64 + 1) else {
+                return false;
+            };
+            remaining = left;
+            true
+        })
+        .count();
+    lines.drain(..lines.len() - keep);
 }
 
 pub fn install_crash_hook(data_dir: &Path, version: &'static str) {
@@ -257,6 +301,46 @@ mod tests {
     use crate::test_support::TestDir;
 
     #[test]
+    fn report_scan_includes_the_start_of_the_previous_file_after_rotation() {
+        let dir = TestDir::new();
+        let path = dir.path().join(LOG_FILE);
+        let mut state = WriteState::default();
+        let problem = "2026-12-17T12:00:00Z event=pair_failed error=Timeout";
+        let row = "2026-12-17T12:01:00Z elapsed_ms=60000 event=connected transport=wifi\n";
+        let fill = row.repeat(MAX_LOG_BYTES as usize / row.len());
+        write_line(&path, &mut state, MAX_LOG_BYTES, problem);
+        write_line(&path, &mut state, MAX_LOG_BYTES, &fill);
+        write_line(&path, &mut state, MAX_LOG_BYTES, "event=log_opened");
+        write_line(&path, &mut state, MAX_LOG_BYTES, &fill);
+        assert!(old_path(&path).exists());
+        let lines = read_recent(&path, usize::MAX, RETAINED_BYTES);
+        assert_eq!(lines.first().unwrap(), problem);
+        assert!(lines.iter().any(|line| line == "event=log_opened"));
+        assert_eq!(
+            lines.iter().filter(|line| *line == row.trim_end()).count(),
+            2 * (MAX_LOG_BYTES as usize / row.len())
+        );
+    }
+
+    #[test]
+    fn blocked_rotation_caps_writes_and_reports_the_gap_on_recovery() {
+        let dir = TestDir::new();
+        let path = dir.path().join(LOG_FILE);
+        let previous = old_path(&path);
+        fs::create_dir(&previous).unwrap();
+        let mut state = WriteState::default();
+        write_line(&path, &mut state, 1, "first");
+        write_line(&path, &mut state, 1, "blocked");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
+        fs::remove_dir(previous).unwrap();
+        write_line(&path, &mut state, 1, "back");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "back log_missed=1 log_rotation_failed=true\n"
+        );
+    }
+
+    #[test]
     fn logs_recover_with_a_gap_count_and_preserve_complete_lines_across_rotation() {
         let dir = TestDir::new();
         let path = dir.path().join("logs").join(LOG_FILE);
@@ -270,7 +354,8 @@ mod tests {
         assert!(fs::read_to_string(&path).unwrap().contains("log_missed=2"));
         write_line(&path, &mut state, 1024, "previous");
         write_line(&path, &mut state, 1, "current");
-        assert_eq!(read_recent(&path, 2, 9), ["previous", "current"]);
+        assert_eq!(read_recent(&path, 2, 17), ["previous", "current"]);
+        assert_eq!(read_recent(&path, 2, 16), ["current"]);
         assert_eq!(read_recent(&path, 2, 8), ["current"]);
         assert_eq!(read_recent(&path, 1, 1024), ["current"]);
         assert!(read_recent(&path, 0, 1024).is_empty());

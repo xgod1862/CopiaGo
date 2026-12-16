@@ -302,6 +302,7 @@ fn post(handle: HWND, message: u32) -> bool {
 
 /// The device thread may post wakeups while the main thread owns the window.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct WindowWaker(usize);
 
 impl WindowWaker {

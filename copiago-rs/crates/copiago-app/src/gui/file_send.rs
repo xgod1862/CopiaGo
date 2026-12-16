@@ -126,6 +126,7 @@ pub(super) struct FileSender {
     job: Option<Job>,
     upload: Option<ActiveUpload>,
     pub(super) first: bool,
+    pub(super) target_epoch: u64,
 }
 
 impl FileSender {
@@ -135,6 +136,7 @@ impl FileSender {
             job: None,
             upload: None,
             first: false,
+            target_epoch: 0,
         }
     }
     pub(super) fn cancel_row(&mut self, row: HistoryRowId) {
@@ -327,7 +329,7 @@ impl Host<'_> {
             }) => {
                 let (cancel, rx) = oneshot::channel();
                 let upload = Upload {
-                    target_epoch: 0,
+                    target_epoch: self.sender.target_epoch,
                     source: copiago_device::UploadSource::Single {
                         file,
                         name,
@@ -377,7 +379,11 @@ impl Host<'_> {
                 ));
                 self.enqueue(
                     id,
-                    Clip::OutboundFile { bytes, delivery },
+                    Clip::OutboundFile {
+                        bytes,
+                        delivery,
+                        write: copiago_core::clip::FileWrite::for_target(self.sender.target_epoch),
+                    },
                     copiago_core::settings::SyncKind::File,
                     Some(row),
                 );

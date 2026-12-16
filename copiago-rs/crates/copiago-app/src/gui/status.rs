@@ -57,10 +57,23 @@ impl ConnectionFeedback {
 
 impl Host<'_> {
     pub(super) fn device_event(&mut self, event: DeviceEvent, now: Instant) {
-        if self.settings.forgetting() && !matches!(event, DeviceEvent::ForgetResult(_)) {
+        if self.settings.forgetting()
+            && !matches!(
+                event,
+                DeviceEvent::ForgetResult(_) | DeviceEvent::FileTargetChanged(_)
+            )
+        {
             return;
         }
+        self.clipboard_sync.observe_device_event(&event);
         match event {
+            DeviceEvent::FileTargetChanged(epoch) => {
+                self.offer.clear();
+                self.history_notice = None;
+                self.sender.cancel("target_changed");
+                self.sender.target_epoch = epoch;
+                self.history_page.clear_send_target();
+            }
             DeviceEvent::Status(state, detail) => self.connection_status(state, detail, now),
             DeviceEvent::DeviceInfo(info) => {
                 let mut connection = self.settings.connection().clone();
@@ -96,6 +109,11 @@ impl Host<'_> {
                 clip,
                 while_disconnected,
             } => self.on_phone_copy(clip, while_disconnected),
+            DeviceEvent::ClipboardCleared => {
+                self.history_page.clear_file_hint();
+                self.clear_waiting_offer();
+                self.history_notice = None;
+            }
             DeviceEvent::Unsupported { kind } => {
                 self.clear_waiting_offer();
                 self.set_status(
@@ -150,6 +168,12 @@ impl Host<'_> {
             DeviceEvent::UploadResult(id, result) => self.upload_finished(id, result),
             DeviceEvent::FileProgress(id, progress) => self.on_file_progress(id, progress),
             DeviceEvent::FileResult(id, result) => self.on_file_result(id, result),
+            // The regular event-loop redraw reads the shared write state.
+            DeviceEvent::FileWriteStarted(id) => {
+                diagnostic::event(format_args!(
+                    "event=file_push id={id} stage=queue result=writing"
+                ));
+            }
             DeviceEvent::PushResult(id, result) => self.on_push_result(id, result),
             DeviceEvent::ForgetResult(success) => self.finish_forget(success, now),
             DeviceEvent::Error(message) => {

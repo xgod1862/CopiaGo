@@ -192,7 +192,7 @@ impl Backend for FakePhone {
                 }
                 let mut slow_set = matches!(session, Session::SlowSet);
                 loop {
-                    let reply = match commands.recv().await {
+                    let reply = match commands.recv(false).await {
                         DeviceCommand::Push(clip, id) => {
                             self.pushed.borrow_mut().push(clip);
                             if std::mem::take(&mut slow_set) {
@@ -216,6 +216,80 @@ fn record(serial: &str) -> PairedDevice {
         serial: serial.into(),
         path: PathBuf::new(),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_file_offer_cannot_follow_a_target_change() {
+    let session = ActiveSession {
+        target_epoch: 1,
+        transport: Transport::Wifi,
+        network_intact: &|| true,
+        ready: Cell::new(true),
+        outstanding_pushes: RefCell::default(),
+        outstanding_file: Cell::new(None),
+        outstanding_upload: Cell::new(None),
+        commands: ClipboardQueue::new(MAX_QUEUED_PUSH_BYTES),
+    };
+    let offer = FileOffer {
+        name: "a.txt".into(),
+        uti: "public.text".into(),
+        size: 1,
+        data: Some(vec![42]),
+        change: None,
+    };
+    assert_eq!(
+        session.queue_file(offer.clone(), 7, 0),
+        Err(FileTransferError::Disconnected)
+    );
+    assert_eq!(session.queue_file(offer, 8, 1), Ok(()));
+    assert!(matches!(
+        session.commands.recv(false).await,
+        DeviceCommand::FetchOffer(_, 8, 1)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_cancellation_is_observed_before_rejecting_the_next_upload_as_busy() {
+    let (tx, mut commands) = mpsc::channel(2);
+    let mut inputs = rig(&mut commands, (), None);
+    let active = ActiveSession {
+        target_epoch: 0,
+        transport: Transport::Wifi,
+        network_intact: &|| true,
+        ready: Cell::new(true),
+        outstanding_pushes: RefCell::default(),
+        outstanding_file: Cell::new(None),
+        outstanding_upload: Cell::new(Some(1)),
+        commands: ClipboardQueue::new(MAX_QUEUED_PUSH_BYTES),
+    };
+    let (stop, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let (_next_stop, cancel) = tokio::sync::oneshot::channel();
+    let upload = crate::Upload {
+        target_epoch: 0,
+        source: crate::UploadSource::Single {
+            file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+            name: "test".into(),
+            size: 1,
+            receipt: None,
+        },
+        cancel,
+    };
+    drop(stop);
+    tx.try_send(DeviceCommand::Upload(upload, 2)).unwrap();
+    let session = async {
+        let _ = cancelled.await;
+        active.outstanding_upload.set(None);
+        assert!(matches!(
+            active.commands.recv(false).await,
+            DeviceCommand::Upload(_, 2)
+        ));
+    };
+    let result = inputs
+        .drive(session, Phase::Session(&active), &|_| {
+            panic!("unexpected busy reply")
+        })
+        .await;
+    assert!(result.is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -737,4 +811,23 @@ async fn resume_or_forget_interrupts_a_slow_set_and_fails_outstanding_pushes() {
         tokio::join!(run(&phone, &mut inputs, &emit), verify);
         assert!(phone.pushed.into_inner() == [Clip::Text("In flight".into())]);
     }
+}
+
+#[test]
+fn file_target_changes_only_on_replacement_or_forget() {
+    let mut state = DeviceState::default();
+    assert!(!state.select(&record(PHONE)));
+    let send = copiago_core::clip::FileWrite::for_target(state.target_epoch);
+    state.misses = FAST_RETRIES + 1;
+    assert!(!state.select(&record(PHONE)));
+    assert_eq!(state.misses, FAST_RETRIES + 1);
+    assert!(send.matches_target(state.target_epoch));
+    assert!(state.select(&record(OTHER)));
+    assert_eq!(state.misses, 0);
+    assert!(!send.matches_target(state.target_epoch));
+    assert!(state.select(&record(PHONE)));
+    assert!(!send.matches_target(state.target_epoch));
+    let latest = copiago_core::clip::FileWrite::for_target(state.target_epoch);
+    state.forget();
+    assert!(!latest.matches_target(state.target_epoch));
 }

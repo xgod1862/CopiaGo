@@ -24,15 +24,20 @@ pub enum ConnState {
 pub enum DeviceEvent {
     Status(ConnState, Message),
     DeviceInfo(DeviceInfo),
+    /// Revoke any retry belonging to the previously paired phone.
+    FileTargetChanged(u64),
     Clip {
         clip: Clip,
         while_disconnected: bool,
     },
     UploadProgress(u64, UploadProgress),
+    /// Transport result. A requested save has its own per-upload SaveReceipt.
     UploadResult(u64, Result<(), UploadError>),
     FileOffer(FileOffer),
     FileProgress(u64, FileProgress),
     FileResult(u64, Result<ReceivedFile, FileTransferError>),
+    /// A new phone change has no types. Retire paste hints without clearing Windows.
+    ClipboardCleared,
     Unsupported {
         kind: Message,
     },
@@ -50,6 +55,8 @@ pub enum DeviceEvent {
     /// stays up; the content syncs once it is copied again on the phone. Sent once
     /// until the pasteboard is readable again.
     RemoteClipboard,
+    /// The file has left the queue and can no longer be cancelled.
+    FileWriteStarted(u64),
     PushResult(Option<u64>, Result<(), PasteboardError>),
     ForgetResult(bool),
     /// The tunnel opened but RSD did not advertise the pasteboard service.
@@ -73,7 +80,8 @@ pub enum DeviceCommand {
     /// The optional host-supplied id is echoed on success, rejection and disconnect.
     Push(Clip, Option<u64>),
     /// The host-supplied id is echoed by progress and the terminal result.
-    FetchOffer(FileOffer, u64),
+    /// Offer, request ID and target generation when the offer was received.
+    FetchOffer(FileOffer, u64, u64),
     Upload(Upload, u64),
     /// Pair one USB iPhone when no record exists, or retry a paused connection.
     RequestPair,

@@ -387,7 +387,21 @@ impl HistoryPage {
         self.sent = self.sent.filter(|&(_, _, mark)| mark != SendMark::Sending);
     }
 
-    fn mark_send(&mut self, id: HistoryRowId, mark: SendMark) {
+    /// Completed marks and paste instructions describe only the previous phone.
+    pub fn clear_send_target(&mut self) {
+        self.sent = None;
+        self.file_hint = None;
+    }
+
+    /// A cancelled file must not clear a concurrent text or image send mark.
+    pub fn cancel_send(&mut self, row: HistoryRowId) {
+        if matches!(self.sent, Some((id, _, SendMark::Sending)) if id == row) {
+            self.sent = None;
+        }
+    }
+
+    /// Bind the outcome to this row revision only.
+    pub fn mark_send(&mut self, id: HistoryRowId, mark: SendMark) {
         self.sent = self.record(id).map(|item| (id, item.revision, mark));
     }
 

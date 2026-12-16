@@ -269,6 +269,9 @@ impl Snapshot {
                 clip,
                 while_disconnected: false,
             }),
+            None if self.change.is_some() && self.types().next().is_none() => {
+                Some(DeviceEvent::ClipboardCleared)
+            }
             None => self.unsupported_kind().map(|kind| {
                 self.log_types("unsupported");
                 DeviceEvent::Unsupported { kind }

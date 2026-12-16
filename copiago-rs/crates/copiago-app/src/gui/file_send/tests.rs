@@ -169,7 +169,11 @@ fn paired_file_send() {
         panic!()
     };
     let (bytes, delivery) = prepare(&paths, automatic, zip_single, 1).unwrap();
-    let item = Cell::new(Some(Clip::OutboundFile { bytes, delivery }));
+    let item = Cell::new(Some(Clip::OutboundFile {
+        bytes,
+        delivery,
+        write: Default::default(),
+    }));
     let result = Cell::new(None);
     let options = DeviceRunOptions {
         persist_device_data: false,

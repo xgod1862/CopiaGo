@@ -15,6 +15,9 @@ pub(super) struct ClipboardQueue {
 #[derive(Default)]
 struct Pending {
     commands: VecDeque<DeviceCommand>,
+    // The upload lane can run while a clipboard write is deferred. Keep its
+    // sole request reachable so cancellation promptly releases the read lock.
+    upload: Option<DeviceCommand>,
     bytes: usize,
 }
 
@@ -27,9 +30,21 @@ impl ClipboardQueue {
         }
     }
 
-    pub(super) fn send_push(&self, clip: Clip, id: Option<u64>) -> Result<(), PasteboardError> {
+    pub(super) fn send_push(&self, mut clip: Clip, id: Option<u64>) -> Result<(), PasteboardError> {
+        release_cancelled(&mut clip);
         let bytes = charge(&clip);
         let mut pending = self.pending.borrow_mut();
+        if matches!(clip, Clip::OutboundFile { .. }) || bytes > self.limit - pending.bytes {
+            // Keep the command and its minimum charge. The writer still owes a
+            // cancellation reply in FIFO order, even behind a slow SET.
+            let mut freed = 0;
+            for command in &mut pending.commands {
+                if let DeviceCommand::Push(queued, _) = command {
+                    freed += release_cancelled(queued);
+                }
+            }
+            pending.bytes -= freed;
+        }
         if bytes > self.limit - pending.bytes {
             return Err(PasteboardError::PushBusy);
         }
@@ -40,33 +55,35 @@ impl ClipboardQueue {
     }
 
     // ActiveSession limits file commands to one outstanding request separately.
-    pub(super) fn send_offer(&self, offer: FileOffer, id: u64) {
+    pub(super) fn send_offer(&self, offer: FileOffer, id: u64, epoch: u64) {
         self.pending
             .borrow_mut()
             .commands
-            .push_back(DeviceCommand::FetchOffer(offer, id));
+            .push_back(DeviceCommand::FetchOffer(offer, id, epoch));
         self.incoming.notify_one();
     }
 
     pub(super) fn send_upload(&self, upload: crate::Upload, id: u64) {
-        self.pending
-            .borrow_mut()
-            .commands
-            .push_back(DeviceCommand::Upload(upload, id));
+        let mut pending = self.pending.borrow_mut();
+        debug_assert!(pending.upload.is_none());
+        pending.upload = Some(DeviceCommand::Upload(upload, id));
         self.incoming.notify_one();
     }
 
-    pub(super) async fn recv(&self) -> DeviceCommand {
+    pub(super) async fn recv(&self, upload_only: bool) -> DeviceCommand {
         loop {
-            if let Some(command) = self.pop() {
+            if let Some(command) = self.pop(upload_only) {
                 return command;
             }
             self.incoming.notified().await;
         }
     }
 
-    fn pop(&self) -> Option<DeviceCommand> {
+    fn pop(&self, upload_only: bool) -> Option<DeviceCommand> {
         let mut pending = self.pending.borrow_mut();
+        if pending.upload.is_some() || upload_only {
+            return pending.upload.take();
+        }
         let command = pending.commands.pop_front()?;
         if let DeviceCommand::Push(clip, _) = &command {
             // The active SET owns this item, so its storage is no longer queued.
@@ -74,6 +91,18 @@ impl ClipboardQueue {
         }
         Some(command)
     }
+}
+
+fn release_cancelled(clip: &mut Clip) -> usize {
+    if matches!(clip, Clip::OutboundFile { write, bytes, .. } if write.cancelled() && bytes.capacity() != 0)
+    {
+        let before = charge(clip);
+        if let Clip::OutboundFile { bytes, .. } = clip {
+            *bytes = Vec::new();
+        }
+        return before - charge(clip);
+    }
+    0
 }
 
 fn charge(clip: &Clip) -> usize {
@@ -101,6 +130,37 @@ fn charge(clip: &Clip) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancelled_files_release_payload_budget_without_losing_fifo_replies() {
+        use copiago_core::clip::{FileDelivery, FileWrite};
+        let file = |write| Clip::OutboundFile {
+            bytes: vec![7; 4096],
+            write,
+            delivery: FileDelivery::Zip,
+        };
+        let queue = ClipboardQueue::new(2 * charge(&file(FileWrite::default())) + 2048);
+        for id in 1..=2 {
+            let write = FileWrite::default();
+            queue.send_push(file(write.clone()), Some(id)).unwrap();
+            assert!(write.cancel());
+        }
+        assert!(queue.pop(true).is_none());
+        queue
+            .send_push(file(FileWrite::default()), Some(3))
+            .unwrap();
+        for id in 1..=3 {
+            let Some(DeviceCommand::Push(Clip::OutboundFile { bytes, write, .. }, Some(actual))) =
+                queue.pop(false)
+            else {
+                panic!("missing queued file")
+            };
+            assert_eq!(actual, id);
+            assert_eq!(write.cancelled(), id != 3);
+            assert_eq!(bytes.capacity(), if id == 3 { 4096 } else { 0 });
+        }
+        assert_eq!(queue.pending.borrow().bytes, 0);
+    }
+
     #[tokio::test]
     async fn enforces_waiting_byte_budget_and_releases_it_when_a_copy_starts() {
         let queue = ClipboardQueue::new(4096);
@@ -116,11 +176,44 @@ mod tests {
             Err(PasteboardError::PushBusy),
         );
         assert!(
-            matches!(queue.recv().await, DeviceCommand::Push(Clip::Image { bytes, .. }, None) if bytes == [1])
+            matches!(queue.recv(false).await, DeviceCommand::Push(Clip::Image { bytes, .. }, None) if bytes == [1])
         );
         queue.send_push(Clip::Text("next".into()), None).unwrap();
         assert!(
-            matches!(queue.recv().await, DeviceCommand::Push(Clip::Text(text), None) if text == "next")
+            matches!(queue.recv(false).await, DeviceCommand::Push(Clip::Text(text), None) if text == "next")
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_clipboard_traffic_allows_only_the_upload_lane_to_advance() {
+        let queue = ClipboardQueue::new(2048);
+        queue
+            .send_push(Clip::Text("first".into()), Some(1))
+            .unwrap();
+        queue
+            .send_push(Clip::Text("second".into()), Some(2))
+            .unwrap();
+        assert!(queue.pop(true).is_none());
+        let (stop, cancel) = tokio::sync::oneshot::channel();
+        let upload = crate::Upload {
+            target_epoch: 0,
+            source: crate::UploadSource::Single {
+                file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+                name: "sample".into(),
+                size: 123,
+                receipt: None,
+            },
+            cancel,
+        };
+        queue.send_upload(upload, 3);
+        drop(stop);
+        let DeviceCommand::Upload(task, 3) = queue.recv(true).await else {
+            panic!()
+        };
+        assert!(task.cancel.await.is_err());
+        for i in [1, 2] {
+            assert!(matches!(queue.recv(false).await, DeviceCommand::Push(_, Some(id)) if id == i));
+        }
+        assert_eq!(queue.pending.borrow().bytes, 0);
     }
 }

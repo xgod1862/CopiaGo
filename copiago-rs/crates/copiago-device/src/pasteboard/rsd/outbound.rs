@@ -11,19 +11,34 @@ impl RsdPasteboard<'_> {
         delivery: FileDelivery,
         digest: [u8; 32],
         id: u64,
-    ) -> Result<Option<PasteboardChange>, PasteboardError> {
+        accepted: &mut Option<PasteboardChange>,
+    ) -> Result<(), PasteboardError> {
         let started = Instant::now();
         let mode = delivery.label();
-        let SetItem::File { ref bytes, .. } = item else {
+        let SetItem::File {
+            ref bytes,
+            ref write,
+            ..
+        } = item
+        else {
             return Err(PasteboardError::UnsupportedPush);
         };
+        let write = write.clone();
         let expected = bytes.len();
-        diagnostic::event(format_args!(
+        diagnostic::detail(format_args!(
             "event=file_push id={id} stage=representation mode={mode} uti={} bytes={expected} fallback={}",
             delivery.diagnostic_type(),
             delivery.uti() == "public.data"
         ));
         let log = |stage: &str, result: &str| {
+            if !diagnostic::verbose()
+                && matches!(
+                    result,
+                    "started" | "listing" | "readback" | "matched" | "accepted save=unconfirmed"
+                )
+            {
+                return;
+            }
             diagnostic::event(format_args!(
                 "event=file_push id={id} mode={mode} stage={stage} result={result} duration_ms={}",
                 started.elapsed().as_millis()
@@ -43,7 +58,7 @@ impl RsdPasteboard<'_> {
             .request(set_request(item))
             .await
             .inspect_err(|_| log("set", "transport_failed"))?;
-        let change = set_reply(&reply).inspect_err(|_| log("set", "invalid_reply"))?;
+        *accepted = set_reply(&reply).inspect_err(|_| log("set", "invalid_reply"))?;
         drop(reply);
         log("set", "accepted");
         // Verify the current primary representation before asking Shortcuts to
@@ -53,17 +68,19 @@ impl RsdPasteboard<'_> {
             .await
             .inspect_err(|_| log("verify", "listing_failed"))?;
         let uti = delivery.uti();
-        if matches!((&change,&listing.change),(Some(a),Some(b)) if a!=b) {
+        if matches!((accepted.as_ref(),&listing.change),(Some(a),Some(b)) if a!=b) {
             log("verify", "superseded");
             return Err(PasteboardError::FileSuperseded);
         }
-        diagnostic::event(format_args!(
-            "event=file_push id={id} stage=listing types={} primary_match={} change_available={} remote={}",
-            listing.types().count(),
-            listing.types().next() == Some(uti),
-            listing.change.is_some(),
-            listing.remote
-        ));
+        if diagnostic::verbose() || !listing.types().eq([uti]) {
+            diagnostic::event(format_args!(
+                "event=file_push id={id} stage=listing types={} primary_match={} change_available={} remote={}",
+                listing.types().count(),
+                listing.types().next() == Some(uti),
+                listing.change.is_some(),
+                listing.remote
+            ));
+        }
         if !listing.types().eq([uti]) {
             log("verify", "type_mismatch");
             return Err(PasteboardError::FileVerificationFailed);
@@ -100,26 +117,45 @@ impl RsdPasteboard<'_> {
                 "type_matched readback=skipped_size paste=unconfirmed",
             );
         }
+        if accepted.is_none() {
+            *accepted = listing.change;
+        }
         if let Some(request) = launch {
             let mut service = self.fork();
             service.port = self.app_port.ok_or(PasteboardError::ShortcutUnavailable)?;
             log("shortcut", "started");
+            write.launching_shortcut();
             let result = service.request(request).await.map_err(|_| {
                 log("shortcut", "transport_failed");
-                PasteboardError::ShortcutRejected
+                PasteboardError::ShortcutUnconfirmed
             })?;
             if !launch_accepted(&result) {
+                if result
+                    .as_dictionary()
+                    .is_some_and(|d| d.contains_key("CoreDevice.error"))
+                {
+                    write.shortcut_rejected();
+                }
                 let code = launch_error_code(&result);
                 diagnostic::event(format_args!(
-                    "event=file_push id={id} stage=shortcut result=rejected code={code:?} duration_ms={}",
+                    "event=file_push id={id} stage=shortcut result={} code={code:?} duration_ms={}",
+                    if write.shortcut_may_have_run() {
+                        "unknown"
+                    } else {
+                        "rejected"
+                    },
                     started.elapsed().as_millis()
                 ));
-                return Err(PasteboardError::ShortcutRejected);
+                return Err(if write.shortcut_may_have_run() {
+                    PasteboardError::ShortcutUnconfirmed
+                } else {
+                    PasteboardError::ShortcutRejected
+                });
             }
             // CoreDevice acknowledges launch, never the Save File action.
             log("shortcut", "accepted save=unconfirmed");
         }
-        Ok(listing.change.or(change))
+        Ok(())
     }
 }
 
@@ -272,6 +308,7 @@ mod tests {
             FileDelivery::Shortcut,
         ] {
             let r = set_request(SetItem::File {
+                write: Default::default(),
                 bytes: vec![1, 2],
                 digest: [0; 32],
                 delivery: mode,

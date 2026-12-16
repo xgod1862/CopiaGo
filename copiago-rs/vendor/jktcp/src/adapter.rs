@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::ErrorKind,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[cfg(feature = "pcap")]
@@ -209,8 +209,50 @@ pub(crate) enum ConnectionStatus {
     Error(ErrorKind),
 }
 
+/// Records the instant the adapter first processes a cumulative ACK covering
+/// one passive stream's response. Survives closure and reuse of the same port.
+#[derive(Debug, Clone, Default)]
+pub struct AckThreshold(Arc<OnceLock<AckTarget>>);
+
+#[derive(Debug)]
+struct AckTarget {
+    bytes: u64,
+    at: OnceLock<Instant>,
+}
+
+impl AckThreshold {
+    pub(crate) fn arm(&self, bytes: u64) -> std::io::Result<Self> {
+        let target = self.0.get_or_init(|| AckTarget { bytes, at: OnceLock::new() });
+        if target.bytes != bytes {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(self.clone())
+    }
+
+    // OnceLock::get is nonblocking. Only the final ACK records a timestamp.
+    fn observe(&self, bytes: u64) {
+        if let Some(target) = self.0.get() && bytes >= target.bytes {
+            target.at.get_or_init(Instant::now);
+        }
+    }
+
+    /// True once the configured number of bytes is acknowledged.
+    pub fn reached(&self) -> bool {
+        self.0.get().is_some_and(|target| target.bytes == 0 || target.at.get().is_some())
+    }
+
+    /// Timestamp from the adapter, independent of application scheduling.
+    pub fn reached_at(&self) -> Option<Instant> {
+        self.0.get()?.at.get().copied()
+    }
+}
+
+pub(crate) type FirstByteCheck = (AckThreshold, tokio::sync::oneshot::Sender<bool>);
+
 #[derive(Debug)]
 struct Passive {
+    threshold: AckThreshold,
+    first_byte: Option<FirstByteCheck>,
     acknowledged: tokio::sync::watch::Sender<u64>,
     remaining: usize,
 }
@@ -525,16 +567,33 @@ impl Adapter {
         Ok(host_port)
     }
 
-    pub(crate) fn listen_once(&mut self, acknowledged: tokio::sync::watch::Sender<u64>) -> u16 {
-        let port = loop {
-            let p = self.allocate_host_port();
-            if p >= 49152 { break p; }
+    pub(crate) fn listen_once(
+        &mut self,
+        requested: Option<u16>,
+        acknowledged: tokio::sync::watch::Sender<u64>,
+        threshold: AckThreshold,
+        first_byte: Option<FirstByteCheck>,
+    ) -> std::io::Result<u16> {
+        let port = match requested {
+            Some(p) if p < 49152 => return Err(ErrorKind::InvalidInput.into()),
+            Some(p) if self.states.contains_key(&p) => return Err(ErrorKind::AddrInUse.into()),
+            Some(p) => p,
+            // Keep delayed receipt requests away from fresh one-shot downloads.
+            // Use a bounded walk rather than spin if a pool is exhausted.
+            None => {
+                let base: u16 = if first_byte.is_some() { 57344 } else { 49152 };
+                let offset = rand::random::<u16>() % 8192;
+                (0..8192u16)
+                    .map(|i| base + ((offset + i) % 8192))
+                    .find(|p| !self.states.contains_key(p))
+                    .ok_or(ErrorKind::AddrNotAvailable)?
+            }
         };
         let mut state = ConnectionState::new(port, 0, self.peer_ip);
         state.status = ConnectionStatus::Listening;
-        state.passive = Some(Passive { acknowledged, remaining: 16 * 1024 });
+        state.passive = Some(Passive { acknowledged, threshold, first_byte, remaining: 16 * 1024 });
         self.states.insert(port, state);
-        port
+        Ok(port)
     }
 
     pub(crate) fn track_close(
@@ -1232,6 +1291,15 @@ impl Adapter {
         match state.status {
             ConnectionStatus::Listening if state.peer_port == 0 || !res.flags.ack
                 || res.acknowledgment_number != state.seq.wrapping_add(1) => return Ok(()),
+            ConnectionStatus::Listening if state.passive.is_some() => {
+                // Abandon only the half-open handshake. Preserve the reservation
+                // and any first-byte check until the original task expires.
+                state.peer_port = 0;
+                state.seq = rand::random();
+                state.sent_end = state.seq;
+                state.ack = 0;
+                return Ok(());
+            }
             ConnectionStatus::Listening => {}
             ConnectionStatus::WaitingForSyn => {
                 // We never send data in the SYN, so there is exactly one acceptable ACK.
@@ -1281,13 +1349,17 @@ impl Adapter {
             // Only the tunnel peer may initiate a connection to an explicitly
             // reserved port. Retransmitted SYNs use the same sequence number.
             if state.passive.is_some() {
-                if res.source_port == 0 || (state.peer_port != 0 && state.peer_port != res.source_port) {
-                    return Ok(());
-                }
+                if res.source_port == 0 { return Ok(()); }
+                let other_port = state.peer_port != 0 && state.peer_port != res.source_port;
                 if state.status == ConnectionStatus::Listening {
                     if res.flags.syn && !res.flags.ack && !res.flags.fin {
                         let next = res.sequence_number.wrapping_add(1);
-                        if state.peer_port != 0 && state.ack != next { return Ok(()); }
+                        if state.peer_port != 0 && (other_port || state.ack != next) {
+                            // A passive SYN may have been abandoned before the last
+                            // handshake ACK. Allow a fresh attempt from the same tunnel
+                            // peer, never replacing a stream that has completed setup.
+                            state.seq = rand::random();
+                        }
                         state.peer_port = res.source_port;
                         state.ack = next;
                         state.peer_wscale = crate::packets::parse_window_scale(&res.options);
@@ -1304,7 +1376,7 @@ impl Adapter {
                         );
                         return self.send_packet(self.ip_wrap(&tcp)).await;
                     }
-                    if state.peer_port == 0 || !res.flags.ack || res.flags.syn
+                    if other_port || state.peer_port == 0 || !res.flags.ack || res.flags.syn
                         || res.sequence_number != state.ack
                         || res.acknowledgment_number != state.seq.wrapping_add(1) {
                         return Ok(());
@@ -1312,6 +1384,8 @@ impl Adapter {
                     state.seq = state.seq.wrapping_add(1);
                     state.sent_end = state.seq;
                     state.status = ConnectionStatus::Connected;
+                } else if other_port {
+                    return Ok(());
                 }
             }
             // ------------------------------------------------------------------
@@ -1369,6 +1443,7 @@ impl Adapter {
                 // RFC 6298 §5.3: restart RTO for the remaining head segment whenever new
                 // data is acknowledged, avoiding false timeouts across large bursts.
                 if made_progress && let Some(passive) = &state.passive {
+                    passive.threshold.observe(state.bytes_acked);
                     passive.acknowledged.send_replace(state.bytes_acked);
                 }
                 if made_progress && let Some(front) = state.unacked.front_mut() {
@@ -1444,6 +1519,11 @@ impl Adapter {
                                     state.status = ConnectionStatus::Error(ErrorKind::InvalidData);
                                     return Ok(());
                                 };
+                                // Sample before delivery: the application might read this
+                                // request only after a later ACK has also been processed.
+                                if let Some((required, verdict)) = passive.first_byte.take() {
+                                    let _ = verdict.send(required.reached());
+                                }
                                 passive.remaining = remaining;
                             }
                             state.read_buffer.extend(&res.payload[skip..]);
@@ -1906,6 +1986,69 @@ mod tests {
     // ------------------------------------------------------------------
     // Tests
     // ------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn half_open_receipt_does_not_block_a_new_handshake() {
+        check_half_open(true).await;
+        check_half_open(false).await;
+    }
+
+    async fn check_half_open(receipt: bool) {
+        let (tx, mut peer) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(Box::new(tx), HOST_IP.into(), PEER_IP.into());
+        let (progress_tx, _) = tokio::sync::watch::channel(0);
+        let (verdict, mut observed) = tokio::sync::oneshot::channel();
+        let required = AckThreshold::default().arm(1).unwrap();
+        required.observe(1);
+        let port = adapter.listen_once(
+            None, progress_tx, AckThreshold::default(), receipt.then_some((required, verdict)),
+        ).unwrap();
+        let packet = |src, seq, ack, syn, bytes: &[u8]| {
+            TcpPacket::create(
+                PEER_IP.into(), HOST_IP.into(), src, port, seq, ack,
+                TcpFlags { syn, ack: !syn, ..Default::default() },
+                u16::MAX - 1, &[], bytes,
+            )
+        };
+        let stale = packet(40001, 1, 0, true, &[]);
+        adapter.process_tcp_packet_from_payload(&stale).await.unwrap();
+        let old = read_pkt(&mut peer).await;
+        assert!(old.flags.syn && old.flags.ack);
+        adapter.process_tcp_packet_from_payload(&stale).await.unwrap();
+        assert_eq!(read_pkt(&mut peer).await.sequence_number, old.sequence_number);
+        let fresh = packet(40002, 11, 0, true, &[]);
+        adapter.process_tcp_packet_from_payload(&fresh).await.unwrap();
+        let new = tokio::time::timeout(Duration::from_secs(1), read_pkt(&mut peer))
+            .await.expect("stale SYN blocked the new receipt");
+        assert_eq!(new.destination_port, 40002);
+        let old_ack = packet(40001, 2, old.sequence_number.wrapping_add(1), false, b"bad");
+        adapter.process_tcp_packet_from_payload(&old_ack).await.unwrap();
+        assert_eq!(adapter.get_status(port).unwrap(), ConnectionStatus::Listening);
+        // Abandon this incomplete handshake. A reset must not consume the
+        // task's receipt port or allow the old final ACK to finish a retry.
+        let reset = TcpPacket::create(
+            PEER_IP.into(), HOST_IP.into(), 40002, port, 12,
+            new.sequence_number.wrapping_add(1),
+            TcpFlags { rst: true, ack: true, ..Default::default() },
+            0, &[], &[],
+        );
+        adapter.process_tcp_packet_from_payload(&reset).await.unwrap();
+        assert_eq!(adapter.get_status(port).unwrap(), ConnectionStatus::Listening);
+        let stale_ack = packet(40002, 12, new.sequence_number.wrapping_add(1), false, b"bad");
+        adapter.process_tcp_packet_from_payload(&stale_ack).await.unwrap();
+        assert_eq!(adapter.get_status(port).unwrap(), ConnectionStatus::Listening);
+        adapter.process_tcp_packet_from_payload(&fresh).await.unwrap();
+        let new = read_pkt(&mut peer).await;
+        let ack = packet(40002, 12, new.sequence_number.wrapping_add(1), false, b"ok");
+        adapter.process_tcp_packet_from_payload(&ack).await.unwrap();
+        adapter.process_tcp_packet_from_payload(&stale).await.unwrap();
+        assert_eq!(adapter.get_status(port).unwrap(), ConnectionStatus::Connected);
+        assert_eq!(adapter.states[&port].peer_port, 40002);
+        assert_eq!(adapter.uncache_all(port).unwrap(), b"ok");
+        if receipt {
+            assert!(observed.try_recv().unwrap());
+        }
+    }
 
     /// A large upload must fit both the tunnel and the limit on this specific connection.
     #[tokio::test(start_paused = true)]

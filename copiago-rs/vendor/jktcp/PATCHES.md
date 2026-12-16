@@ -6,6 +6,16 @@ Unmodified crates.io `jktcp` 0.1.8 (MIT, Jackson Coxson) except:
   It admits the configured peer only, limits inbound data to 16 KiB and exposes
   cumulative per-stream payload ACKs. Abandoned accept results release their
   underlying connection. No OS listening socket is created.
+- `IncomingStream::ack_threshold` and `AdapterHandle::listen_with_ack_check`
+  compare the paired download's cumulative ACK with the required response
+  length when the first receipt byte is delivered to the adapter. The decision
+  survives a delayed application poll. The first full ACK timestamps the
+  receipt deadline independently of the application event loop. Only an
+  incomplete receipt handshake can yield to a fresh SYN from the same peer. A one-shot listener can be re-armed
+  on the same unused ephemeral port after rejecting a stale request.
+  Download and receipt listeners use disjoint ephemeral port ranges
+  to prevent a delayed receipt from consuming a later download.
+  `relisten_once` never replaces a live connection or a reserved port.
 
 - `Adapter::set_advertised_mss` makes `send_syn` advertise an MSS in addition to window
   scaling. Upstream sends no MSS option, so the iPhone falls back to the IPv6 default of
@@ -51,5 +61,14 @@ CopiaGo advertises a local MSS for the USB tunnel only (MTU minus 60 bytes). On 
 over USB took 2.94–3.10 s with it and 3.29–3.44 s with 1.3.1. Over the Wi-Fi tunnel
 (TCP inside TLS over TCP) unchanged 1.3.1 itself ranged from 4.8 to 9.7 s, so no
 difference could be measured, and Wi-Fi keeps upstream's SYN.
+
+For a passive listener, a validated reset before the handshake completes now
+retires only that handshake. The same reservation and first-byte ACK check
+survive for a fresh connection within the original application deadline.
+Connected streams keep their reset behavior. A new handshake from the same
+tunnel peer can supersede an abandoned half-open download or receipt.
+Batch downloads can re-arm an unanswered port after rejecting a stale request
+without sending any bytes. The replacement uses the original ACK threshold
+so receipt validation remains tied to the same transfer.
 
 Drop this copy and the `[patch.crates-io]` entry once upstream includes the fixes listed above.

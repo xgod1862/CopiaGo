@@ -649,3 +649,41 @@ fn cancellation_stops_opening_sources_and_reading_inline_payloads() {
         .open(first)
         .unwrap();
 }
+
+#[test]
+fn empty_tunnel_progress_publishes_a_stage_without_a_percentage() {
+    let dir = Fixture::new();
+    let path = dir.sample("empty.bin", b"");
+    let id = 17;
+    let Payload::Stream { size, bundle, .. } =
+        archive::prepare_with_policy(&[path], true, false, true, id, |_, _| Ok(())).unwrap()
+    else {
+        panic!("expected an uncompressed stream");
+    };
+    assert_eq!(size, 0);
+    let mut sender = FileSender::new(WindowWaker::default());
+    sender.upload = Some(ActiveUpload {
+        row: HistoryRowId {
+            source: copiago_core::history::Source::Pc,
+            id: 1,
+        },
+        id,
+        size,
+        started: Instant::now(),
+        bundle,
+        progress: None,
+        cancel: oneshot::channel().0,
+    });
+    sender.update_upload(
+        id,
+        UploadProgress {
+            item: None,
+            acknowledged: 0,
+            bytes_per_second: 0,
+        },
+    );
+    assert_eq!(
+        sender.upload_status(),
+        Some((id, message!("正在发送到 iPhone…"), None))
+    );
+}

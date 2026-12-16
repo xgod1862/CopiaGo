@@ -354,8 +354,27 @@ impl Chrome {
             }
             let mut x = PAD;
             let mut actions = Vec::new();
-            if let Some(retry) = result.retry {
-                actions.push((
+            match result.retry {
+                Some(FileRetry::Item(i, multiple)) => {
+                    if multiple {
+                        actions.push((
+                            HistoryAction::SelectItem(result.id, false),
+                            "上一项",
+                            ButtonStyle::Neutral,
+                        ));
+                        actions.push((
+                            HistoryAction::SelectItem(result.id, true),
+                            "下一项",
+                            ButtonStyle::Neutral,
+                        ));
+                    }
+                    actions.push((
+                        HistoryAction::RetryItem(result.id, i),
+                        "重试此项",
+                        ButtonStyle::Tinted,
+                    ));
+                }
+                Some(retry) => actions.push((
                     HistoryAction::RetryFile(result.id),
                     if retry == FileRetry::Zip {
                         "改发 ZIP"
@@ -363,7 +382,8 @@ impl Chrome {
                         "重试"
                     },
                     ButtonStyle::Tinted,
-                ));
+                )),
+                None => {}
             }
             actions.push((
                 HistoryAction::DismissFile(result.id),
@@ -561,6 +581,9 @@ impl Chrome {
                             "改发 ZIP"
                         }
                         HistoryAction::RetryFile(_) => "重试",
+                        HistoryAction::SelectItem(_, false) => "上一项",
+                        HistoryAction::SelectItem(_, true) => "下一项",
+                        HistoryAction::RetryItem(..) => "重试此项",
                         HistoryAction::DismissFile(_) => "关闭",
                         HistoryAction::FileHint(a) => file_hint::button_label(a),
                         HistoryAction::OpenSettings => "连接与设置",

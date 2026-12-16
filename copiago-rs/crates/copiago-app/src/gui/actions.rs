@@ -36,6 +36,8 @@ impl Host<'_> {
 
     fn history_action(&mut self, action: HistoryAction, now: Instant) {
         match action {
+            HistoryAction::SelectItem(id, forward) => self.select_batch_item(id, forward),
+            HistoryAction::RetryItem(id, i) => self.retry_batch_item(id, i),
             HistoryAction::RetryFile(id) => self.retry_file(id),
             HistoryAction::DismissFile(id) => self.dismiss_file(id),
             HistoryAction::FileHint(action) => {

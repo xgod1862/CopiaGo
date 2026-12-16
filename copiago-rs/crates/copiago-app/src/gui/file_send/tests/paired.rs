@@ -73,6 +73,7 @@ fn merged_shortcut_on_device() {
                     match prepare_payload(&[samples.join(name)], true, true, id, |_, _| Ok(()))
                         .unwrap()
                     {
+                        Payload::Batch(_) => unreachable!(),
                         Payload::Inline(bytes, delivery) => DeviceCommand::Push(
                             Clip::OutboundFile {
                                 bytes,
@@ -86,7 +87,7 @@ fn merged_shortcut_on_device() {
                         } => DeviceCommand::Upload(
                             Upload {
                                 target_epoch: 0,
-                                source: copiago_device::UploadSource::Single {
+                                source: UploadSource::Single {
                                     file,
                                     name,
                                     size,

@@ -1,5 +1,6 @@
 //! Both the tray picker and PC history submit explicit, in-memory send requests.
 mod archive;
+mod batch;
 
 #[cfg(test)]
 mod tests;
@@ -31,7 +32,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use copiago_device::{
-    DeviceCommand, SaveReceipt, SaveResult, Upload, UploadError, UploadProgress, UploadSource,
+    Batch, BatchFile, DeviceCommand, ItemResult, SaveReceipt, SaveResult, Upload, UploadError,
+    UploadProgress, UploadSource,
 };
 use tokio::sync::{
     mpsc::{UnboundedReceiver, error::TryRecvError, unbounded_channel},
@@ -39,6 +41,7 @@ use tokio::sync::{
 };
 
 enum Payload {
+    Batch(Vec<BatchFile>),
     Inline(Vec<u8>, FileDelivery),
     Stream {
         file: fs::File,
@@ -55,7 +58,7 @@ struct ActiveUpload {
     bundle: bool,
     receipt: Option<SaveReceipt>,
     progress: Option<UploadProgress>,
-    _cancel: oneshot::Sender<()>,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,6 +71,7 @@ enum PrepareError {
     ReparsePoint,
     Offline,
     Unsupported,
+    InvalidShortcutName,
     NeedsShortcut,
     Cancelled,
     Storage,
@@ -87,6 +91,7 @@ impl PrepareError {
             }
             Self::Io(..) | Self::WorkerExited => message!("无法读取文件，请重新选择文件"),
             Self::Directory => message!("不能直接发送文件夹，请先在电脑上压缩为 ZIP"),
+            Self::InvalidShortcutName => message!("快捷指令不支持此文件名，请重命名后重新选择"),
             Self::Offline => message!("请先把云端文件下载到电脑，再选择发送"),
             Self::NonLocalDrive | Self::ReparsePoint | Self::Unsupported => {
                 message!("请先将文件另存到本机，再选择发送")
@@ -144,6 +149,7 @@ impl Drop for InlineWrite {
 pub(super) struct FileSender {
     wake: WindowWaker,
 
+    batch: Option<Batch>,
     task: Task<HistoryRowId, Phase, (Message, StatusTone)>,
     pub(super) first: bool,
     show_busy: bool,
@@ -156,6 +162,7 @@ impl FileSender {
         Self {
             wake,
 
+            batch: None,
             task: Task::Idle,
             first: false,
             show_busy: false,
@@ -176,11 +183,17 @@ impl FileSender {
         };
         Some(FileResult {
             id: *id,
-            notice: notice.clone(),
+            notice: self.batch_notice(notice, retry.as_ref().map(|r| r.0)),
             tone: *tone,
             retry: retry.as_ref().map(|(how, _)| match how {
                 Retry::Zip => FileRetry::Zip,
                 Retry::Same => FileRetry::Same,
+                Retry::Item(i) => FileRetry::Item(
+                    *i,
+                    self.batch
+                        .as_ref()
+                        .is_some_and(|b| b.next_retry(*i, true).is_some()),
+                ),
             }),
         })
     }
@@ -233,6 +246,17 @@ impl FileSender {
     }
 
     pub(super) fn cancel(&mut self, reason: &'static str) -> Option<HistoryRowId> {
+        if let Some(batch) = self.batch.take() {
+            if let Task::Active {
+                phase: Phase::Upload(upload),
+                ..
+            } = &mut self.task
+                && let Some(stop) = upload.cancel.take()
+            {
+                let _ = stop.send(());
+            }
+            batch.cancel();
+        }
         // Dropping a Job closes the packing channel. Dropping an Upload closes
         // its oneshot, which also cancels an upload still in the device queue.
         let Task::Active { id, request, phase } = self.task.retire() else {
@@ -276,7 +300,17 @@ impl Host<'_> {
         if !self.sender.task.belongs_to_history(row) {
             return;
         }
-        if !self.sender.cancel_before_write() {
+        if self.sender.batch.is_some()
+            && let Task::Active { id, .. } = self.sender.task
+        {
+            // Freeze partial results before retiring the selected paths.
+            self.finish_batch(id, None, "history_removed");
+            self.sender.batch = None;
+            if let Task::Finished { row, retry, .. } = &mut self.sender.task {
+                *row = None;
+                *retry = None;
+            }
+        } else if !self.sender.cancel_before_write() {
             self.sender.task.detach_source();
         } else {
             self.sender.cancel("history_removed");
@@ -350,26 +384,48 @@ impl Host<'_> {
     pub(super) fn prepare_files(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
         let settings = self.settings.settings();
         let mode = Mode::new(settings.file_shortcut, settings.zip_single_file);
-        self.start_file(Request::new(row, paths, mode), None);
+        self.start_file(Request::new(row, paths, mode), None, None);
+    }
+
+    fn plan_batch(request: &Request<HistoryRowId>) -> Option<Batch> {
+        let batch = crate::file_task::batch_names(
+            &request.paths,
+            request.mode,
+            request.row.is_none(),
+            std::env::var("COPIAGO_BATCH").as_deref() == Ok("1"),
+        );
+        batch.and_then(Batch::new)
     }
 
     pub(super) fn retry_file(&mut self, id: u64) {
-        if let Some(request) = self.sender.task.retry(id) {
-            self.start_file(request, Some(id));
+        if self.sender.batch.is_none()
+            && let Some(request) = self.sender.task.retry(id)
+        {
+            self.start_file(request, None, Some(id));
         }
     }
 
     pub(super) fn dismiss_file(&mut self, id: u64) {
         if self.sender.task.dismiss(id) {
+            self.sender.batch = None;
             self.history_page.clear_file_hint();
             diagnostic::event(format_args!("event=file_push id={id} stage=dismiss"));
         }
     }
 
-    fn start_file(&mut self, request: Request<HistoryRowId>, previous: Option<u64>) {
+    fn start_file(
+        &mut self,
+        request: Request<HistoryRowId>,
+        batch: Option<Batch>,
+        previous: Option<u64>,
+    ) {
         if !self.can_start_file() {
             return;
         }
+        let batch = batch.or_else(|| Self::plan_batch(&request));
+        // A one-file selection uses the same wire protocol but keeps the
+        // single-file status, receipt and retry UI. An item retry keeps its siblings.
+        self.sender.batch = batch.clone().filter(|b| b.results().len() > 1);
         let (tx, rx) = unbounded_channel();
         let wake = self.sender.wake;
         let started = Instant::now();
@@ -382,7 +438,9 @@ impl Host<'_> {
         }
         diagnostic::event(format_args!(
             "event=file_push id={id} stage=prepare count={} mode={:?} history={}",
-            request.paths.len(),
+            batch
+                .as_ref()
+                .map_or(request.paths.len(), |b| b.indices().len()),
             request.mode,
             request.row.is_some()
         ));
@@ -414,20 +472,26 @@ impl Host<'_> {
             .name("file-send".into())
             .spawn(move || {
                 let mut last = None;
-                let result = archive::prepare_payload(
-                    &request,
-                    id,
-                    || tx.is_closed(),
-                    |done, total| {
-                        if last.is_none_or(|t: Instant| t.elapsed().as_millis() >= 200) {
-                            tx.send(JobMessage::Packing(done, total))
-                                .map_err(|_| PrepareError::Cancelled)?;
-                            last = Some(Instant::now());
-                            wake.file_answer();
-                        }
-                        Ok(())
-                    },
-                );
+                let result = if let Some(batch) = batch {
+                    batch::prepare(&request, &batch, || tx.is_closed())
+                } else if request.mode == Mode::Unified {
+                    Err(PrepareError::Unsupported)
+                } else {
+                    archive::prepare_payload(
+                        &request,
+                        id,
+                        || tx.is_closed(),
+                        |done, total| {
+                            if last.is_none_or(|t: Instant| t.elapsed().as_millis() >= 200) {
+                                tx.send(JobMessage::Packing(done, total))
+                                    .map_err(|_| PrepareError::Cancelled)?;
+                                last = Some(Instant::now());
+                                wake.file_answer();
+                            }
+                            Ok(())
+                        },
+                    )
+                };
                 drop(request);
                 if tx.send(JobMessage::Ready(result)).is_ok() && !wake.file_answer() {
                     diagnostic::event(format_args!(
@@ -459,13 +523,13 @@ impl Host<'_> {
         let Task::Active {
             id,
             phase: Phase::Preparing(job),
-            ..
+            request,
         } = &mut self.sender.task
         else {
             return;
         };
         let id = *id;
-
+        let unified = request.mode == Mode::Unified;
         let mut changed = false;
         let result = loop {
             match job.rx.try_recv() {
@@ -509,19 +573,42 @@ impl Host<'_> {
             }
         };
         match result {
-            Ok(Payload::Stream {
-                file,
-                name,
-                size,
-                bundle,
-            }) => {
+            Ok(payload @ (Payload::Stream { .. } | Payload::Batch(_))) => {
                 let (cancel, rx) = oneshot::channel();
-                let receipt = Some(SaveReceipt::from_env());
-                let source = UploadSource::Single {
-                    file,
-                    name,
-                    size,
-                    receipt: receipt.clone(),
+                let (source, size, bundle, receipt) = match payload {
+                    Payload::Stream {
+                        file,
+                        name,
+                        size,
+                        bundle,
+                    } => {
+                        let receipt = Some(SaveReceipt::from_env());
+                        (
+                            UploadSource::Single {
+                                file,
+                                name,
+                                size,
+                                receipt: receipt.clone(),
+                            },
+                            size,
+                            bundle,
+                            receipt,
+                        )
+                    }
+                    Payload::Batch(files) => {
+                        let total = files
+                            .iter()
+                            .map(BatchFile::size)
+                            .fold(0, u64::saturating_add);
+                        let receipt = self.sender.batch.is_none().then(|| files[0].receipt());
+                        let source = if unified {
+                            UploadSource::Manifest(files)
+                        } else {
+                            UploadSource::Batch(files)
+                        };
+                        (source, total, false, receipt)
+                    }
+                    Payload::Inline(..) => unreachable!(),
                 };
                 let upload = Upload {
                     target_epoch: self.sender.target_epoch,
@@ -546,7 +633,7 @@ impl Host<'_> {
                             bundle,
                             receipt,
                             progress: None,
-                            _cancel: cancel,
+                            cancel: Some(cancel),
                         });
                     }
                     Err(error) => {
@@ -611,6 +698,14 @@ impl Host<'_> {
     pub(super) fn file_disconnected(&mut self) {
         if let Task::Active { id, .. } = self.sender.task {
             diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));
+            if self.sender.batch.is_some() {
+                self.finish_batch(
+                    id,
+                    Some(message!("文件发送中断，请在 iPhone 连接后重新发送")),
+                    "disconnected",
+                );
+                return;
+            }
             if self.sender.delivery_possible() {
                 self.upload_finished(id, Err(UploadError::Disconnected));
                 return;
@@ -660,6 +755,10 @@ impl Host<'_> {
                     copiago_win::tray::NotificationKind::Standard,
                 );
             }
+            return None;
+        }
+        if self.sender.batch.is_some() {
+            self.finish_batch(id, Some(notice), "failed");
             return None;
         }
         if !self

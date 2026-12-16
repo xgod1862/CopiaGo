@@ -110,4 +110,13 @@ fn file_controls_follow_the_sent_row_and_only_allow_the_visible_action() {
     page.move_selection(-1);
     page.sending(id);
     assert_eq!(page.current_file_hint(), None);
+    for mark in [SendMark::Sent, SendMark::Saved, SendMark::Sending] {
+        page.mark_send(id, mark);
+        page.show_file_hint(id, FileHint::Paste);
+        assert!(page.sent.is_some());
+        page.clear_send_target();
+        assert!(page.sent.is_none());
+        assert_eq!(page.current_file_hint(), None);
+        assert_eq!(page.activate(retry, now), None);
+    }
 }

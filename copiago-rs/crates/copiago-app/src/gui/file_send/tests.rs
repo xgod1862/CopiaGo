@@ -655,25 +655,26 @@ fn empty_tunnel_progress_publishes_a_stage_without_a_percentage() {
     let dir = Fixture::new();
     let path = dir.sample("empty.bin", b"");
     let id = 17;
+    let request = Request::new(None, vec![path], Mode::Shortcut);
     let Payload::Stream { size, bundle, .. } =
-        archive::prepare_with_policy(&[path], true, false, true, id, |_, _| Ok(())).unwrap()
+        archive::prepare(&request, id, true, || false, |_, _| Ok(())).unwrap()
     else {
         panic!("expected an uncompressed stream");
     };
     assert_eq!(size, 0);
     let mut sender = FileSender::new(WindowWaker::default());
-    sender.upload = Some(ActiveUpload {
-        row: HistoryRowId {
-            source: copiago_core::history::Source::Pc,
-            id: 1,
-        },
+    sender.task = Task::Active {
         id,
-        size,
-        started: Instant::now(),
-        bundle,
-        progress: None,
-        cancel: oneshot::channel().0,
-    });
+        request,
+        phase: Phase::Upload(ActiveUpload {
+            size,
+            started: Instant::now(),
+            bundle,
+            receipt: None,
+            progress: None,
+            _cancel: oneshot::channel().0,
+        }),
+    };
     sender.update_upload(
         id,
         UploadProgress {
@@ -684,6 +685,6 @@ fn empty_tunnel_progress_publishes_a_stage_without_a_percentage() {
     );
     assert_eq!(
         sender.upload_status(),
-        Some((id, message!("正在发送到 iPhone…"), None))
+        Some((Some(id), message!("正在发送到 iPhone…"), None))
     );
 }

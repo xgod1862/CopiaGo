@@ -75,6 +75,7 @@ impl HistoryPage {
         let mut state = ChromeState::new(self, &measure)?;
         let progress = self.status.progress != ProgressState::Hidden;
         let tabs_top = HEADER
+            + state.result_height()
             + if state.detail.is_empty() {
                 0.0
             } else {
@@ -489,7 +490,8 @@ impl HistoryView {
         // Progress rewrites the detail several times a second; only a new message scrolls.
         let reveal_feedback = layout.scrolls_feedback()
             && !same_frame
-            && self.chrome.state.detail != layout.state.detail;
+            && (self.chrome.state.detail != layout.state.detail
+                || self.chrome.state.result != layout.state.result);
         if same_frame {
             self.chrome.update_live(scene, &layout.state)?;
         } else if self.chrome.state != layout.state
@@ -896,6 +898,11 @@ impl LayoutRow {
                 super::SendMark::Sent if self.item.kind == ItemKind::File => "已写入手机剪贴板",
                 super::SendMark::Sent => "已发送到 iPhone",
                 super::SendMark::ShortcutRequested => "已请求自动保存",
+                super::SendMark::Saved => "已保存到 iPhone",
+                super::SendMark::PartiallySaved => "部分已保存，请核对后重试",
+                super::SendMark::SaveFailed => "保存失败",
+                super::SendMark::SaveUnconfirmed => "已发送，保存未确认",
+                super::SendMark::DeliveryUnconfirmed => "发送结果未确认",
                 super::SendMark::Failed => "发送失败",
             })
         };

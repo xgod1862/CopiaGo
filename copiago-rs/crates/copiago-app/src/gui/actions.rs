@@ -36,16 +36,28 @@ impl Host<'_> {
 
     fn history_action(&mut self, action: HistoryAction, now: Instant) {
         match action {
+            HistoryAction::RetryFile(id) => self.retry_file(id),
+            HistoryAction::DismissFile(id) => self.dismiss_file(id),
             HistoryAction::FileHint(action) => {
                 let Some(row) = self.history_page.selected() else {
                     return;
                 };
                 diagnostic::event(format_args!("event=file_hint action={action:?}"));
                 match action {
-                    FileHintAction::RetryZip => self.send_from_history(row, true),
+                    FileHintAction::RetryZip => {
+                        if let Some(id) = self.sender.result_for_row(row) {
+                            self.retry_file(id);
+                        }
+                    }
                     FileHintAction::Setup => self.history_page.show_file_hint(row, FileHint::Setup),
                     FileHintAction::Help => self.history_page.show_file_hint(row, FileHint::Help),
-                    FileHintAction::Dismiss => self.history_page.clear_file_hint(),
+                    FileHintAction::Dismiss => {
+                        if let Some(id) = self.sender.result_for_row(row) {
+                            self.dismiss_file(id);
+                        } else {
+                            self.history_page.clear_file_hint();
+                        }
+                    }
                     FileHintAction::Enable | FileHintAction::Manual => {
                         let enabled = action == FileHintAction::Enable;
                         if self.settings.settings().file_shortcut != enabled {
@@ -75,22 +87,22 @@ impl Host<'_> {
                 }
                 Err(_) => self.set_status(message!("无法复制这条历史"), StatusTone::Warning),
             },
-            HistoryAction::Send(id) => self.send_from_history(id, false),
+            HistoryAction::Send(id) => self.send_from_history(id),
             HistoryAction::Delete(id) => {
-                self.sender.cancel_row(id);
                 if self.history.remove(id.id).is_err() {
                     self.set_status(message!("无法删除这条历史"), StatusTone::Warning);
                 } else {
+                    self.remove_file_history(Some(id));
                     self.refresh_entries();
                 }
             }
             HistoryAction::Clear(source) => {
-                if source == Source::Pc {
-                    self.sender.cancel("history_cleared");
-                }
                 if self.history.clear(Some(source)).is_err() {
                     self.set_status(message!("无法清空历史"), StatusTone::Warning);
                 } else {
+                    if source == Source::Pc {
+                        self.remove_file_history(None);
+                    }
                     self.refresh_entries();
                 }
             }
@@ -218,6 +230,27 @@ impl Host<'_> {
             self.settings.settings().clone(),
             self.clipboard.sequence_number(),
         );
+        if matches!(change, SettingsChange::FileShortcut(_)) {
+            self.history_page.clear_file_hint();
+
+            if !self.stop_receipt_wait() {
+                let cancelled = self.sender.cancel_before_write();
+                if self.sender.upload_status().is_some() {
+                    let notice = if cancelled {
+                        message!("发送方式已变化，已取消发送")
+                    } else {
+                        message!("文件已提交发送，无法撤回，请在 iPhone 上确认")
+                    };
+                    self.set_status(notice, StatusTone::Muted);
+                }
+                if !cancelled && let Some(row) = self.sender.detach_source() {
+                    self.history_page.cancel_send(row);
+                }
+                if cancelled && let Some(row) = self.sender.cancel("mode_changed") {
+                    self.history_page.cancel_send(row);
+                }
+            }
+        }
         match change {
             SettingsChange::ZipSingleFile(enabled) => {
                 diagnostic::event(format_args!("event=zip_single_file_set enabled={enabled}"));
@@ -225,10 +258,6 @@ impl Host<'_> {
             SettingsChange::FileShortcut(enabled) => {
                 diagnostic::event(format_args!("event=file_shortcut_set enabled={enabled}"));
                 self.sender.first = enabled;
-                self.history_page.clear_file_hint();
-                if let Some(row) = self.sender.cancel("mode_changed") {
-                    self.history_page.send_failed(row);
-                }
             }
             SettingsChange::Language(_) => {
                 let language = self.settings.language();
@@ -286,7 +315,11 @@ impl Host<'_> {
     }
 
     fn begin_forget(&mut self) {
-        if let Some(row) = self.sender.cancel("forget") {
+        self.history_page.clear_file_hint();
+
+        if !self.stop_receipt_wait()
+            && let Some(row) = self.sender.cancel("forget")
+        {
             self.history_page.send_failed(row);
         }
         if self

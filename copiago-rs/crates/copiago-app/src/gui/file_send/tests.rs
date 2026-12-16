@@ -20,7 +20,7 @@ fn prepare(
 ) -> Result<(Vec<u8>, FileDelivery), PrepareError> {
     match archive::prepare_with_policy(paths, shortcut, zip_single, false, id, |_, _| Ok(()))? {
         Payload::Inline(bytes, delivery) => Ok((bytes, delivery)),
-        Payload::Stream { .. } => panic!("expected inline payload"),
+        Payload::Stream { .. } | Payload::Batch(_) => panic!("expected inline payload"),
     }
 }
 
@@ -613,7 +613,7 @@ fn cancellation_stops_opening_sources_and_reading_inline_payloads() {
         vec![first.clone(), dir.0.join("missing.pdf")],
         Mode::Manual,
     );
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<JobMessage>();
+    let (tx, rx) = unbounded_channel::<JobMessage>();
     let receiver = Cell::new(Some(rx));
     let cancelled = || {
         let closed = tx.is_closed();
@@ -648,4 +648,117 @@ fn cancellation_stops_opening_sources_and_reading_inline_payloads() {
         .share_mode(0)
         .open(first)
         .unwrap();
+}
+
+#[test]
+fn unified_checks_final_names_before_opening_any_file() {
+    for name in [
+        " leading.txt",
+        "x\u{202e}.txt",
+        "NUL.txt",
+        "COM¹",
+        &"x".repeat(256),
+    ] {
+        let request = Request::new(None, vec!["first.txt".into(), name.into()], Mode::Unified);
+        let batch = Host::plan_batch(&request).unwrap();
+        assert!(matches!(
+            batch::prepare(&request, &batch, || false),
+            Err(PrepareError::InvalidShortcutName)
+        ));
+        assert_eq!(batch.rejected_source(), Some(1));
+    }
+}
+
+#[test]
+fn unified_single_and_history_retry_pin_the_source_and_request_a_fresh_receipt() {
+    let dir = Fixture::new();
+    for name in ["空.txt", "report.pdf"] {
+        let path = dir.sample(
+            name,
+            if name.ends_with(".pdf") {
+                b"sample"
+            } else {
+                b""
+            },
+        );
+        let row = (name == "report.pdf").then_some(HistoryRowId {
+            source: copiago_core::history::Source::Pc,
+            id: 7,
+        });
+        let request = Request::new(row, vec![path.clone()], Mode::Unified);
+        let prepare = |r: &Request<HistoryRowId>| {
+            let plan = Host::plan_batch(r).unwrap();
+            let Payload::Batch(files) = batch::prepare(r, &plan, || false).unwrap() else {
+                panic!()
+            };
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].size(), fs::metadata(&path).unwrap().len());
+            let receipt = files[0].receipt();
+            assert!(receipt.requested() && !receipt.is_probe() && !receipt.sent());
+            receipt
+        };
+        let first = prepare(&request);
+        first.cancel();
+        let mut task = Task::Active {
+            id: 1,
+            request,
+            phase: (),
+        };
+        assert!(task.finish(1, Some(Retry::Same), ()));
+        let retry = task.retry(1).unwrap();
+        assert_eq!(retry.mode, Mode::Unified);
+        let second = prepare(&retry);
+        assert!(second.prevent_final_write());
+        fs::write(&path, b"replaced file").unwrap();
+        let plan = Host::plan_batch(&retry).unwrap();
+        assert!(matches!(
+            batch::prepare(&retry, &plan, || false),
+            Err(PrepareError::Changed)
+        ));
+    }
+}
+
+#[test]
+fn batch_reopens_only_selected_source_and_keeps_the_assigned_name() {
+    let dir = Fixture::new();
+    let a = dir.sample("例.txt", b"");
+    fs::create_dir(dir.0.join("second")).unwrap();
+    let b = dir.sample(r"second\例.txt", b"other");
+    let paths = [a, b];
+    let batch =
+        Batch::new(crate::file_task::batch_names(&paths, Mode::Shortcut, true, true).unwrap())
+            .unwrap();
+    let request = Request::new(None, paths.to_vec(), Mode::Shortcut);
+    let Payload::Batch(files) = batch::prepare(&request, &batch, || false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(files.len(), 2);
+    assert!(fs::write(&paths[0], b"changed").is_err());
+    drop(files);
+    batch.cancel();
+    fs::remove_file(&paths[0]).unwrap();
+    let single = batch.retry(1).unwrap();
+    assert_eq!(single.results().nth(1).unwrap().0, "例 (2).txt");
+    assert!(
+        matches!(batch::prepare(&request, &single, || false), Ok(Payload::Batch(files)) if files.len() == 1)
+    );
+    let missing = batch.retry(0).unwrap();
+    assert!(matches!(
+        batch::prepare(&request, &missing, || false),
+        Err(PrepareError::Io(io::ErrorKind::NotFound, _))
+    ));
+    assert_eq!(missing.results().next().unwrap().1, ItemResult::Failed);
+    let modified = fs::metadata(&paths[1]).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&paths[1], b"alter").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&paths[1])
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(matches!(
+        batch::prepare(&request, &single, || false),
+        Err(PrepareError::Changed)
+    ));
 }

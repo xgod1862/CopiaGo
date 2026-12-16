@@ -94,7 +94,7 @@ impl<R> Request<R> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retry {
     Same,
-
+    Item(usize),
     Zip,
 }
 
@@ -417,7 +417,7 @@ mod tests {
         }
         assert!(batch_names(&vec![paths[0].clone(); 129], Mode::Shortcut, true, true).is_none());
         let mut task = active(4, None, Mode::Shortcut);
-        assert!(task.finish(4, Some(Retry::Same), "partial"));
+        assert!(task.finish(4, Some(Retry::Item(0)), "partial"));
         let paths = Arc::downgrade(&task.retry(4).unwrap().paths);
         assert!(task.dismiss(4));
         assert!(paths.upgrade().is_none());

@@ -60,6 +60,61 @@ impl FileSender {
             }
             Phase::Upload(task) => task,
         };
+        if let Some(batch) = &self.batch {
+            let total = batch.results().len();
+            let Some((i, size, sent)) = batch.current() else {
+                // Between items keep the previous result visible instead of
+                // flashing the initial permission prompt after every receipt.
+                if let Some(i) = task.progress.and_then(|p| p.item)
+                    && let Some((_, result)) = batch.results().nth(i)
+                {
+                    let status = match result {
+                        ItemResult::Saved => message!("已保存到 iPhone"),
+                        ItemResult::Failed => message!("保存失败"),
+                        _ => message!("正在处理…"),
+                    };
+                    return Some((
+                        Some(*id),
+                        message!(
+                            "第 {item}/{total} 项 · {status}",
+                            item = i + 1,
+                            total = total,
+                            status = status
+                        ),
+                        None,
+                    ));
+                }
+                return Some((
+                    Some(*id),
+                    message!("等待 iPhone 下载。请解锁手机，如提示连接，请点「允许」"),
+                    None,
+                ));
+            };
+            let (status, fraction) = if sent {
+                (message!("已发送，等待 iPhone 确认保存"), None)
+            } else {
+                upload_detail(
+                    size,
+                    task.progress
+                        .filter(|p| p.item == Some(i))
+                        .unwrap_or(UploadProgress {
+                            item: None,
+                            acknowledged: 0,
+                            bytes_per_second: 0,
+                        }),
+                )
+            };
+            return Some((
+                Some(*id),
+                message!(
+                    "第 {item}/{total} 项 · {status}",
+                    item = i + 1,
+                    total = total,
+                    status = status
+                ),
+                fraction,
+            ));
+        }
         if let Some(receipt) = &task.receipt
             && receipt.sent()
         {
@@ -107,7 +162,12 @@ fn upload_detail(size: u64, progress: UploadProgress) -> (Message, Option<f32>) 
 impl Host<'_> {
     /// Changing settings or forgetting the phone cannot undo a delivered file.
     pub(in crate::gui) fn stop_receipt_wait(&mut self) -> bool {
-        if let Task::Active {
+        if let Task::Active { id, .. } = self.sender.task
+            && self.sender.batch.is_some()
+        {
+            self.finish_batch(id, None, "target_or_mode_changed");
+            self.sender.batch = None;
+        } else if let Task::Active {
             id,
             phase: Phase::Upload(task),
             ..
@@ -128,6 +188,10 @@ impl Host<'_> {
     }
 
     pub(in crate::gui) fn cancel_upload(&mut self, id: u64) {
+        if self.sender.batch.is_some() {
+            self.finish_batch(id, Some(message!("已取消发送")), "cancelled");
+            return;
+        }
         if let Task::Active {
             id: active,
             phase: Phase::Upload(task),
@@ -165,6 +229,28 @@ impl Host<'_> {
             return;
         };
         if *active != id {
+            return;
+        }
+        if self.sender.batch.is_some() {
+            let reason = result.err().map(|e| match e {
+                UploadError::Shortcut | UploadError::AuthorizationTimeout
+                    if request.mode == Mode::Unified =>
+                {
+                    message!("请解锁 iPhone 并检查新版「CopiaGo传文件」")
+                }
+                UploadError::Shortcut | UploadError::AuthorizationTimeout => {
+                    message!("请解锁 iPhone 并检查「CopiaGo逐个保存」")
+                }
+                error => upload_error(error),
+            });
+            let cause = match result {
+                Ok(()) => "finished",
+                Err(UploadError::Disconnected) => "disconnected",
+                Err(UploadError::Cancelled) => "cancelled",
+                Err(UploadError::AuthorizationTimeout) => "no_request",
+                Err(_) => "failed",
+            };
+            self.finish_batch(id, reason, cause);
             return;
         }
         // The worker may be dropped during receipt I/O, even before its last

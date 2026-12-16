@@ -77,7 +77,7 @@ fn merged_shortcut_on_device() {
                             Clip::OutboundFile {
                                 bytes,
                                 delivery,
-                                write: Default::default(),
+                                write: FileWrite::default(),
                             },
                             Some(id),
                         ),

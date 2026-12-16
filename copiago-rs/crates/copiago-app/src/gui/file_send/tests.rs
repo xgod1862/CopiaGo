@@ -1,13 +1,24 @@
 use super::*;
 mod paired;
 
+fn prepare_payload(
+    paths: &[PathBuf],
+    shortcut: bool,
+    zip_single: bool,
+    id: u64,
+    progress: impl FnMut(u64, u64) -> Result<(), PrepareError>,
+) -> Prepared {
+    let request = Request::new(None, paths.to_vec(), Mode::new(shortcut, zip_single));
+    archive::prepare_payload(&request, id, || false, progress)
+}
+
 fn prepare(
     paths: &[PathBuf],
     shortcut: bool,
     zip_single: bool,
     id: u64,
 ) -> Result<(Vec<u8>, FileDelivery), PrepareError> {
-    match prepare_payload(paths, shortcut, zip_single, id, |_, _| Ok(()))? {
+    match archive::prepare_with_policy(paths, shortcut, zip_single, false, id, |_, _| Ok(()))? {
         Payload::Inline(bytes, delivery) => Ok((bytes, delivery)),
         Payload::Stream { .. } => panic!("expected inline payload"),
     }
@@ -16,9 +27,12 @@ fn prepare(
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "copiago-send-{}-{}",
+            "copiago-send-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -145,6 +159,88 @@ fn file_delivery_preserves_names_and_blocks_non_local_input() {
 }
 
 #[test]
+fn trial_streams_originals_with_write_and_delete_protection() {
+    let dir = Fixture::new();
+    for (name, bytes) in [("行程.PDF", b"%PDF".as_slice()), ("空白.txt", b"")] {
+        let path = dir.sample(name, bytes);
+        let paths = std::slice::from_ref(&path);
+        for zip_single in [false, true] {
+            let Payload::Stream {
+                mut file,
+                name: original,
+                size,
+                bundle: false,
+            } = archive::prepare_with_policy(paths, true, zip_single, true, 1, |_, _| {
+                panic!("unexpected ZIP")
+            })
+            .unwrap()
+            else {
+                panic!("automatic trial must only download")
+            };
+            assert_eq!(original, name);
+            assert_eq!(size, bytes.len() as u64);
+            assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+            assert!(fs::remove_file(&path).is_err());
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).unwrap();
+            assert_eq!(content, bytes);
+        }
+        // A writer already holding the file must fail the trial, never
+        // trigger a second open with relaxed sharing for a clipboard ZIP.
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(matches!(
+            archive::prepare_with_policy(paths, true, false, true, 1, |_, _| Ok(())),
+            Err(PrepareError::Io(..))
+        ));
+        drop(writer);
+        let manual = |zip| archive::prepare_with_policy(paths, false, zip, true, 1, |_, _| Ok(()));
+        assert!(matches!(
+            manual(true),
+            Ok(Payload::Inline(_, FileDelivery::Zip))
+        ));
+        if bytes.is_empty() {
+            assert!(matches!(manual(false), Err(PrepareError::Empty)));
+        } else {
+            assert!(matches!(
+                manual(false),
+                Ok(Payload::Inline(_, FileDelivery::Direct(_)))
+            ));
+        }
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn single_auto_download_boundary_includes_utf8_zip_headers() {
+    let dir = Fixture::new();
+    let name = "边界.bin";
+    let paths = [dir.sample(name, b"")];
+    let limit = MAX_OUTBOUND_BYTES as u64;
+    let max_inline = limit - (22 + 30 + 46 + 2 * name.len() as u64);
+    for len in [max_inline, max_inline + 1] {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&paths[0])
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        for trial in [false, true] {
+            let payload =
+                archive::prepare_with_policy(&paths, true, false, trial, 1, |_, _| Ok(())).unwrap();
+            if trial || len > max_inline {
+                assert!(
+                    matches!(payload, Payload::Stream { size, bundle: false, .. } if size == len)
+                );
+            } else {
+                assert!(
+                    matches!(payload, Payload::Inline(data, FileDelivery::Shortcut) if data.len() as u64 == limit)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires explicit ICB_FILE_TRIAL and an unlocked paired iPhone; changes the phone clipboard"]
 fn paired_file_send() {
     use copiago_core::history::{History, Source, StoredClip};
@@ -168,11 +264,15 @@ fn paired_file_send() {
     let Some(StoredClip::PcFiles(paths)) = history.get(id).unwrap() else {
         panic!()
     };
-    let (bytes, delivery) = prepare(&paths, automatic, zip_single, 1).unwrap();
+    let Payload::Inline(bytes, delivery) =
+        prepare_payload(&paths, automatic, zip_single, 1, |_, _| Ok(())).unwrap()
+    else {
+        panic!("use merged_shortcut_on_device for tunnel trials")
+    };
     let item = Cell::new(Some(Clip::OutboundFile {
         bytes,
         delivery,
-        write: Default::default(),
+        write: FileWrite::default(),
     }));
     let result = Cell::new(None);
     let options = DeviceRunOptions {
@@ -223,7 +323,7 @@ fn small_auto_batches_keep_one_zip_even_with_empty_files() {
             size,
             name,
             bundle: true,
-        } = prepare_payload(&paths, true, id == 11, id, |n, total| {
+        } = archive::prepare_with_policy(&paths, true, id == 11, id == 12, id, |n, total| {
             assert!(total > 0 && n <= total);
             Ok(())
         })
@@ -246,8 +346,12 @@ fn small_auto_batches_keep_one_zip_even_with_empty_files() {
         let (_, mode) = prepare(&paths, false, false, id).unwrap();
         assert_eq!(mode, FileDelivery::Zip);
     }
-    let (_, mode) = prepare(&[first], true, false, 13).unwrap();
-    assert_eq!(mode, FileDelivery::Shortcut);
+    let single = prepare_payload(&[first], true, false, 13, |_, _| Ok(())).unwrap();
+    if std::env::var("COPIAGO_SMALL_TUNNEL").as_deref() == Ok("1") {
+        assert!(matches!(single, Payload::Stream { bundle: false, .. }));
+    } else {
+        assert!(matches!(single, Payload::Inline(_, FileDelivery::Shortcut)));
+    }
 }
 
 #[test]
@@ -424,4 +528,124 @@ fn zip64_bundle_round_trip() {
     let mut entry = zip.by_name("movie.bin").unwrap();
     assert_eq!(entry.size(), size);
     assert_eq!(io::copy(&mut entry, &mut io::sink()).unwrap(), size);
+}
+
+#[test]
+fn zip_first_send_rejects_same_length_edit_with_restored_write_time() {
+    let dir = Fixture::new();
+    let path = dir.sample("edited.txt", b"original");
+    for (mode, paths) in [
+        (Mode::Zip, vec![path.clone()]),
+        (
+            Mode::Shortcut,
+            vec![dir.sample("other.txt", b"other"), path.clone()],
+        ),
+    ] {
+        fs::write(&path, b"original").unwrap();
+        let request = Request::new(None, paths, mode);
+        let run = || archive::prepare(&request, 7, false, || false, |_, _| Ok(()));
+        assert!(run().is_ok());
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, b"modified").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(matches!(run(), Err(PrepareError::Changed)));
+    }
+}
+
+#[test]
+fn zip_retry_reopens_the_selection_and_rejects_missing_or_replaced_sources() {
+    use copiago_core::i18n::Language;
+    let dir = Fixture::new();
+    let path = dir.sample("临时.pdf", b"original");
+    let request = Request::new(None, vec![path.clone()], Mode::Manual);
+    let run = |request: &Request<HistoryRowId>| {
+        archive::prepare_payload(request, 7, || false, |_, _| Ok(()))
+    };
+    assert!(matches!(
+        run(&request),
+        Ok(Payload::Inline(_, FileDelivery::Direct(_)))
+    ));
+    let mut task = Task::Active {
+        id: 7,
+        request,
+        phase: (),
+    };
+    assert!(task.finish(7, Some(Retry::Zip), ()));
+    let retry = task.retry(7).unwrap();
+    assert!(matches!(
+        run(&retry),
+        Ok(Payload::Inline(_, FileDelivery::Zip))
+    ));
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, b"modified").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(matches!(run(&retry), Err(PrepareError::Changed)));
+    fs::rename(&path, dir.0.join("moved.pdf")).unwrap();
+    let error = run(&retry).err().unwrap();
+    assert!(matches!(
+        error,
+        PrepareError::Io(io::ErrorKind::NotFound, _)
+    ));
+    assert!(error.notice().render(Language::ZhCn).contains("重新选择"));
+    assert!(error.notice().render(Language::En).contains("Select"));
+    fs::write(&path, b"replaced").unwrap();
+    assert!(matches!(run(&retry), Err(PrepareError::Changed)));
+}
+
+#[test]
+fn cancellation_stops_opening_sources_and_reading_inline_payloads() {
+    use std::cell::Cell;
+    let dir = Fixture::new();
+    let first = dir.sample("first.pdf", &vec![0; 1024 * 1024]);
+    let request = Request::new(
+        None,
+        vec![first.clone(), dir.0.join("missing.pdf")],
+        Mode::Manual,
+    );
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<JobMessage>();
+    let receiver = Cell::new(Some(rx));
+    let cancelled = || {
+        let closed = tx.is_closed();
+        drop(receiver.take());
+        closed
+    };
+    // The second source must not be opened once the GUI drops its receiver.
+    assert!(matches!(
+        archive::prepare_payload(&request, 1, cancelled, |_, _| Ok(())),
+        Err(PrepareError::Cancelled)
+    ));
+    for mode in [Mode::Manual, Mode::Zip, Mode::Shortcut] {
+        let request = Request::new(None, vec![first.clone()], mode);
+        let checks = Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        };
+        assert!(matches!(
+            archive::prepare(&request, 2, false, cancelled, |_, _| Ok(())),
+            Err(PrepareError::Cancelled)
+        ));
+    }
+    let trial = Request::new(None, vec![first.clone()], Mode::Shortcut);
+    let seen = Cell::new(false);
+    assert!(matches!(
+        archive::prepare(&trial, 3, true, || seen.replace(true), |_, _| Ok(())),
+        Err(PrepareError::Cancelled)
+    ));
+    fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(first)
+        .unwrap();
 }

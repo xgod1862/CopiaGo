@@ -4,6 +4,8 @@ use std::{env, process::ExitCode};
 
 #[cfg(windows)]
 mod clipboard;
+#[cfg(any(windows, test))]
+pub mod file_task;
 #[cfg(windows)]
 mod gui;
 #[cfg(windows)]

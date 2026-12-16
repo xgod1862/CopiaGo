@@ -3,7 +3,11 @@ mod archive;
 #[cfg(test)]
 mod tests;
 mod upload;
-use archive::prepare_payload;
+use crate::file_task::{Mode, Request, SourceStamp};
+#[cfg(test)]
+use crate::file_task::{Retry, Task};
+#[cfg(test)]
+use copiago_core::clip::FileWrite;
 
 use super::Host;
 use crate::window::WindowWaker;
@@ -76,16 +80,16 @@ impl PrepareError {
     fn notice(&self) -> Message {
         match self {
             Self::Io(io::ErrorKind::NotFound, _) => {
-                message!("找不到原文件，请在电脑上重新复制文件")
+                message!("找不到原文件，请重新选择文件")
             }
             Self::Io(io::ErrorKind::PermissionDenied, _) => {
                 message!("无法读取文件，请检查电脑上的文件权限")
             }
-            Self::Io(..) | Self::WorkerExited => message!("无法读取文件，请在电脑上重新复制"),
+            Self::Io(..) | Self::WorkerExited => message!("无法读取文件，请重新选择文件"),
             Self::Directory => message!("不能直接发送文件夹，请先在电脑上压缩为 ZIP"),
-            Self::Offline => message!("请先把云端文件下载到电脑，再复制发送"),
+            Self::Offline => message!("请先把云端文件下载到电脑，再选择发送"),
             Self::NonLocalDrive | Self::ReparsePoint | Self::Unsupported => {
-                message!("请先将文件另存到本机，再复制发送")
+                message!("请先将文件另存到本机，再选择发送")
             }
             Self::NeedsShortcut => {
                 message!("大文件需要「CopiaGo传文件」。添加快捷指令后，请重新发送")
@@ -97,8 +101,8 @@ impl PrepareError {
             ),
             Self::Storage => message!("无法创建临时 ZIP，请检查电脑临时目录的空间和权限"),
             Self::Empty => message!("发送空文件前，请在设置中开启「单文件打包为 ZIP」"),
-            Self::Changed => message!("文件已更改，请重新复制"),
-            Self::Archive => message!("打包失败，请重新复制"),
+            Self::Changed => message!("文件已更改，请重新选择文件"),
+            Self::Archive => message!("打包失败，请重新选择文件"),
         }
     }
 }
@@ -235,15 +239,21 @@ impl Host<'_> {
             .name("file-send".into())
             .spawn(move || {
                 let mut last = None;
-                let result = prepare_payload(&paths, shortcut, zip_single, id, |done, total| {
-                    if last.is_none_or(|t: Instant| t.elapsed().as_millis() >= 200) {
-                        tx.send(JobMessage::Packing(done, total))
-                            .map_err(|_| PrepareError::Cancelled)?;
-                        last = Some(Instant::now());
-                        wake.file_answer();
-                    }
-                    Ok(())
-                });
+                let request = Request::new(Some(row), paths, Mode::new(shortcut, zip_single));
+                let result = archive::prepare_payload(
+                    &request,
+                    id,
+                    || false,
+                    |done, total| {
+                        if last.is_none_or(|t: Instant| t.elapsed().as_millis() >= 200) {
+                            tx.send(JobMessage::Packing(done, total))
+                                .map_err(|_| PrepareError::Cancelled)?;
+                            last = Some(Instant::now());
+                            wake.file_answer();
+                        }
+                        Ok(())
+                    },
+                );
                 if tx.send(JobMessage::Ready(result)).is_ok() && !wake.file_answer() {
                     diagnostic::event(format_args!(
                         "event=file_push id={id} stage=prepare result=wake_failed"
@@ -476,9 +486,15 @@ fn check_local_drive(path: &Path) -> Result<(), PrepareError> {
     Ok(())
 }
 
-fn open_local(path: &Path, inline_limit: u64) -> Result<(fs::File, u64), PrepareError> {
+/// Decide sharing before opening. A forced download must hold the same
+/// write/delete protection even when the source has no bytes.
+fn open_local(
+    path: &Path,
+    inline_limit: u64,
+    force_stream: bool,
+) -> Result<(fs::File, SourceStamp), PrepareError> {
     check_local_drive(path)?;
-    let mut stream = false;
+    let mut stream = force_stream;
     for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let meta = fs::symlink_metadata(component)?;
         if meta.file_attributes() & FILE_ATTRIBUTE_OFFLINE != 0 {
@@ -514,5 +530,43 @@ fn open_local(path: &Path, inline_limit: u64) -> Result<(fs::File, u64), Prepare
     if !stream && meta.len() > inline_limit {
         return Err(PrepareError::Changed);
     }
-    Ok((file, meta.len()))
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the validated handle remains open and info is a writable output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: the call succeeded and initialized the structure.
+    let info = unsafe { info.assume_init() };
+    // NTFS also records metadata changes, including restoration of a previous
+    // write timestamp. Do not pre-read multi-GiB sources just to permit retry.
+    let mut basic = MaybeUninit::<FILE_BASIC_INFO>::uninit();
+    // SAFETY: the file stays open, and the buffer size matches FileBasicInfo.
+    let changed = if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            basic.as_mut_ptr().cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } != 0
+    {
+        // SAFETY: the query succeeded.
+        Some(unsafe { basic.assume_init() }.ChangeTime)
+    } else {
+        None
+    };
+    let stamp = SourceStamp {
+        volume: info.dwVolumeSerialNumber,
+        index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        created: meta.creation_time(),
+        modified: meta.last_write_time(),
+        changed,
+        size: meta.len(),
+    };
+    Ok((file, stamp))
 }

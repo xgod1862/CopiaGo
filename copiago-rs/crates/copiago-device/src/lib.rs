@@ -12,6 +12,9 @@ pub mod discovery;
 pub mod file_bench;
 #[cfg(windows)]
 mod pasteboard;
+#[cfg(test)]
+#[path = "pasteboard/rsd/receipt.rs"]
+mod receipt;
 #[cfg(windows)]
 mod tcp_diag;
 #[cfg(windows)]

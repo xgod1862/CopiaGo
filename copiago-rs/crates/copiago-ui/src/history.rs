@@ -63,6 +63,11 @@ pub struct HistoryRowId {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    ChooseFiles,
+    RetryFile(u64),
+    SelectItem(u64, bool),
+    RetryItem(u64, usize),
+    DismissFile(u64),
     FileHint(FileHintAction),
     Copy(HistoryRowId),
     Send(HistoryRowId),
@@ -134,6 +139,22 @@ pub enum StatusTone {
     Warning,
 }
 
+/// A completed file task can still offer actions without a selected history row.
+#[derive(Clone, PartialEq)]
+pub struct FileResult {
+    pub id: u64,
+    pub notice: Message,
+    pub tone: StatusTone,
+    pub retry: Option<FileRetry>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum FileRetry {
+    Item(usize, bool),
+    Same,
+    Zip,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct HistoryStatus {
     pub connection: Status,
@@ -143,6 +164,8 @@ pub struct HistoryStatus {
     pub tone: StatusTone,
     pub progress: ProgressState,
     pub upload_id: Option<u64>,
+    pub awaiting_receipt: bool,
+    pub file_result: Option<FileResult>,
     pub can_retry: bool,
     pub copied: bool,
 }
@@ -157,6 +180,8 @@ impl Default for HistoryStatus {
             tone: StatusTone::Muted,
             progress: ProgressState::Hidden,
             upload_id: None,
+            awaiting_receipt: false,
+            file_result: None,
             can_retry: false,
             copied: false,
         }
@@ -193,6 +218,9 @@ pub enum SendMark {
     Sending,
     Sent,
     ShortcutRequested,
+    Saved,
+    SaveFailed,
+    SaveUnconfirmed,
     Failed,
 }
 
@@ -387,7 +415,15 @@ impl HistoryPage {
         self.sent = self.sent.filter(|&(_, _, mark)| mark != SendMark::Sending);
     }
 
-    fn mark_send(&mut self, id: HistoryRowId, mark: SendMark) {
+    /// A cancelled file must not clear a concurrent text or image send mark.
+    pub fn cancel_send(&mut self, row: HistoryRowId) {
+        if matches!(self.sent, Some((id, _, SendMark::Sending)) if id == row) {
+            self.sent = None;
+        }
+    }
+
+    /// Bind the outcome to this row revision only.
+    pub fn mark_send(&mut self, id: HistoryRowId, mark: SendMark) {
         self.sent = self.record(id).map(|item| (id, item.revision, mark));
     }
 
@@ -436,10 +472,23 @@ impl HistoryPage {
             .filter(|record| id.source == Source::Pc && record.entry.kind == "pc_files")
             .map(|rec| (id, rec.revision, hint));
     }
+    /// Retire only the superseded paste. Keep any other row's live status.
+    pub fn invalidate_paste(&mut self, row: Option<HistoryRowId>) {
+        let Some(row) = row else {
+            return;
+        };
+        if matches!(self.file_hint, Some((id, _, FileHint::Paste | FileHint::Unzip)) if id == row) {
+            self.clear_file_hint();
+        }
+        if matches!(self.sent, Some((id, _, SendMark::Sent)) if id == row) {
+            self.sent = None;
+        }
+    }
+
     pub fn clear_file_hint(&mut self) {
         self.file_hint = None;
     }
-    fn current_file_hint(&self) -> Option<FileHint> {
+    pub fn current_file_hint(&self) -> Option<FileHint> {
         let (id, revision, hint) = self.file_hint?;
         (self.selected() == Some(id) && self.record(id)?.revision == revision).then_some(hint)
     }
@@ -469,6 +518,21 @@ impl HistoryPage {
                     || (a == FileHintAction::RetryZip && hint == FileHint::Paste)
                     || (a == FileHintAction::Manual && hint == FileHint::Help)
             }),
+            HistoryAction::ChooseFiles => true,
+            HistoryAction::RetryFile(id) => self.status.file_result.as_ref().is_some_and(|r| {
+                r.id == id && matches!(r.retry, Some(FileRetry::Same | FileRetry::Zip))
+            }),
+            HistoryAction::SelectItem(id, _) => {
+                self.status.file_result.as_ref().is_some_and(|r| {
+                    r.id == id && matches!(r.retry, Some(FileRetry::Item(_, true)))
+                })
+            }
+            HistoryAction::RetryItem(id, i) => self.status.file_result.as_ref().is_some_and(|r| {
+                r.id == id && matches!(r.retry, Some(FileRetry::Item(item, _)) if item == i)
+            }),
+            HistoryAction::DismissFile(id) => {
+                self.status.file_result.as_ref().is_some_and(|r| r.id == id)
+            }
             HistoryAction::CancelUpload(id) => self.status.upload_id == Some(id),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,

@@ -420,3 +420,50 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 下载请求无效，请重新发送文件	Invalid download request. Send the file again.
 文件发送中断，请在 iPhone 连接后重新发送	Transfer interrupted. Reconnect your iPhone and send again.
 文件发送超时，请检查连接后重新发送	Transfer timed out. Check the connection and send again.
+已发送，等待快捷指令回调	Sent. Waiting for the shortcut callback.
+已发送，等待 iPhone 确认保存	Sent. Waiting for iPhone to confirm the save.
+停止等待	Stop waiting
+ZIP 已保存，请在 iPhone 上轻点解压	ZIP saved. Tap it on your iPhone to extract it.
+已发送，iPhone 保存失败	Sent, but your iPhone failed to save the file.
+已发送，保存未确认	Sent. Save unconfirmed.
+已保存到 iPhone	Saved on iPhone
+保存失败	Save failed
+发送失败，请解锁 iPhone 并检查「CopiaGo回调实验」	Send failed. Unlock your iPhone and check CopiaGo回调实验.
+发送失败，请解锁 iPhone 并检查「CopiaGo保存回执」	Send failed. Unlock your iPhone and check CopiaGo保存回执.
+发送文件	Send files
+选择要发送到 iPhone 的文件	Select files to send to iPhone
+请先完成文件选择	Finish selecting files first.
+无法打开文件选择窗口，请重试	Could not open the file picker. Try again.
+无法选择文件，请重试	Could not select files. Try again.
+连接或发送方式已变化，请重新选择文件	The connection or send mode changed. Select the files again.
+一次请选择 1 到 128 个文件	Select 1 to 128 files at a time.
+正在准备文件…	Preparing files…
+找不到原文件，请重新选择文件	Original file not found. Select the files again.
+无法读取文件，请重新选择文件	Could not read the file. Select the files again.
+请先把云端文件下载到电脑，再选择发送	Download the cloud file to your PC, then select it again.
+请先将文件另存到本机，再选择发送	Save the file locally on this PC, then select it again.
+文件已更改，请重新选择文件	File changed. Select the files again.
+打包失败，请重新选择文件	Could not create the ZIP. Select the files again.
+iPhone 剪贴板服务没有响应，请在重新连接后重试	The iPhone clipboard service did not respond. Retry after reconnecting.
+文件正在发送，请稍候 · {progress}	A file is already being sent. Please wait. · {progress}
+发送方式已变化，已取消发送	Send mode changed. Transfer cancelled.
+文件已提交发送，无法撤回，请在 iPhone 上确认	The file was submitted and cannot be recalled. Check your iPhone.
+无法准备文件，请重试	Could not prepare the files. Try again.
+发送队列已满，请稍后重试	The send queue is full. Try again shortly.
+已发送到 iPhone 剪贴板。{instructions}	Sent to the iPhone clipboard. {instructions}
+已请求自动保存。{instructions}	Auto-save requested. {instructions}
+上一项	Prev
+下一项	Next
+重试此项	Retry item
+失败	Failed
+未开始	Not started
+保存未确认，重试可能产生副本	Save unconfirmed, retry may duplicate
+已保存 {saved} · 失败 {failed} · 未确认 {unknown} · 未开始 {pending}	Saved {saved} · Failed {failed} · Unconfirmed {unknown} · Not started {pending}
+{summary} · 第 {item} 项（{status}）{name}	{summary} · Item {item} ({status}) {name}
+第 {item} 项 · {reason} · {summary}	Item {item} · {reason} · {summary}
+第 {item}/{total} 项 · {status}	Item {item}/{total} · {status}
+请解锁 iPhone 并检查「CopiaGo逐个保存」	Unlock iPhone and check CopiaGo逐个保存.
+iPhone 剪贴板内容已变化	The iPhone clipboard has changed.
+已写入 iPhone 剪贴板，请在「文件」中粘贴。打包为 ZIP 会超出限制，如需保留原名请开启自动保存。	Paste in Files on your iPhone. The ZIP would exceed the limit. Turn on auto-save to keep the original name.
+{reason} · {summary}	{reason} · {summary}
+已写入 iPhone 剪贴板，请在「文件」中粘贴	Paste in Files on your iPhone.

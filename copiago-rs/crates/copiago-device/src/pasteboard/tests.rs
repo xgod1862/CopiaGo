@@ -145,6 +145,7 @@ impl PasteboardBackend for FakeBackend {
         progress: &mut dyn FnMut(crate::UploadProgress),
     ) -> Result<(), crate::UploadError> {
         progress(crate::UploadProgress {
+            item: None,
             acknowledged: 0,
             bytes_per_second: 0,
         });
@@ -252,7 +253,7 @@ async fn watch_read_only(
         wireless,
         || language,
         &mut PasteboardState::default(),
-        async || pending().await,
+        async |_| pending().await,
         emit,
     )
     .await
@@ -641,7 +642,13 @@ async fn push_and_pull_round_trip_while_suppressing_both_kinds_of_echo() {
             false,
             || Language::ZhCn,
             &mut PasteboardState::default(),
-            async || commands.recv().await,
+            async |upload_only| {
+                if upload_only {
+                    pending().await
+                } else {
+                    commands.recv().await
+                }
+            },
             |event| {
                 match event {
                     DeviceEvent::Status(..) => {
@@ -673,12 +680,15 @@ async fn push_and_pull_round_trip_while_suppressing_both_kinds_of_echo() {
 fn timed_commands(
     started: Instant,
     commands: Vec<(u64, DeviceCommand)>,
-) -> impl AsyncFnMut() -> Option<DeviceCommand> {
+) -> impl AsyncFnMut(bool) -> Option<DeviceCommand> {
     let mut commands = VecDeque::from(commands);
-    async move || {
-        let Some(&(millis, _)) = commands.front() else {
+    async move |upload_only| {
+        let Some(&(millis, ref command)) = commands.front() else {
             return pending().await;
         };
+        if upload_only && !matches!(command, DeviceCommand::Upload(..)) {
+            return pending().await;
+        }
         sleep_until(started + Duration::from_millis(millis)).await;
         commands.pop_front().map(|(_, command)| command)
     }
@@ -756,9 +766,13 @@ async fn an_upload_can_be_cancelled_while_text_pushes_continue() {
     let (cancel, token) = tokio::sync::oneshot::channel();
     let mut cancel = Some(cancel);
     let file = crate::Upload {
-        file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
-        name: "sample".into(),
-        size: 123,
+        target_epoch: 0,
+        source: crate::UploadSource::Single {
+            file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+            name: "sample".into(),
+            size: 123,
+            receipt: None,
+        },
         cancel: token,
     };
     let mut started = false;
@@ -1043,7 +1057,9 @@ async fn universal_clipboard_content_arriving_between_requests_is_reported_not_p
 #[tokio::test(start_paused = true)]
 async fn outbound_zip_does_not_report_its_own_notification_as_unsupported() {
     let uti = "public.zip-archive";
+    let write = copiago_core::clip::FileWrite::default();
     let clip = Clip::OutboundFile {
+        write: write.clone(),
         delivery: FileDelivery::Shortcut,
         bytes: vec![1, 2],
     };
@@ -1081,6 +1097,7 @@ async fn outbound_zip_does_not_report_its_own_notification_as_unsupported() {
         |event| {
             match event {
                 DeviceEvent::Status(..) => {}
+                DeviceEvent::FileWriteStarted(11) => assert!(!write.cancel()),
                 DeviceEvent::PushResult(Some(11), Ok(())) => complete = true,
                 other => {
                     assert!(complete);
@@ -1093,5 +1110,127 @@ async fn outbound_zip_does_not_report_its_own_notification_as_unsupported() {
     )
     .await
     .unwrap();
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_text_behind_a_slow_write_does_not_block_upload_cancellation() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "before"))
+        .expect_set(
+            SetItem::Text(PUSH_TEXT.into()),
+            Duration::from_secs(9),
+            Ok(None),
+        );
+    let (cancel, token) = tokio::sync::oneshot::channel();
+    let mut cancel = Some(cancel);
+    let start = Instant::now();
+    let file = crate::Upload {
+        target_epoch: 0,
+        source: crate::UploadSource::Single {
+            file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+            name: "sample".into(),
+            size: 123,
+            receipt: None,
+        },
+        cancel: token,
+    };
+    let mut cancelled = false;
+    watch(
+        &mut backend,
+        async || pending().await,
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(
+            start,
+            vec![
+                (
+                    0,
+                    DeviceCommand::Push(Clip::Text(PUSH_TEXT.into()), Some(1)),
+                ),
+                (20, DeviceCommand::Push(Clip::Text("next".into()), Some(2))),
+                (40, DeviceCommand::Upload(file, 3)),
+            ],
+        ),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::UploadProgress(3, _) => cancel.take().unwrap().send(()).unwrap(),
+                DeviceEvent::UploadResult(3, Err(crate::UploadError::Cancelled)) => {
+                    cancelled = true;
+                    return ControlFlow::Break(());
+                }
+                _ => panic!("unexpected event"),
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(cancelled && start.elapsed() < Duration::from_secs(1));
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_deferred_file_skips_set_and_preserves_push_order() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "baseline"))
+        .expect_set(
+            SetItem::Text("first".into()),
+            Duration::from_millis(300),
+            Ok(None),
+        )
+        .expect_set(SetItem::Text("last".into()), Duration::ZERO, Ok(None));
+    let write = copiago_core::clip::FileWrite::default();
+    let clip = Clip::OutboundFile {
+        delivery: FileDelivery::Shortcut,
+        bytes: vec![1, 2],
+        write: write.clone(),
+    };
+    let mut replies = Vec::new();
+    let started = Instant::now();
+    watch(
+        &mut backend,
+        async || {
+            sleep_until(started + Duration::from_millis(100)).await;
+            assert!(write.cancel());
+            pending().await
+        },
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(
+            started,
+            vec![
+                (10, DeviceCommand::Push(Clip::Text("first".into()), Some(1))),
+                (20, DeviceCommand::Push(clip, Some(2))),
+                (30, DeviceCommand::Push(Clip::Text("last".into()), Some(3))),
+            ],
+        ),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::PushResult(Some(id), result) => {
+                    replies.push((id, result));
+                    if id == 3 {
+                        return ControlFlow::Break(());
+                    }
+                }
+                _ => panic!("cancelled file must not start a write"),
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replies,
+        [
+            (1, Ok(())),
+            (2, Err(PasteboardError::FileCancelled)),
+            (3, Ok(()))
+        ]
+    );
     backend.verify();
 }

@@ -6,6 +6,16 @@ Unmodified crates.io `jktcp` 0.1.8 (MIT, Jackson Coxson) except:
   It admits the configured peer only, limits inbound data to 16 KiB and exposes
   cumulative per-stream payload ACKs. Abandoned accept results release their
   underlying connection. No OS listening socket is created.
+- `IncomingStream::ack_threshold` and `AdapterHandle::listen_with_ack_check`
+  compare the paired download's cumulative ACK with the required response
+  length when the first receipt byte is delivered to the adapter. The decision
+  survives a delayed application poll. The first full ACK timestamps the
+  receipt deadline independently of the application event loop. Only an
+  incomplete receipt handshake can yield to a fresh SYN from the same peer. A one-shot listener can be re-armed
+  on the same unused ephemeral port after rejecting a stale request.
+  Download and receipt listeners use disjoint ephemeral port ranges
+  to prevent a delayed receipt from consuming a later download.
+  `relisten_once` never replaces a live connection or a reserved port.
 
 - `Adapter::set_advertised_mss` makes `send_syn` advertise an MSS in addition to window
   scaling. Upstream sends no MSS option, so the iPhone falls back to the IPv6 default of

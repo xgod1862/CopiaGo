@@ -1,19 +1,21 @@
-//! PC file history is metadata only. Read the files off the UI thread after Send.
+//! Both the tray picker and PC history submit explicit, in-memory send requests.
 mod archive;
+mod batch;
+mod picker;
 #[cfg(test)]
 mod tests;
 mod upload;
-use archive::prepare_payload;
 
 use super::Host;
+use crate::file_task::{Mode, Request, Retry, SourceStamp, Task};
 use crate::window::WindowWaker;
 use copiago_core::{
-    clip::{Clip, FileDelivery, MAX_OUTBOUND_BYTES},
+    clip::{Clip, FileDelivery, FileWrite, MAX_OUTBOUND_BYTES},
     diagnostic,
     files::human_size,
     i18n::{Message, message},
 };
-use copiago_ui::history::{FileHint, HistoryRowId, StatusTone};
+use copiago_ui::history::{FileHint, FileResult, FileRetry, HistoryRowId, StatusTone};
 use std::{
     collections::HashSet,
     fs,
@@ -30,10 +32,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use copiago_device::{DeviceCommand, Upload, UploadError, UploadProgress};
-use tokio::sync::oneshot;
+use copiago_device::{
+    Batch, BatchFile, DeviceCommand, ItemResult, SaveReceipt, SaveResult, Upload, UploadError,
+    UploadProgress, UploadSource,
+};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, error::TryRecvError, unbounded_channel},
+    oneshot,
+};
 
 enum Payload {
+    Batch(Vec<BatchFile>),
     Inline(Vec<u8>, FileDelivery),
     Stream {
         file: fs::File,
@@ -45,13 +54,12 @@ enum Payload {
 type Prepared = Result<Payload, PrepareError>;
 
 struct ActiveUpload {
-    row: HistoryRowId,
-    id: u64,
     size: u64,
     started: Instant,
     bundle: bool,
+    receipt: Option<SaveReceipt>,
     progress: Option<UploadProgress>,
-    cancel: oneshot::Sender<()>,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,16 +84,16 @@ impl PrepareError {
     fn notice(&self) -> Message {
         match self {
             Self::Io(io::ErrorKind::NotFound, _) => {
-                message!("找不到原文件，请在电脑上重新复制文件")
+                message!("找不到原文件，请重新选择文件")
             }
             Self::Io(io::ErrorKind::PermissionDenied, _) => {
                 message!("无法读取文件，请检查电脑上的文件权限")
             }
-            Self::Io(..) | Self::WorkerExited => message!("无法读取文件，请在电脑上重新复制"),
+            Self::Io(..) | Self::WorkerExited => message!("无法读取文件，请重新选择文件"),
             Self::Directory => message!("不能直接发送文件夹，请先在电脑上压缩为 ZIP"),
-            Self::Offline => message!("请先把云端文件下载到电脑，再复制发送"),
+            Self::Offline => message!("请先把云端文件下载到电脑，再选择发送"),
             Self::NonLocalDrive | Self::ReparsePoint | Self::Unsupported => {
-                message!("请先将文件另存到本机，再复制发送")
+                message!("请先将文件另存到本机，再选择发送")
             }
             Self::NeedsShortcut => {
                 message!("大文件需要「CopiaGo传文件」。添加快捷指令后，请重新发送")
@@ -97,8 +105,8 @@ impl PrepareError {
             ),
             Self::Storage => message!("无法创建临时 ZIP，请检查电脑临时目录的空间和权限"),
             Self::Empty => message!("发送空文件前，请在设置中开启「单文件打包为 ZIP」"),
-            Self::Changed => message!("文件已更改，请重新复制"),
-            Self::Archive => message!("打包失败，请重新复制"),
+            Self::Changed => message!("文件已更改，请重新选择文件"),
+            Self::Archive => message!("打包失败，请重新选择文件"),
         }
     }
 }
@@ -114,56 +122,184 @@ enum JobMessage {
 }
 
 struct Job {
-    row: HistoryRowId,
-    id: u64,
     started: Instant,
-    rx: mpsc::Receiver<JobMessage>,
+    rx: UnboundedReceiver<JobMessage>,
     packing: Option<(u64, u64)>,
+}
+
+enum Phase {
+    Preparing(Job),
+    Upload(ActiveUpload),
+    Inline(InlineWrite),
+}
+
+struct InlineWrite {
+    started: Instant,
+    write: FileWrite,
+}
+
+impl Drop for InlineWrite {
+    fn drop(&mut self) {
+        // Also invalidate a queued command on disconnect or retirement.
+        self.write.cancel();
+    }
 }
 
 pub(super) struct FileSender {
     wake: WindowWaker,
-    job: Option<Job>,
-    upload: Option<ActiveUpload>,
+    picker: Option<picker::Picker>,
+    batch: Option<Batch>,
+    task: Task<HistoryRowId, Phase, (Message, StatusTone)>,
     pub(super) first: bool,
+    show_busy: bool,
+    paste_result: Option<u64>,
+    target_epoch: u64,
 }
 
 impl FileSender {
     pub(super) fn new(wake: WindowWaker) -> Self {
         Self {
             wake,
-            job: None,
-            upload: None,
+            picker: None,
+            batch: None,
+            task: Task::Idle,
             first: false,
+            show_busy: false,
+            paste_result: None,
+            target_epoch: 0,
         }
     }
-    pub(super) fn cancel_row(&mut self, row: HistoryRowId) {
-        if self.job.as_ref().is_some_and(|j| j.row == row)
-            || self.upload.as_ref().is_some_and(|j| j.row == row)
-        {
-            self.cancel("row_deleted");
+
+    pub(super) fn result(&self) -> Option<FileResult> {
+        let Task::Finished {
+            id,
+            notice: (notice, tone),
+            retry,
+            ..
+        } = &self.task
+        else {
+            return None;
+        };
+        Some(FileResult {
+            id: *id,
+            notice: self.batch_notice(notice, retry.as_ref().map(|r| r.0)),
+            tone: *tone,
+            retry: retry.as_ref().map(|(how, _)| match how {
+                Retry::Zip => FileRetry::Zip,
+                Retry::Same => FileRetry::Same,
+                Retry::Item(i) => FileRetry::Item(
+                    *i,
+                    self.batch
+                        .as_ref()
+                        .is_some_and(|b| b.next_retry(*i, true).is_some()),
+                ),
+            }),
+        })
+    }
+
+    pub(super) fn result_for_row(&self, row: HistoryRowId) -> Option<u64> {
+        match self.task {
+            Task::Finished {
+                id,
+                row: Some(source),
+                ..
+            } if row == source => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn remove_history(&mut self, row: Option<HistoryRowId>) {
+        if self.task.belongs_to_history(row) {
+            if self.delivery_confirmed() || !self.cancel_before_write() {
+                self.task.detach_source();
+            } else {
+                self.cancel("history_removed");
+            }
+        }
+    }
+
+    pub(super) fn detach_source(&mut self) -> Option<HistoryRowId> {
+        let Task::Active { request, .. } = &self.task else {
+            return None;
+        };
+        let row = request.row;
+        self.task.detach_source();
+        row
+    }
+
+    pub(super) fn switch_target(&mut self, epoch: u64) {
+        self.target_epoch = epoch;
+        self.invalidate_picker();
+        self.cancel("target_changed");
+        self.paste_result = None;
+        diagnostic::event(format_args!("event=file_target_changed"));
+    }
+
+    pub(super) fn invalidate_picker(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            picker.invalidate();
+        }
+    }
+
+    /// Decide before displaying a cancellation notice. The worker can claim
+    /// the file between the last panel redraw and the button release.
+    pub(super) fn cancel_before_write(&self) -> bool {
+        match &self.task {
+            Task::Active {
+                phase: Phase::Inline(inline),
+                ..
+            } => inline.write.cancel(),
+            _ => true,
         }
     }
 
     pub(super) fn cancel(&mut self, reason: &'static str) -> Option<HistoryRowId> {
-        if let Some(task) = self.upload.take() {
-            diagnostic::event(format_args!(
-                "event=file_upload id={} stage=cancel reason={reason} bundle={} queue_to_cancel_ms={} acknowledged={}",
-                task.id,
+        if let Some(batch) = self.batch.take() {
+            if let Task::Active {
+                phase: Phase::Upload(upload),
+                ..
+            } = &mut self.task
+                && let Some(stop) = upload.cancel.take()
+            {
+                let _ = stop.send(());
+            }
+            batch.cancel();
+        }
+        // Dropping a Job closes the packing channel. Dropping an Upload closes
+        // its oneshot, which also cancels an upload still in the device queue.
+        let Task::Active { id, request, phase } = self.task.retire() else {
+            return None;
+        };
+        if let Phase::Upload(task) = &phase
+            && let Some(receipt) = &task.receipt
+        {
+            receipt.cancel();
+        }
+        match phase {
+            Phase::Upload(task) => diagnostic::event(format_args!(
+                "event=file_upload id={id} stage=cancel reason={reason} bundle={} queue_to_cancel_ms={} acknowledged={} total={}",
                 task.bundle,
                 task.started.elapsed().as_millis(),
-                task.progress.map_or(0, |p| p.acknowledged)
-            ));
-            let _ = task.cancel.send(());
-            return Some(task.row);
+                task.progress.map_or(0, |p| p.acknowledged),
+                task.size
+            )),
+            Phase::Preparing(job) => diagnostic::event(format_args!(
+                "event=file_push id={id} stage=prepare result=cancelled reason={reason} duration_ms={}",
+                job.started.elapsed().as_millis()
+            )),
+            Phase::Inline(inline) => {
+                let outcome = if inline.write.cancel() {
+                    "cancelled"
+                } else {
+                    "committed"
+                };
+                diagnostic::event(format_args!(
+                    "event=file_push id={id} stage=inline result={outcome} reason={reason} duration_ms={}",
+                    inline.started.elapsed().as_millis()
+                ));
+            }
         }
-        let job = self.job.take()?;
-        diagnostic::event(format_args!(
-            "event=file_push id={} stage=prepare result=cancelled reason={reason} duration_ms={}",
-            job.id,
-            job.started.elapsed().as_millis()
-        ));
-        Some(job.row)
+        request.row
     }
 }
 
@@ -208,40 +344,135 @@ impl Host<'_> {
         }
     }
 
-    pub(super) fn prepare_files(
+    fn can_start_file(&mut self) -> bool {
+        let (reason, notice) = if self.sender.picker.is_some() {
+            ("picker", message!("请先完成文件选择"))
+        } else if self.sender.task.busy() || self.pushes.file_pending() {
+            ("busy", message!("文件正在发送，请稍候"))
+        } else if self.settings.forgetting()
+            || !matches!(
+                self.settings.connection().phase,
+                copiago_ui::settings_page::ConnectionPhase::Connected { .. }
+            )
+        {
+            ("disconnected", message!("iPhone 未连接，无法发送"))
+        } else {
+            return true;
+        };
+        diagnostic::event(format_args!(
+            "event=file_push stage=preflight result={reason}"
+        ));
+        if self.sender.task.busy() {
+            self.sender.show_busy = true;
+        } else {
+            self.report_send(notice);
+        }
+        false
+    }
+
+    pub(super) fn prepare_files(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
+        let settings = self.settings.settings();
+        let mode = Mode::new(settings.file_shortcut, settings.zip_single_file);
+        let batch = crate::file_task::batch_names(
+            &paths,
+            mode,
+            row.is_none(),
+            std::env::var("COPIAGO_BATCH").as_deref() == Ok("1"),
+        )
+        .and_then(Batch::new);
+        self.start_file(Request::new(row, paths, mode), batch, None);
+    }
+
+    pub(super) fn retry_file(&mut self, id: u64) {
+        if self.sender.batch.is_none()
+            && let Some(request) = self.sender.task.retry(id)
+        {
+            self.start_file(request, None, Some(id));
+        }
+    }
+
+    pub(super) fn dismiss_file(&mut self, id: u64) {
+        if self.sender.task.dismiss(id) {
+            self.sender.batch = None;
+            self.history_page.clear_file_hint();
+            diagnostic::event(format_args!("event=file_push id={id} stage=dismiss"));
+        }
+    }
+
+    fn start_file(
         &mut self,
-        row: HistoryRowId,
-        paths: Vec<PathBuf>,
-        retry_zip: bool,
+        request: Request<HistoryRowId>,
+        batch: Option<Batch>,
+        previous: Option<u64>,
     ) {
-        if self.sender.job.is_some() || self.sender.upload.is_some() || self.pushes.file_pending() {
-            diagnostic::event(format_args!("event=file_push stage=prepare result=busy"));
-            self.set_status(message!("文件正在发送，请稍候"), StatusTone::Muted);
+        if !self.can_start_file() {
             return;
         }
-        let shortcut = !retry_zip && self.settings.settings().file_shortcut;
-        let zip_single = retry_zip || self.settings.settings().zip_single_file;
-        let (tx, rx) = mpsc::channel();
+        self.sender.batch = batch.clone();
+        let (tx, rx) = unbounded_channel();
         let wake = self.sender.wake;
         let started = Instant::now();
         let id = self.pushes.allocate();
+        if let Some(previous) = previous {
+            diagnostic::event(format_args!(
+                "event=file_push id={id} stage=retry previous_id={previous} mode={:?}",
+                request.mode
+            ));
+        }
         diagnostic::event(format_args!(
-            "event=file_push id={id} stage=prepare count={} shortcut={shortcut} zip_single={zip_single} retry_zip={retry_zip}",
-            paths.len()
+            "event=file_push id={id} stage=prepare count={} mode={:?} history={}",
+            batch
+                .as_ref()
+                .map_or(request.paths.len(), |b| b.indices().len()),
+            request.mode,
+            request.row.is_some()
         ));
+        self.history_page.clear_file_hint();
+        if let Some(row) = request.row {
+            self.history_page.sending(row);
+        }
+        self.history_notice = None;
+        self.sender.paste_result = None;
+        self.sender.show_busy = false;
+        self.sender.task = Task::Active {
+            id,
+            request: request.clone(),
+            phase: Phase::Preparing(Job {
+                started,
+                rx,
+                packing: None,
+            }),
+        };
+        if !(1..=128).contains(&request.paths.len()) {
+            diagnostic::event(format_args!(
+                "event=file_push id={id} stage=prepare result=invalid_count"
+            ));
+            self.fail_file(id, message!("一次请选择 1 到 128 个文件"), None);
+            return;
+        }
         let thread = thread::Builder::new()
             .name("file-send".into())
             .spawn(move || {
                 let mut last = None;
-                let result = prepare_payload(&paths, shortcut, zip_single, id, |done, total| {
-                    if last.is_none_or(|t: Instant| t.elapsed().as_millis() >= 200) {
-                        tx.send(JobMessage::Packing(done, total))
-                            .map_err(|_| PrepareError::Cancelled)?;
-                        last = Some(Instant::now());
-                        wake.file_answer();
-                    }
-                    Ok(())
-                });
+                let result = if let Some(batch) = batch {
+                    batch::prepare(&request, &batch, || tx.is_closed())
+                } else {
+                    archive::prepare_payload(
+                        &request,
+                        id,
+                        || tx.is_closed(),
+                        |done, total| {
+                            if last.is_none_or(|t: Instant| t.elapsed().as_millis() >= 200) {
+                                tx.send(JobMessage::Packing(done, total))
+                                    .map_err(|_| PrepareError::Cancelled)?;
+                                last = Some(Instant::now());
+                                wake.file_answer();
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                drop(request);
                 if tx.send(JobMessage::Ready(result)).is_ok() && !wake.file_answer() {
                     diagnostic::event(format_args!(
                         "event=file_push id={id} stage=prepare result=wake_failed"
@@ -254,28 +485,35 @@ impl Host<'_> {
                 err.kind(),
                 err.raw_os_error()
             ));
-            self.set_status(message!("无法准备文件，请重试"), StatusTone::Warning);
-            return;
+            self.fail_file(id, message!("无法准备文件，请重试"), Some(Retry::Same));
         }
-        self.sender.job = Some(Job {
-            row,
-            id,
-            started,
-            packing: None,
-            rx,
-        });
-        self.history_page.sending(row);
-        self.history_notice = None;
     }
 
     pub(super) fn preparation_pending(&self) -> bool {
-        self.sender.job.is_some()
+        self.sender.picker.is_some()
+            || matches!(
+                self.sender.task,
+                Task::Active {
+                    phase: Phase::Preparing(_),
+                    ..
+                }
+            )
     }
 
     pub(super) fn file_prepared(&mut self, now: Instant) {
-        let Some(mut job) = self.sender.job.take() else {
+        if self.sender.picker.is_some() {
+            self.poll_picker(now);
+            return;
+        }
+        let Task::Active {
+            id,
+            phase: Phase::Preparing(job),
+            ..
+        } = &mut self.sender.task
+        else {
             return;
         };
+        let id = *id;
         let mut changed = false;
         let result = loop {
             match job.rx.try_recv() {
@@ -284,20 +522,16 @@ impl Host<'_> {
                     job.packing = Some((done, total));
                     changed = true;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.sender.job = Some(job);
+                Err(TryRecvError::Empty) => {
                     if changed {
                         self.redraw(now);
                     }
                     return;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => break Err(PrepareError::WorkerExited),
+                Err(TryRecvError::Disconnected) => break Err(PrepareError::WorkerExited),
             }
         };
-        let Job {
-            row, id, started, ..
-        } = job;
-        let ms = started.elapsed().as_millis();
+        let ms = job.started.elapsed().as_millis();
         let phase = self.settings.connection().phase;
         let transport = match phase {
             copiago_ui::settings_page::ConnectionPhase::Connected { wireless }
@@ -313,23 +547,50 @@ impl Host<'_> {
                 diagnostic::event(format_args!(
                     "event=file_push id={id} stage=enqueue result=disconnected duration_ms={ms}"
                 ));
-                self.history_page.send_failed(row);
+                self.fail_file(
+                    id,
+                    message!("文件发送中断，请在 iPhone 连接后重新发送"),
+                    Some(Retry::Same),
+                );
                 self.redraw(now);
                 return;
             }
         };
         match result {
-            Ok(Payload::Stream {
-                file,
-                name,
-                size,
-                bundle,
-            }) => {
+            Ok(payload @ (Payload::Stream { .. } | Payload::Batch(_))) => {
                 let (cancel, rx) = oneshot::channel();
+                let (source, size, bundle, receipt) = match payload {
+                    Payload::Stream {
+                        file,
+                        name,
+                        size,
+                        bundle,
+                    } => {
+                        let receipt = Some(SaveReceipt::from_env());
+                        (
+                            UploadSource::Single {
+                                file,
+                                name,
+                                size,
+                                receipt: receipt.clone(),
+                            },
+                            size,
+                            bundle,
+                            receipt,
+                        )
+                    }
+                    Payload::Batch(files) => {
+                        let total = files
+                            .iter()
+                            .map(BatchFile::size)
+                            .fold(0, u64::saturating_add);
+                        (UploadSource::Batch(files), total, false, None)
+                    }
+                    Payload::Inline(..) => unreachable!(),
+                };
                 let upload = Upload {
-                    file,
-                    name,
-                    size,
+                    target_epoch: self.sender.target_epoch,
+                    source,
                     cancel: rx,
                 };
                 match self
@@ -341,27 +602,30 @@ impl Host<'_> {
                         diagnostic::event(format_args!(
                             "event=file_upload id={id} stage=queued transport={transport} bundle={bundle} total={size} prepare_ms={ms}"
                         ));
-                        self.sender.upload = Some(ActiveUpload {
-                            row,
-                            id,
+                        let Task::Active { phase, .. } = &mut self.sender.task else {
+                            return;
+                        };
+                        *phase = Phase::Upload(ActiveUpload {
                             size,
                             started: Instant::now(),
                             bundle,
+                            receipt,
                             progress: None,
-                            cancel,
+                            cancel: Some(cancel),
                         });
                     }
                     Err(error) => {
                         use tokio::sync::mpsc::error::TrySendError;
-                        let reason = match error {
-                            TrySendError::Full(_) => "full",
-                            TrySendError::Closed(_) => "closed",
+                        let (reason, notice) = match error {
+                            TrySendError::Full(_) => ("full", message!("发送队列已满，请稍后重试")),
+                            TrySendError::Closed(_) => {
+                                ("closed", message!("iPhone 未连接，无法发送"))
+                            }
                         };
                         diagnostic::event(format_args!(
                             "event=file_upload id={id} stage=queue result=failed reason={reason} transport={transport} bundle={bundle} total={size} prepare_ms={ms}"
                         ));
-                        self.history_page.send_failed(row);
-                        self.report_send(message!("无法准备文件，请重试"));
+                        self.fail_file(id, notice, Some(Retry::Same));
                     }
                 }
             }
@@ -371,30 +635,177 @@ impl Host<'_> {
                     delivery.label(),
                     bytes.len()
                 ));
+                let Task::Active { phase, .. } = &mut self.sender.task else {
+                    return;
+                };
+                let write = FileWrite::for_target(self.sender.target_epoch);
+                *phase = Phase::Inline(InlineWrite {
+                    started: Instant::now(),
+                    write: write.clone(),
+                });
                 self.enqueue(
                     id,
-                    Clip::OutboundFile { bytes, delivery },
+                    Clip::OutboundFile {
+                        bytes,
+                        delivery,
+                        write,
+                    },
                     copiago_core::settings::SyncKind::File,
-                    Some(row),
+                    None,
                 );
             }
             Err(err) => {
                 diagnostic::event(format_args!(
                     "event=file_push id={id} stage=prepare result={err:?} duration_ms={ms}"
                 ));
-                if err == PrepareError::NeedsShortcut {
-                    self.history_page.cancel_sending();
+                let retry = matches!(
+                    err,
+                    PrepareError::Storage | PrepareError::NoSpace(_) | PrepareError::WorkerExited
+                )
+                .then_some(Retry::Same);
+                if let Some(row) = self.fail_file(id, err.notice(), retry)
+                    && err == PrepareError::NeedsShortcut
+                {
                     self.history_page.show_file_hint(row, FileHint::Setup);
-                } else {
-                    self.history_page.send_failed(row);
                 }
-                self.report_send(err.notice());
             }
         }
         self.redraw(now);
     }
 
-    pub(super) fn sent_file(&mut self, id: u64, row: HistoryRowId, delivery: FileDelivery) {
+    pub(super) fn file_disconnected(&mut self) {
+        self.sender.invalidate_picker();
+        if let Task::Active { id, .. } = self.sender.task {
+            diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));
+            if self.sender.delivery_confirmed() {
+                self.upload_finished(id, Err(UploadError::Disconnected));
+                return;
+            }
+            self.fail_file(
+                id,
+                message!("文件发送中断，请在 iPhone 连接后重新发送"),
+                Some(Retry::Same),
+            );
+        }
+    }
+
+    pub(super) fn fail_file(
+        &mut self,
+        id: u64,
+        notice: Message,
+        retry: Option<Retry>,
+    ) -> Option<HistoryRowId> {
+        let Task::Active { request, .. } = &self.sender.task else {
+            return None;
+        };
+        let row = request.row;
+        if self.sender.batch.is_some() {
+            self.finish_batch(id, Some(notice), "failed");
+            return None;
+        }
+        if !self
+            .sender
+            .task
+            .finish(id, retry, (notice.clone(), StatusTone::Warning))
+        {
+            return None;
+        }
+        if let Some(row) = row {
+            self.history_page.send_failed(row);
+        }
+        if !self.popup.visible() {
+            self.notify(
+                &notice,
+                false,
+                copiago_win::tray::NotificationKind::Standard,
+            );
+        }
+        row
+    }
+
+    /// A newer copy invalidates paste instructions, but an explicitly requested
+    /// ZIP retry can still reopen and verify its original source.
+    pub(super) fn invalidate_paste(&mut self) {
+        let Some(previous) = self.sender.paste_result.take() else {
+            return;
+        };
+        if let Task::Finished {
+            id,
+            row,
+            retry,
+            notice,
+            ..
+        } = &mut self.sender.task
+            && *id == previous
+        {
+            self.history_page.invalidate_paste(*row);
+            if retry.is_some() {
+                *notice = (message!("iPhone 剪贴板内容已变化"), StatusTone::Muted);
+            } else {
+                self.sender.task.dismiss(previous);
+            }
+        }
+    }
+
+    fn complete_file(&mut self, id: u64, hint: FileHint, notice: Message, shortcut: bool) {
+        let Task::Active { request, .. } = &self.sender.task else {
+            return;
+        };
+        let row = request.row;
+        let retry = (hint == FileHint::Paste && request.zip_fits(MAX_OUTBOUND_BYTES as u64))
+            .then_some(Retry::Zip);
+        let oversized_zip = hint == FileHint::Paste && retry.is_none();
+        let notice = if hint == FileHint::Paste && request.paths.is_empty() {
+            message!("已写入 iPhone 剪贴板，请在「文件」中粘贴")
+        } else if oversized_zip {
+            message!(
+                "已写入 iPhone 剪贴板，请在「文件」中粘贴。打包为 ZIP 会超出限制，如需保留原名请开启自动保存。"
+            )
+        } else {
+            notice
+        };
+        if !self
+            .sender
+            .task
+            .finish(id, retry, (notice.clone(), StatusTone::Success))
+        {
+            return;
+        }
+        if matches!(hint, FileHint::Paste | FileHint::Unzip) {
+            self.sender.paste_result = Some(id);
+        }
+        diagnostic::event(format_args!(
+            "event=file_hint id={id} hint={hint:?} popup={} history={} save=unconfirmed",
+            self.popup.visible(),
+            row.is_some()
+        ));
+        if let Some(row) = row {
+            if shortcut {
+                self.history_page.shortcut_requested(row);
+            } else if matches!(hint, FileHint::Sent | FileHint::BundleSent) {
+                self.history_page
+                    .mark_send(row, copiago_ui::history::SendMark::SaveUnconfirmed);
+            } else {
+                self.history_page.sent(row);
+            }
+            if !oversized_zip {
+                self.history_page.show_file_hint(row, hint);
+            }
+        }
+        if !self.popup.visible() {
+            self.notify(
+                &notice,
+                false,
+                copiago_win::tray::NotificationKind::Standard,
+            );
+        }
+    }
+
+    pub(super) fn sent_file(&mut self, id: u64, delivery: FileDelivery) {
+        if !matches!(self.sender.task, Task::Active { id: active, phase: Phase::Inline(_), .. } if active == id)
+        {
+            return;
+        }
         let (hint, notice) = match delivery {
             FileDelivery::Direct(_) => (
                 FileHint::Paste,
@@ -419,25 +830,16 @@ impl Host<'_> {
                 ),
             ),
         };
-        diagnostic::event(format_args!(
-            "event=file_hint id={id} hint={hint:?} popup={} selected={} save=unconfirmed",
-            self.popup.visible(),
-            self.history_page.selected() == Some(row)
-        ));
-        if delivery == FileDelivery::Shortcut {
-            self.history_page.shortcut_requested(row);
+        let shortcut = delivery == FileDelivery::Shortcut;
+        let notice = if shortcut {
+            message!("已请求自动保存。{instructions}", instructions = notice)
         } else {
-            self.history_page.sent(row);
-        }
-        self.history_page.show_file_hint(row, hint);
-        self.history_notice = None;
-        if !self.popup.visible() {
-            self.notify(
-                &notice,
-                false,
-                copiago_win::tray::NotificationKind::Standard,
-            );
-        }
+            message!(
+                "已发送到 iPhone 剪贴板。{instructions}",
+                instructions = notice
+            )
+        };
+        self.complete_file(id, hint, notice, shortcut);
     }
 }
 
@@ -466,9 +868,15 @@ fn check_local_drive(path: &Path) -> Result<(), PrepareError> {
     Ok(())
 }
 
-fn open_local(path: &Path, inline_limit: u64) -> Result<(fs::File, u64), PrepareError> {
+/// Decide sharing before opening. A forced download must hold the same
+/// write/delete protection even when the source has no bytes.
+fn open_local(
+    path: &Path,
+    inline_limit: u64,
+    force_stream: bool,
+) -> Result<(fs::File, SourceStamp), PrepareError> {
     check_local_drive(path)?;
-    let mut stream = false;
+    let mut stream = force_stream;
     for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let meta = fs::symlink_metadata(component)?;
         if meta.file_attributes() & FILE_ATTRIBUTE_OFFLINE != 0 {
@@ -504,5 +912,23 @@ fn open_local(path: &Path, inline_limit: u64) -> Result<(fs::File, u64), Prepare
     if !stream && meta.len() > inline_limit {
         return Err(PrepareError::Changed);
     }
-    Ok((file, meta.len()))
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the validated handle remains open and info is a writable output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: the call succeeded and initialized the structure.
+    let info = unsafe { info.assume_init() };
+    let stamp = SourceStamp {
+        volume: info.dwVolumeSerialNumber,
+        index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        created: meta.creation_time(),
+        modified: meta.last_write_time(),
+        size: meta.len(),
+    };
+    Ok((file, stamp))
 }

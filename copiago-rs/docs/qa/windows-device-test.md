@@ -346,7 +346,7 @@ Stop-Qa; Set-QaSettings; $m0 = Log-Mark; $p = Start-Qa
 Wait-Log 'event=connected transport=' $m0 90
 ```
 
-- **W0**：应为 `transport=wifi`（插着线时也优先走 Wi-Fi，对应 T-DEV-05 的"Wi-Fi 优先"）。如果出现 `wifi_endpoint_failed error=Unreachable`，说明当前网络本身就禁止设备互访，Wi-Fi 轮整体记为"无法判定（网络限制）"。
+- **W0** 应为 `transport=wifi`，插线时也优先使用 Wi-Fi。单个地址出现 `wifi_endpoint_failed` 且 `error=Unreachable` 只能说明该地址未连通。核对其余候选、`wifi_connect` 汇总和最终连接方式，所有地址均失败时记录测试环境与失败阶段，不能仅凭超时认定网络隔离。
 - 这一轮的设置改为 `Set-QaSettings -AskMb 20`（启动前写入），用来测确认阈值。请用户执行 **A3**，再跑一遍 U2–U7（U6、E6、E7 可以跳过），对比 USB 和 Wi-Fi 两轮的推送耗时、照片读取耗时和文件吞吐。
 - **T-DEV-08 确认阈值**（`QA-S1` 到 `QA-S5`）：64KiB、1MiB 自动接收；25MiB 和 512MiB 出现 `file_waiting`，面板显示"超过 20 MB，要同步到电脑吗？"。Codex 用 `Show-Qa` 加 `Invoke-Ui '同步到电脑'` 确认 25MiB；512MiB 先用 `Invoke-Ui '忽略'` 测忽略（应出现 `file_ignored`）。接收后的文件哈希要和 `samples.csv` 一致；513MiB 也应出现 `file_waiting`，确认后接收，并以「文件」条目出现在历史中（超过 32 MiB 的文件只记路径）。注意快捷指令在 512MiB 后只等 240 秒，确认操作要在这段时间内完成。
 - **T-DEV-07 吞吐**：`file_bench` 要求手机剪贴板上正好是对应的样本，这一项放在 A4 第 9 步：用户在「文件」App 拷贝 `qa-100MiB.bin` 后，Codex `Stop-Qa`，依次运行 `file_bench.exe wifi threshold "$samples\qa-100MiB.bin"`、`file_bench.exe wifi resolve ...`，再 `Enable-Isolation` 后运行 `usb threshold` 和 `usb resolve`，最后 `Disable-Isolation`。参数格式以无参运行的帮助输出和 `METRICS.md`「文件压测命令」为准。通过条件：`sha256_match=true`，字节数精确；记录传输耗时、刷盘耗时和工作集峰值。用户拷贝 `qa-512MiB.bin` 后再测一组大文件（可选，耗时较长）。

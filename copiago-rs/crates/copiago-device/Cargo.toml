@@ -10,7 +10,8 @@ publish.workspace = true
 copiago-core = { path = "../copiago-core" }
 copiago-ddi = { path = "../copiago-ddi" }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+httparse = "1"
 idevice = { version = "=0.1.68", default-features = false, features = [
     "ring",
     "usbmuxd",
@@ -22,6 +23,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "tunnel_tcp_stack",
     "rsd",
 ] }
+serde_json = "1"
 plist = { version = "1", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros", "sync", "io-util", "fs"] }
@@ -38,13 +40,23 @@ windows-sys = { version = "0.59", features = [
 ] }
 zeroize = "1.9"
 
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+serde_json = "1"
+# The same patched in-memory TCP stack re-exported by idevice on Windows.
+jktcp = { version = "=0.1.8", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "io-util", "macros", "sync", "time", "test-util", "fs"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-tokio = { version = "1", default-features = false, features = ["fs", "test-util"] }
 windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+httparse = "1"
+uuid = { version = "1", default-features = false, features = ["v4"] }
 
 [lints]
 workspace = true

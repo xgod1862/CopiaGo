@@ -75,7 +75,20 @@ pub(crate) async fn watch(peer_alt_irk: &[u8; 16]) {
     std::future::pending().await
 }
 
-pub(crate) fn matched_addresses(candidates: &[Candidate]) -> Vec<SocketAddr> {
+/// Unlike the one-shot discovery probe, keep receiving advertisements from
+/// other interfaces after the first match. Dropping this source cancels DNS-SD.
+pub(crate) fn matched_scan(
+    irk: [u8; 16],
+) -> io::Result<impl AsyncFnMut() -> Option<Vec<SocketAddr>>> {
+    let mut scan = windows::Scan::start()?;
+    Ok(async move || {
+        let advertisement = scan.next().await?;
+        let candidate = advertisement.into_candidate(Some(&irk));
+        Some(matched_addresses(candidate.as_slice()))
+    })
+}
+
+fn matched_addresses(candidates: &[Candidate]) -> Vec<SocketAddr> {
     candidates
         .iter()
         .filter(|candidate| candidate.auth_tag_matches)

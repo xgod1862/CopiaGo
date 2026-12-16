@@ -57,10 +57,20 @@ impl ConnectionFeedback {
 
 impl Host<'_> {
     pub(super) fn device_event(&mut self, event: DeviceEvent, now: Instant) {
-        if self.settings.forgetting() && !matches!(event, DeviceEvent::ForgetResult(_)) {
+        if self.settings.forgetting()
+            && !matches!(
+                event,
+                DeviceEvent::ForgetResult(_) | DeviceEvent::FileTargetChanged(_)
+            )
+        {
             return;
         }
         match event {
+            DeviceEvent::FileTargetChanged(epoch) => {
+                self.sender.switch_target(epoch);
+                self.history_page.clear_file_hint();
+                self.history_page.cancel_sending();
+            }
             DeviceEvent::Status(state, detail) => self.connection_status(state, detail, now),
             DeviceEvent::DeviceInfo(info) => {
                 let mut connection = self.settings.connection().clone();
@@ -97,6 +107,7 @@ impl Host<'_> {
                 while_disconnected,
             } => self.on_phone_copy(clip, while_disconnected),
             DeviceEvent::Unsupported { kind } => {
+                self.invalidate_paste();
                 self.clear_waiting_offer();
                 self.set_status(
                     message!(
@@ -107,6 +118,7 @@ impl Host<'_> {
                 );
             }
             DeviceEvent::RemoteClipboard => {
+                self.invalidate_paste();
                 self.clear_waiting_offer();
                 diagnostic::event(format_args!("event=pull_remote_clipboard"));
                 self.set_status(
@@ -121,6 +133,7 @@ impl Host<'_> {
                 image,
                 timed_out,
             } => {
+                self.invalidate_paste();
                 self.clear_waiting_offer();
                 diagnostic::event(format_args!("event=pull_unreadable timed_out={timed_out}"));
                 let notice = if timed_out && image {
@@ -145,11 +158,20 @@ impl Host<'_> {
                 }
                 self.set_status(notice, StatusTone::Warning);
             }
-            DeviceEvent::FileOffer(offer) => self.on_file_offer(offer),
+            DeviceEvent::FileOffer(offer) => {
+                self.invalidate_paste();
+                self.on_file_offer(offer);
+            }
             DeviceEvent::UploadProgress(id, progress) => self.sender.update_upload(id, progress),
             DeviceEvent::UploadResult(id, result) => self.upload_finished(id, result),
             DeviceEvent::FileProgress(id, progress) => self.on_file_progress(id, progress),
             DeviceEvent::FileResult(id, result) => self.on_file_result(id, result),
+            // The regular event-loop redraw reads the shared write state.
+            DeviceEvent::FileWriteStarted(id) => {
+                diagnostic::event(format_args!(
+                    "event=file_push id={id} stage=queue result=writing"
+                ));
+            }
             DeviceEvent::PushResult(id, result) => self.on_push_result(id, result),
             DeviceEvent::ForgetResult(success) => self.finish_forget(success, now),
             DeviceEvent::Error(message) => {
@@ -268,9 +290,7 @@ impl Host<'_> {
             }
         } else {
             self.clipboard_sync.connected(false);
-            if let Some(row) = self.sender.cancel("disconnected") {
-                self.history_page.send_failed(row);
-            }
+            self.file_disconnected();
             if matches!(previous, ConnectionPhase::Connected { .. }) {
                 self.connection.last_connected = Some(local_minute());
                 self.connection.disconnected_at = Some(now);
@@ -433,7 +453,12 @@ impl Host<'_> {
             device_name: name.to_owned(),
             retry_hint: self.settings.retry_hint().cloned(),
             detail,
-            upload_id: upload.as_ref().map(|(id, _, _)| *id),
+            awaiting_receipt: self.sender.awaiting_receipt(),
+            upload_id: upload.as_ref().and_then(|(id, _, _)| *id),
+            file_result: self.sender.result().filter(|result| {
+                result.tone != StatusTone::Success
+                    || self.history_page.current_file_hint().is_none()
+            }),
             tone: if upload.is_some() {
                 StatusTone::Muted
             } else {

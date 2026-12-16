@@ -155,6 +155,19 @@ pub(super) fn launch_accepted(reply: &Value) -> bool {
 }
 
 pub(super) fn launch_request(download: Option<&str>) -> Result<XPCObject, PasteboardError> {
+    // Exact shared shortcut name: CopiaGo传文件. Never interpolate clipboard data.
+    let uri = "shortcuts://run-shortcut?name=CopiaGo%E4%BC%A0%E6%96%87%E4%BB%B6";
+    let with_input;
+    let uri = if let Some(url) = download {
+        with_input = format!("{uri}&input=text&text={}", super::upload::escape(url));
+        with_input.as_str()
+    } else {
+        uri
+    };
+    launch_uri(uri)
+}
+
+pub(super) fn launch_uri(uri: &str) -> Result<XPCObject, PasteboardError> {
     let mut platform = plist::Dictionary::new();
     platform.insert(
         "__ActivateSuspended".to_owned(),
@@ -165,15 +178,6 @@ pub(super) fn launch_request(download: Option<&str>) -> Result<XPCObject, Pasteb
     Value::Dictionary(platform)
         .to_writer_xml(&mut opts)
         .map_err(|_| PasteboardError::ShortcutUnavailable)?;
-    // Exact shared shortcut name: CopiaGo传文件. Never interpolate clipboard data.
-    let uri = "shortcuts://run-shortcut?name=CopiaGo%E4%BC%A0%E6%96%87%E4%BB%B6";
-    let with_input;
-    let uri = if let Some(url) = download {
-        with_input = format!("{uri}&input=text&text={}", super::upload::escape(url));
-        with_input.as_str()
-    } else {
-        uri
-    };
     let args = idevice::xpc!({
         "CoreDevice.CoreDeviceDDIProtocolVersion": XPCObject::Int64(2),
         "CoreDevice.coreDeviceVersion": {
@@ -227,6 +231,22 @@ mod tests {
             "other"
         );
     }
+    #[test]
+    fn ordinary_download_keeps_the_shared_name_and_one_url() {
+        let request = launch_request(Some("http://[fd11::2]:50000/download")).unwrap();
+        let options = request.as_dictionary().unwrap()["CoreDevice.input"]
+            .as_dictionary()
+            .unwrap()["options"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            options["payloadURL"].as_dictionary().unwrap()["relative"].as_string(),
+            Some(
+                "shortcuts://run-shortcut?name=CopiaGo%E4%BC%A0%E6%96%87%E4%BB%B6&input=text&text=http%3A%2F%2F%5Bfd11%3A%3A2%5D%3A50000%2Fdownload"
+            )
+        );
+    }
+
     #[test]
     fn fixed_shortcut_launch_and_file_types() {
         let req = launch_request(None).unwrap();

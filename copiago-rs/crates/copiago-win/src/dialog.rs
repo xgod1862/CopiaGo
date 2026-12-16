@@ -1,4 +1,4 @@
-//! The Save As dialog, run on its own STA thread so the host's message loop keeps running.
+//! File dialogs, run on dedicated STA threads so the host's message loop keeps running.
 
 use std::io;
 use std::path::PathBuf;
@@ -12,9 +12,11 @@ use windows::{
             CoTaskMemFree, CoUninitialize,
         },
         UI::Shell::{
-            Common::COMDLG_FILTERSPEC, FOLDERID_Downloads, FOS_FORCEFILESYSTEM,
-            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, IShellItem,
-            KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_FILESYSPATH,
+            Common::COMDLG_FILTERSPEC, FOLDERID_Downloads, FOS_ALLOWMULTISELECT,
+            FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
+            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog,
+            IFileOpenDialog, IFileSaveDialog, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
+            SIGDN_FILESYSPATH,
         },
     },
     core::{HRESULT, HSTRING, PCWSTR},
@@ -81,6 +83,45 @@ fn show(request: &SaveRequest) -> windows::core::Result<Option<PathBuf>> {
         let path = name.to_string();
         CoTaskMemFree(Some(name.0.cast()));
         Ok(Some(PathBuf::from(path?)))
+    }
+}
+
+/// The caller runs this on a dedicated STA thread. Nothing is added to Recent Items.
+/// An empty selection means the user closed the dialog without pressing Send.
+pub fn choose_files(title: &str, confirm: &str) -> windows::core::Result<Vec<PathBuf>> {
+    let _apartment = Apartment::initialize()?;
+    // SAFETY: All COM calls and releases stay on this initialized dialog thread.
+    // The shell allocates each display name with the COM task allocator.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(&HSTRING::from(title))?;
+        dialog.SetOkButtonLabel(&HSTRING::from(confirm))?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST
+                | FOS_DONTADDTORECENT
+                | FOS_NODEREFERENCELINKS,
+        )?;
+        if let Err(error) = dialog.Show(None) {
+            return if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                Ok(Vec::new())
+            } else {
+                Err(error)
+            };
+        }
+        let items = dialog.GetResults()?;
+        (0..items.GetCount()?)
+            .map(|index| {
+                let name = items.GetItemAt(index)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let path = name.to_string();
+                CoTaskMemFree(Some(name.0.cast()));
+                Ok(PathBuf::from(path?))
+            })
+            .collect()
     }
 }
 

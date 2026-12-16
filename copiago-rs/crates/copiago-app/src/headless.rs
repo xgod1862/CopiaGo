@@ -228,6 +228,7 @@ impl Host<'_> {
                 self.pending_offer.clear();
                 self.on_phone_clipboard(clip, while_disconnected);
             }
+            DeviceEvent::FileWriteStarted(_) | DeviceEvent::FileTargetChanged(_) => {}
             DeviceEvent::PushResult(_, Ok(())) => self.log.event("push_complete", format_args!("")),
             DeviceEvent::PushResult(_, Err(error)) => {
                 if error == PasteboardError::PushBusy {

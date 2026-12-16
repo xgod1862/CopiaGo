@@ -1,5 +1,5 @@
 use super::*;
-use idevice::tcp::adapter::Adapter;
+use jktcp::adapter::Adapter;
 
 #[tokio::test]
 async fn accepts_only_the_issued_full_download_and_escapes_the_name() {
@@ -73,31 +73,39 @@ async fn bounded_without_acks_and_no_false_success_on_a_short_read_or_disconnect
 }
 
 #[tokio::test]
-async fn two_passive_downloads_share_a_tunnel_and_only_count_body_acks() {
+async fn passive_downloads_share_a_tunnel_and_only_count_body_acks() {
     let (a, b) = tokio::io::duplex(1024 * 1024);
     let host = "fd11::2".parse().unwrap();
     let peer = "fd11::1".parse().unwrap();
     let computer = Adapter::new(Box::new(a), host, peer).to_async_handle();
     let mut phone = Adapter::new(Box::new(b), peer, host).to_async_handle();
     drop(computer.listen_once().await.unwrap());
-    for n in [WINDOW as usize + 1853, 1024] {
+    for n in [WINDOW as usize + 1853, 0, 1024] {
         let listener = computer.listen_once().await.unwrap();
         let port = listener.port();
         let source: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
         let server = async {
             let (mut stream, acks) = listener.accept().await.unwrap();
-            validate_request(&mut stream, "/a").await.unwrap();
             let mut reports = Vec::new();
             let mut emit = |p| reports.push(p);
             let mut t = Transfer::new(1, n as u64, &mut emit);
-            t.send(&mut stream, &mut source.as_slice(), "test.bin", acks)
+            t.serve(&mut stream, "/a", &mut source.as_slice(), "test.bin", acks)
                 .await
                 .unwrap();
             t.outcome = Some(Ok(()));
             assert!(t.peak <= WINDOW);
-            assert!(t.summary().contains("step=body_confirmed result=ok"));
+            let step = if n == 0 {
+                "header_confirmed"
+            } else {
+                "body_confirmed"
+            };
+            assert!(t.summary().contains(&format!("step={step} result=ok")));
             assert!(!t.summary().contains("test.bin"));
             drop(t);
+            if n == 0 {
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].bytes_per_second, 0);
+            }
             assert_eq!(reports.first().unwrap().acknowledged, 0);
             assert_eq!(reports.last().unwrap().acknowledged, n as u64);
         };
@@ -138,4 +146,102 @@ async fn diagnostics_separate_wait_and_body_time_even_when_a_session_ends() {
     assert!(line.contains("total=1024 sent=1024 acknowledged=512"));
     assert!(line.ends_with("save=unconfirmed"));
     assert!(!line.contains("elapsed_ms="));
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_response_requires_every_header_byte_even_on_disconnect() {
+    let name = "空白.txt";
+    let header = response(name, 0);
+    assert!(header.contains("Content-Length: 0\r\n"));
+    assert!(header.contains("filename*=UTF-8''%E7%A9%BA%E7%99%BD.txt"));
+    let last = header.len() as u64;
+    for (ack, expected) in [
+        (0, Err(Error::Disconnected)),
+        (last - 1, Err(Error::Disconnected)),
+        (last, Ok(())),
+    ] {
+        let (tx, rx) = watch::channel(ack);
+        drop(tx);
+        let mut output = Vec::new();
+        let mut noop = |_| {};
+        let mut t = Transfer::new(1, 0, &mut noop);
+        let result = t.send(&mut output, &mut tokio::io::empty(), name, rx).await;
+        assert_eq!(result, expected);
+        assert_eq!(output, header.as_bytes());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_response_waits_for_last_ack_or_times_out() {
+    let mut noop = |_| {};
+    let n = response("x", 0).len() as u64;
+    let mut t = Transfer::new(2, 0, &mut noop);
+    let (tx, rx) = watch::channel(n - 1);
+    let mut sink = tokio::io::sink();
+    let mut source = tokio::io::empty();
+    {
+        let mut sending = std::pin::pin!(t.send(&mut sink, &mut source, "x", rx));
+        assert!(timeout(Duration::from_secs(1), &mut sending).await.is_err());
+        tx.send(n).unwrap();
+        sending.await.unwrap();
+    }
+    assert_eq!(t.step, "header_confirmed");
+    drop(t);
+    let mut t = Transfer::new(3, 0, &mut noop);
+    let (_tx, rx) = watch::channel(n - 1);
+    let result = t.send(&mut sink, &mut source, "x", rx).await;
+    assert_eq!(result, Err(Error::Stalled));
+    t.outcome = Some(result);
+    assert!(t.summary().contains("step=await_header_ack result=Stalled"));
+    assert!(t.summary().contains("total=0 sent=0 acknowledged=0"));
+}
+
+/// The tunnel may have accepted the final block before the write future is flushed.
+#[tokio::test(start_paused = true)]
+async fn cancellation_during_final_flush_does_not_imply_non_delivery() {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    struct DelayedFlush(usize);
+    impl AsyncWrite for DelayedFlush {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0 -= 1;
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.0 == 0 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    for (size, writes, possible) in [(0, 1, true), (4, 2, true), (4, 1, false)] {
+        let receipt = SaveReceipt::new(false);
+        let mut noop = |_| {};
+        let mut task = Transfer::new(1, size, &mut noop);
+        task.receipt = Some(receipt.clone());
+        let (_tx, rx) = watch::channel(0);
+        let mut writer = DelayedFlush(writes);
+        let mut data = tokio::io::repeat(1);
+        assert!(
+            timeout(
+                Duration::from_millis(1),
+                task.send(&mut writer, &mut data, "x", rx)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(receipt.may_have_arrived(), possible);
+        assert!(!receipt.sent());
+    }
 }

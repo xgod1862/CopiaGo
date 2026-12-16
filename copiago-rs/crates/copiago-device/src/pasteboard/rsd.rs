@@ -78,7 +78,7 @@ pub(crate) async fn watch_rsd(
     rsd: &mut RsdHandshake,
     options: WatchOptions<'_>,
     state: &mut PasteboardState,
-    next_command: impl AsyncFnMut() -> Option<DeviceCommand>,
+    next_command: impl AsyncFnMut(bool) -> Option<DeviceCommand>,
     emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let port = pasteboard_port(rsd)?;

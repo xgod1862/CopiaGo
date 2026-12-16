@@ -1,6 +1,61 @@
 //! Clipboard payloads shared by the device and desktop integrations.
 
 use sha2::{Digest, Sha256};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
+/// One decision per inline file. The tray may withdraw it while it waits in
+/// either queue. Once the writer claims it, SET can no longer be revoked.
+#[derive(Clone, Default)]
+pub struct FileWrite(Arc<AtomicU8>, u64);
+
+impl FileWrite {
+    const QUEUED: u8 = 0;
+    const WRITING: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    /// A process-local generation changes only when the paired phone changes.
+    pub fn for_target(epoch: u64) -> Self {
+        Self(Arc::default(), epoch)
+    }
+
+    pub fn matches_target(&self, epoch: u64) -> bool {
+        self.1 == epoch
+    }
+
+    pub fn queued(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::QUEUED
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CANCELLED
+    }
+
+    /// A false result means the worker already committed to the write.
+    pub fn cancel(&self) -> bool {
+        self.decide(Self::CANCELLED) || self.cancelled()
+    }
+
+    /// Only the winning writer may issue SET, even if the clip was cloned.
+    pub fn start(&self) -> bool {
+        self.decide(Self::WRITING)
+    }
+
+    fn decide(&self, outcome: u8) -> bool {
+        self.0
+            .compare_exchange(Self::QUEUED, outcome, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+impl PartialEq for FileWrite {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for FileWrite {}
 
 /// One item ready to sync, or a file advertised by the phone.
 #[derive(Clone, PartialEq, Eq)]
@@ -11,10 +66,11 @@ pub enum Clip {
         uti: String,
     },
     File(FileOffer),
-    /// Prepared only after a user requests a send from PC history.
+    /// Prepared only after an explicit tray or PC history send.
     OutboundFile {
         bytes: Vec<u8>,
         delivery: FileDelivery,
+        write: FileWrite,
     },
 }
 
@@ -121,3 +177,43 @@ pub const FILE_TYPES: &[(&str, &str)] = &[
     ("jpeg", "public.jpeg"),
     ("htm", "public.html"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_file_only_starts_if_not_cancelled() {
+        let write = FileWrite::default();
+        let queued = write.clone();
+        assert!(write.queued());
+        assert!(write.cancel());
+        assert!(queued.cancelled());
+        assert!(!queued.start());
+
+        let write = FileWrite::default();
+        assert!(write.start());
+        assert!(!write.queued());
+        assert!(!write.cancel());
+        assert!(!write.start());
+        assert!(!write.cancelled());
+    }
+
+    #[test]
+    fn simultaneous_cancel_and_write_have_exactly_one_winner() {
+        for _ in 0..32 {
+            let write = FileWrite::default();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let device = scope.spawn(|| {
+                    barrier.wait();
+                    write.start()
+                });
+                barrier.wait();
+                let cancelled = write.cancel();
+                assert_ne!(device.join().unwrap(), cancelled);
+                assert_eq!(write.cancelled(), cancelled);
+            });
+        }
+    }
+}

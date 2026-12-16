@@ -14,31 +14,54 @@ struct Entry {
     modified: u64,
 }
 
-fn unique_name(name: &str, names: &mut HashSet<String>) -> String {
-    let mut unique = name.to_owned();
-    let mut n = 2;
-    while !names.insert(unique.to_lowercase()) {
-        unique = match name.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-            _ => format!("{name} ({n})"),
-        };
-        n += 1;
-    }
-    unique
-}
+use crate::file_task::unique_name;
 
 pub(super) fn prepare_payload(
+    request: &Request<HistoryRowId>,
+    id: u64,
+    cancelled: impl Fn() -> bool,
+    progress: impl FnMut(u64, u64) -> Result<(), PrepareError>,
+) -> Prepared {
+    let trial = std::env::var("COPIAGO_SMALL_TUNNEL").as_deref() == Ok("1");
+    prepare(request, id, trial, cancelled, progress)
+}
+
+#[cfg(test)]
+pub(super) fn prepare_with_policy(
     paths: &[PathBuf],
     shortcut: bool,
     zip_single: bool,
+    small_tunnel: bool,
     id: u64,
+    progress: impl FnMut(u64, u64) -> Result<(), PrepareError>,
+) -> Prepared {
+    let request = Request::new(None, paths.to_vec(), Mode::new(shortcut, zip_single));
+    prepare(&request, id, small_tunnel, || false, progress)
+}
+
+pub(super) fn prepare(
+    request: &Request<HistoryRowId>,
+    id: u64,
+    small_tunnel: bool,
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(u64, u64) -> Result<(), PrepareError>,
 ) -> Prepared {
+    let paths = &request.paths;
+    let shortcut = request.mode == Mode::Shortcut;
+    let check = || {
+        if cancelled() {
+            Err(PrepareError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
     if !(1..=128).contains(&paths.len()) {
         return Err(PrepareError::Unsupported);
     }
     let single = paths.len() == 1;
-    let direct = single && !shortcut && !zip_single;
+    let force_stream = single && shortcut && small_tunnel;
+    let direct = single && request.mode == Mode::Manual;
+    let mut stamps = Vec::with_capacity(paths.len());
     let mut names = HashSet::new();
     let mut entries = Vec::with_capacity(paths.len());
     let mut renamed = 0;
@@ -47,6 +70,7 @@ pub(super) fn prepare_payload(
     // ZIP64 adds bytes only for archives that already exceed the inline budget.
     let mut overhead = 22u64;
     for (index, path) in paths.iter().enumerate() {
+        check()?;
         let base = path
             .file_name()
             .and_then(|x| x.to_str())
@@ -55,7 +79,7 @@ pub(super) fn prepare_payload(
         if name != base {
             renamed += 1;
         }
-        overhead += 30 + 46 + 2 * name.len() as u64;
+        overhead += crate::file_task::zip_entry_overhead(&name);
         let limit = if !single {
             u64::MAX
         } else if direct {
@@ -63,13 +87,31 @@ pub(super) fn prepare_payload(
         } else {
             MAX_OUTBOUND_BYTES as u64 - overhead
         };
-        let (file, size) = open_local(path, limit).inspect_err(|err| {
+        let (file, stamp) = open_local(path, limit, force_stream).inspect_err(|err| {
             diagnostic::event(format_args!(
-                "event=file_push id={id} stage=open item={} result={err:?}",
+                "event=file_push id={id} stage=open item={} small_tunnel={small_tunnel} result={err:?}",
                 index + 1
             ));
         })?;
-        if size > limit {
+        check()?;
+        let size = stamp.size;
+        stamps.push(stamp);
+        if stamps.len() == paths.len() && !request.verify_sources(std::mem::take(&mut stamps)) {
+            return Err(PrepareError::Changed);
+        }
+        if single && shortcut {
+            let route = if size > limit {
+                "stream_over_limit"
+            } else if force_stream {
+                "stream_trial"
+            } else {
+                "clipboard_zip"
+            };
+            diagnostic::event(format_args!(
+                "event=file_push id={id} stage=route mode={route} input_bytes={size}"
+            ));
+        }
+        if force_stream || size > limit {
             if !shortcut {
                 return Err(PrepareError::NeedsShortcut);
             }
@@ -81,14 +123,14 @@ pub(super) fn prepare_payload(
             });
         }
         total = total.checked_add(size).ok_or(PrepareError::Archive)?;
-        let modified = file.metadata()?.last_write_time();
         entries.push(Entry {
             file,
             name,
             size,
-            modified,
+            modified: stamp.modified,
         });
     }
+    check()?;
     if direct {
         if total == 0 {
             return Err(PrepareError::Empty);
@@ -103,7 +145,7 @@ pub(super) fn prepare_payload(
             .unwrap_or("public.data");
         let mut data = Vec::with_capacity(total as usize);
         copy_checked(&mut entries[0], &mut data, &mut vec![0; 256 * 1024], |_| {
-            Ok(())
+            check()
         })?;
         return Ok(Payload::Inline(data, FileDelivery::Direct(uti)));
     }
@@ -120,7 +162,7 @@ pub(super) fn prepare_payload(
     ));
     if !stream {
         let buffer = Cursor::new(Vec::with_capacity(predicted as usize));
-        let data = write_zip(buffer, &mut entries, id, |_| Ok(()))?.into_inner();
+        let data = write_zip(buffer, &mut entries, id, |_| check())?.into_inner();
         if data.len() > MAX_OUTBOUND_BYTES {
             return Err(PrepareError::Archive);
         }
@@ -147,6 +189,7 @@ pub(super) fn prepare_payload(
         ));
     })?;
     let mut file = write_zip(file, &mut entries, id, |done| {
+        check()?;
         if last.elapsed().as_secs() >= 5 {
             diagnostic::event(format_args!(
                 "event=file_push id={id} stage=packing bytes={done} total={total} pack_ms={}",

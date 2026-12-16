@@ -181,7 +181,7 @@ impl Backend for FakePhone {
                 }
                 let mut slow_set = matches!(session, Session::SlowSet);
                 loop {
-                    let reply = match commands.recv().await {
+                    let reply = match commands.recv(false).await {
                         DeviceCommand::Push(clip, id) => {
                             self.pushed.borrow_mut().push(clip);
                             if std::mem::take(&mut slow_set) {
@@ -693,4 +693,20 @@ async fn resume_or_forget_interrupts_a_slow_set_and_fails_outstanding_pushes() {
         tokio::join!(run(&phone, &mut inputs, &emit), verify);
         assert!(phone.pushed.into_inner() == [Clip::Text("In flight".into())]);
     }
+}
+
+#[test]
+fn file_target_changes_only_on_replacement_or_forget() {
+    let mut state = DeviceState::default();
+    assert!(!state.select(&record(PHONE)));
+    let send = copiago_core::clip::FileWrite::for_target(state.target_epoch);
+    assert!(!state.select(&record(PHONE)));
+    assert!(send.matches_target(state.target_epoch));
+    assert!(state.select(&record(OTHER)));
+    assert!(!send.matches_target(state.target_epoch));
+    assert!(state.select(&record(PHONE)));
+    assert!(!send.matches_target(state.target_epoch));
+    let latest = copiago_core::clip::FileWrite::for_target(state.target_epoch);
+    state.forget();
+    assert!(!latest.matches_target(state.target_epoch));
 }

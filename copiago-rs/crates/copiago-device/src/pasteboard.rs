@@ -54,6 +54,7 @@ pub enum PasteboardError {
     RequestTimeout,
     MetadataUnresponsive,
     UnsupportedPush,
+    FileCancelled,
     FileSuperseded,
     FileVerificationFailed,
     ShortcutUnavailable,
@@ -72,6 +73,7 @@ impl fmt::Display for PasteboardError {
             Self::RequestTimeout => "pasteboard request timed out",
             Self::MetadataUnresponsive => "device tunnel stopped responding to pasteboard polls",
             Self::UnsupportedPush => "unsupported pasteboard push",
+            Self::FileCancelled => "file_cancelled",
             Self::FileSuperseded => "file_superseded",
             Self::FileVerificationFailed => "file_verification_failed",
             Self::ShortcutUnavailable => "shortcut_unavailable",
@@ -173,11 +175,21 @@ impl PasteboardState {
     /// Validates a push and records its fingerprint before the SET starts, so a pull
     /// that reads the item back while the SET is still in flight counts as an echo.
     fn begin_push(&mut self, clip: Clip, id: Option<u64>) -> Result<SetItem, PasteboardError> {
+        if matches!(&clip, Clip::OutboundFile { write, .. } if write.cancelled()) {
+            return Err(PasteboardError::FileCancelled);
+        }
         let fingerprint = clip.fingerprint();
         let item = match clip {
-            Clip::OutboundFile { bytes, delivery }
-                if !bytes.is_empty() && bytes.len() <= MAX_OUTBOUND_BYTES =>
-            {
+            Clip::OutboundFile {
+                bytes,
+                delivery,
+                write,
+            } if !bytes.is_empty() && bytes.len() <= MAX_OUTBOUND_BYTES => {
+                // The GUI may still cancel while we hash the file. Claim the
+                // writer only when ready to issue SET, never at enqueue time.
+                if !write.start() {
+                    return Err(PasteboardError::FileCancelled);
+                }
                 return Ok(SetItem::File {
                     bytes,
                     delivery,
@@ -249,7 +261,7 @@ async fn watch(
     wireless: bool,
     language: impl Fn() -> Language,
     state: &mut PasteboardState,
-    next_command: impl AsyncFnMut() -> Option<DeviceCommand>,
+    next_command: impl AsyncFnMut(bool) -> Option<DeviceCommand>,
     emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let changed = Notify::new();
@@ -279,7 +291,7 @@ async fn watch_updates(
     wireless: bool,
     language: impl Fn() -> Language,
     state: &mut PasteboardState,
-    mut next_command: impl AsyncFnMut() -> Option<DeviceCommand>,
+    mut next_command: impl AsyncFnMut(bool) -> Option<DeviceCommand>,
     mut emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let initial = pull_snapshot(backend, PullPolicy::AllPromised).await?;
@@ -321,7 +333,7 @@ async fn watch_updates(
     let (upload_tx, mut uploads) = mpsc::unbounded_channel();
     let mut fetching = pin!(OptionFuture::default());
     let (progress_sender, mut progress) = mpsc::unbounded_channel();
-    // A command taken from the queue whose lane is busy. No more are taken until it
+    // A command waiting for a busy lane. Only independent uploads may pass it until it
     // starts, so at most the running SET and this one sit outside the queue's
     // memory budget, and a FetchOffer waits behind at most one push.
     let mut deferred: Option<DeviceCommand> = None;
@@ -339,7 +351,7 @@ async fn watch_updates(
     let mut failures = 0;
     loop {
         tokio::select! {
-            command = next_command(), if deferred.is_none() => match command {
+            command = next_command(deferred.is_some()) => match command {
                 Some(DeviceCommand::Upload(file, id)) => {
                     if upload_active {
                         if emit(DeviceEvent::UploadResult(id, Err(crate::UploadError::Busy))).is_break() {
@@ -512,6 +524,12 @@ async fn watch_updates(
                 match state.begin_push(clip, id) {
                     Ok(item) => {
                         writing_file = matches!(item, SetItem::File { .. });
+                        if writing_file
+                            && let Some(id) = id
+                            && emit(DeviceEvent::FileWriteStarted(id)).is_break()
+                        {
+                            return Ok(None);
+                        }
                         let lane = writer.take().unwrap();
                         writing.set(Some(write_lane(lane, item, id)).into());
                     }

@@ -1,0 +1,368 @@
+//! One Shortcuts launch per explicit selection. All capabilities live on the
+//! paired adapter and are dropped together if the upload lane disappears.
+use crate::{
+    UploadError as Error, UploadProgress,
+    download::{Transfer, escape, event, validate_request, write_block},
+    receipt::{Endpoint, SaveReceipt, SaveResult},
+};
+#[cfg(windows)]
+use idevice::tcp as jktcp;
+use jktcp::handle::{AdapterHandle, IncomingStream};
+use std::{
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::time::{Instant, timeout};
+
+const PERMISSION: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemResult {
+    Saved,
+    Failed,
+    Unconfirmed,
+    Pending,
+}
+
+#[derive(Clone)]
+struct Item {
+    name: String,
+    previous: ItemResult,
+    started: Arc<OnceLock<u64>>,
+    receipt: SaveReceipt,
+    frozen: Arc<OnceLock<ItemResult>>,
+}
+
+impl Item {
+    fn new(name: String, previous: ItemResult) -> Self {
+        Self {
+            name,
+            previous,
+            started: Arc::default(),
+            receipt: SaveReceipt::new(false),
+            frozen: Arc::default(),
+        }
+    }
+
+    fn result(&self) -> ItemResult {
+        if let Some(&result) = self.frozen.get() {
+            return result;
+        }
+        match self.receipt.result() {
+            Some(SaveResult::Saved) => ItemResult::Saved,
+            // A failed retry cannot disprove a previous save whose report was lost.
+            _ if self.previous == ItemResult::Unconfirmed => ItemResult::Unconfirmed,
+            Some(SaveResult::Failed) => ItemResult::Failed,
+            Some(SaveResult::Unconfirmed) => ItemResult::Unconfirmed,
+            None if self.receipt.may_have_arrived() => ItemResult::Unconfirmed,
+            None if self.started.get().is_some() => ItemResult::Failed,
+            None => self.previous,
+        }
+    }
+}
+
+/// Path-free snapshot shared with the UI. Each attempt has fresh receipt state.
+/// Dropping a worker or losing a progress event cannot erase completed saves.
+#[derive(Clone)]
+pub struct Batch {
+    items: Vec<Item>,
+    only: Option<usize>,
+}
+
+impl Batch {
+    pub fn new(names: Vec<String>) -> Option<Self> {
+        (2..=128).contains(&names.len()).then(|| Self {
+            items: names
+                .into_iter()
+                .map(|n| Item::new(n, ItemResult::Pending))
+                .collect(),
+            only: None,
+        })
+    }
+
+    pub fn results(&self) -> impl ExactSizeIterator<Item = (&str, ItemResult)> {
+        self.items
+            .iter()
+            .map(|item| (item.name.as_str(), item.result()))
+    }
+
+    /// Keep a failed retry selected so its error appears beside the right name.
+    pub fn retry_selection(&self) -> Option<usize> {
+        self.only
+            .filter(|&i| self.items[i].result() != ItemResult::Saved)
+            .or_else(|| self.results().position(|(_, s)| s == ItemResult::Failed))
+            .or_else(|| self.results().position(|(_, s)| s != ItemResult::Saved))
+    }
+
+    /// Wrap only among items without a confirmed save.
+    pub fn next_retry(&self, index: usize, forward: bool) -> Option<usize> {
+        let n = self.items.len();
+        (1..n)
+            .map(|step| (index + if forward { step } else { n - step }) % n)
+            .find(|&i| self.items[i].result() != ItemResult::Saved)
+    }
+
+    /// Retain the original item number and collision-free name on a single retry.
+    pub fn retry(&self, index: usize) -> Option<Self> {
+        let item = self.items.get(index)?;
+        let previous = *item.frozen.get()?;
+        if previous == ItemResult::Saved {
+            return None;
+        }
+        let mut next = self.clone();
+        next.items[index] = Item::new(item.name.clone(), previous);
+        next.only = Some(index);
+        Some(next)
+    }
+
+    pub fn indices(&self) -> std::ops::Range<usize> {
+        self.only.map_or(0..self.items.len(), |i| i..i + 1)
+    }
+
+    pub fn file(&self, index: usize, file: std::fs::File, size: u64) -> Option<BatchFile> {
+        if !self.indices().contains(&index) {
+            return None;
+        }
+        let item = self.items.get(index)?;
+        if item.frozen.get().is_some() || item.result() == ItemResult::Saved {
+            return None;
+        }
+        Some(BatchFile {
+            index,
+            item: item.clone(),
+            file,
+            size,
+        })
+    }
+
+    /// A source rejected during preparation never enters the upload lane.
+    pub fn reject(&self, index: usize) {
+        let _ = self.items[index].started.set(0);
+    }
+
+    /// Before a request is queued, only reject() marks an item as started.
+    pub fn rejected_source(&self) -> Option<usize> {
+        self.indices()
+            .find(|&i| self.items[i].started.get().is_some())
+    }
+
+    /// Seal pending reports before the UI publishes a terminal snapshot.
+    pub fn cancel(&self) {
+        for i in self.indices() {
+            let item = &self.items[i];
+            item.receipt.cancel();
+            let _ = item.frozen.set(item.result());
+        }
+    }
+
+    pub fn current(&self) -> Option<(usize, u64, bool)> {
+        self.indices().rev().find_map(|i| {
+            let item = &self.items[i];
+            if matches!(
+                item.receipt.result(),
+                Some(SaveResult::Saved | SaveResult::Failed)
+            ) {
+                return None;
+            }
+            item.started
+                .get()
+                .map(|&size| (i, size, item.receipt.sent()))
+        })
+    }
+}
+
+pub struct BatchFile {
+    index: usize,
+    item: Item,
+    file: std::fs::File,
+    size: u64,
+}
+
+impl BatchFile {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+struct Entry {
+    file: BatchFile,
+    download: IncomingStream,
+    path: String,
+    endpoint: Endpoint,
+}
+
+/// The shortcut receives just the manifest capability. It never has to pass
+/// 128 names or file URLs through the launch URI.
+pub(crate) struct Session {
+    listener: IncomingStream,
+    path: String,
+    pub(crate) uri: String,
+    json: Vec<u8>,
+    entries: Vec<Entry>,
+}
+
+impl Session {
+    pub(crate) async fn reserve(
+        adapter: &AdapterHandle,
+        files: Vec<BatchFile>,
+    ) -> Result<Self, Error> {
+        let IpAddr::V6(host) = adapter.host_ip() else {
+            return Err(Error::Disconnected);
+        };
+        if !host.is_unique_local() {
+            return Err(Error::Disconnected);
+        }
+        if !(1..=128).contains(&files.len()) {
+            return Err(Error::InvalidRequest);
+        }
+        let listener = adapter
+            .listen_once()
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        let path = format!("/{}", uuid::Uuid::new_v4().simple());
+        let uri = format!(
+            "shortcuts://run-shortcut?name={}&input=text&text={}",
+            escape("CopiaGo逐个保存"),
+            escape(&format!("http://[{host}]:{}{path}", listener.port()))
+        );
+        let mut entries = Vec::new();
+        let mut items = Vec::new();
+        for file in files {
+            let download = adapter
+                .listen_once()
+                .await
+                .map_err(|_| Error::Disconnected)?;
+            let path = format!("/{}", uuid::Uuid::new_v4().simple());
+            let bytes = crate::download::response_bytes(&file.item.name, file.size)?;
+            let endpoint = Endpoint::reserve(adapter, file.item.receipt.clone(), &download, bytes)
+                .await
+                .map_err(|_| Error::Disconnected)?;
+            items.push(serde_json::json!({
+                "id": file.index + 1, "name": file.item.name, "size": file.size,
+                "download": format!("http://[{host}]:{}{path}", download.port()),
+                "receipt": endpoint.url(host)
+            }));
+            entries.push(Entry {
+                file,
+                download,
+                path,
+                endpoint,
+            });
+        }
+        let json = serde_json::json!({"items": items}).to_string().into_bytes();
+        Ok(Self {
+            listener,
+            path,
+            uri,
+            json,
+            entries,
+        })
+    }
+
+    pub(crate) async fn run(
+        self,
+        id: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+    ) -> Result<(), Error> {
+        let start = Instant::now();
+        let count = self.entries.len();
+        let (mut stream, mut acks) = timeout(PERMISSION, self.listener.accept())
+            .await
+            .map_err(|_| Error::AuthorizationTimeout)?
+            .map_err(|_| Error::Disconnected)?;
+        timeout(
+            Duration::from_secs(8),
+            validate_request(&mut stream, &self.path),
+        )
+        .await
+        .map_err(|_| Error::InvalidRequest)??;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            self.json.len()
+        );
+        write_block(&mut stream, header.as_bytes(), None).await?;
+        write_block(&mut stream, &self.json, None).await?;
+        let sent = (header.len() + self.json.len()) as u64;
+        timeout(Duration::from_secs(30), acks.wait_for(|n| *n >= sent))
+            .await
+            .map_err(|_| Error::Stalled)?
+            .map_err(|_| Error::Disconnected)?;
+        drop(stream);
+        event(format_args!(
+            "event=file_batch id={id} stage=manifest count={count} duration_ms={}",
+            start.elapsed().as_millis()
+        ));
+        for Entry {
+            file,
+            download,
+            path,
+            endpoint,
+        } in self.entries
+        {
+            let BatchFile {
+                index,
+                item,
+                file,
+                size,
+            } = file;
+            if item.frozen.get().is_some() {
+                return Err(Error::Cancelled);
+            }
+            let item_start = Instant::now();
+            let mut report = |mut update: UploadProgress| {
+                update.item = Some(index);
+                progress(update);
+            };
+            let mut transfer = Transfer::new(id, size, &mut report);
+            transfer.receipt = Some(item.receipt.clone());
+            transfer.step = "await_download";
+            let result = endpoint
+                .run(async {
+                    let (mut stream, acks) = timeout(PERMISSION, download.accept())
+                        .await
+                        .map_err(|_| Error::AuthorizationTimeout)?
+                        .map_err(|_| Error::Disconnected)?;
+                    if item.frozen.get().is_some() {
+                        return Err(Error::Cancelled);
+                    }
+                    item.started.set(size).map_err(|_| Error::InvalidRequest)?;
+                    item.receipt.started();
+                    transfer.notify_item_change(0);
+                    let mut source = tokio::fs::File::from_std(file);
+                    if source.metadata().await.map_err(|_| Error::Read)?.len() != size {
+                        return Err(Error::Read);
+                    }
+                    if item.frozen.get().is_some() {
+                        return Err(Error::Cancelled);
+                    }
+                    transfer
+                        .serve(&mut stream, &path, &mut source, &item.name, acks)
+                        .await?;
+                    transfer.step = "await_receipt";
+                    Ok(())
+                })
+                .await;
+            transfer.outcome = Some(result);
+            if result.is_ok() {
+                transfer.notify_item_change(size);
+            }
+            event(format_args!(
+                "event=file_batch id={id} stage=item item={} count={count} duration_ms={} result={result:?} save={:?}",
+                index + 1,
+                item_start.elapsed().as_millis(),
+                item.result()
+            ));
+            result?;
+            // Do not continue a script whose receipt exchange failed. Explicit
+            // failed reports, like saved reports, do allow the next download.
+            if item.result() == ItemResult::Unconfirmed || !item.receipt.response_confirmed() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

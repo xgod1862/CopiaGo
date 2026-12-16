@@ -1,0 +1,401 @@
+//! A send outlives the selection and can run without any clipboard history.
+//! Platform handles live only in the active phase, never in a retry.
+use std::collections::HashSet;
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Manual,
+    Zip,
+    Shortcut,
+}
+
+impl Mode {
+    pub fn new(shortcut: bool, zip_single: bool) -> Self {
+        if shortcut {
+            Self::Shortcut
+        } else if zip_single {
+            Self::Zip
+        } else {
+            Self::Manual
+        }
+    }
+}
+
+/// File identity and version observed on a validated handle. Never persisted or logged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SourceStamp {
+    pub volume: u32,
+    pub index: u64,
+    pub created: u64,
+    pub modified: u64,
+    pub size: u64,
+}
+
+#[derive(Clone)]
+pub struct Request<R> {
+    pub row: Option<R>,
+    pub paths: Arc<[PathBuf]>,
+    pub mode: Mode,
+    sources: Arc<OnceLock<Vec<SourceStamp>>>,
+}
+
+impl<R> Request<R> {
+    pub fn new(row: Option<R>, paths: Vec<PathBuf>, mode: Mode) -> Self {
+        Self {
+            row,
+            paths: paths.into(),
+            mode,
+            sources: Arc::default(),
+        }
+    }
+
+    /// A direct paste can fit while its Stored ZIP exceeds the clipboard limit.
+    pub fn zip_fits(&self, limit: u64) -> bool {
+        let Some([source]) = self.sources.get().map(Vec::as_slice) else {
+            return false;
+        };
+        self.paths[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| source.size <= limit.saturating_sub(22 + zip_entry_overhead(name)))
+    }
+
+    /// An individual retry may only reopen the item pinned at that index.
+    pub fn verify_batch(&self, indices: std::ops::Range<usize>, stamps: Vec<SourceStamp>) -> bool {
+        if let Some(expected) = self.sources.get() {
+            expected.get(indices) == Some(stamps.as_slice())
+        } else {
+            indices == (0..self.paths.len()) && self.verify_sources(stamps)
+        }
+    }
+
+    /// First preparation pins the ordered selection. A retry must reopen those
+    /// same files, even if a different file now occupies one of the paths.
+    pub fn verify_sources(&self, stamps: Vec<SourceStamp>) -> bool {
+        if stamps.len() != self.paths.len() {
+            return false;
+        }
+        match self.sources.set(stamps) {
+            Ok(()) => true,
+            Err(stamps) => self.sources.get() == Some(&stamps),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    Same,
+    Item(usize),
+    Zip,
+}
+
+#[derive(Default)]
+pub enum Task<R, P, M> {
+    #[default]
+    Idle,
+    Active {
+        id: u64,
+        request: Request<R>,
+        phase: P,
+    },
+    Finished {
+        id: u64,
+        row: Option<R>,
+        retry: Option<(Retry, Request<R>)>,
+        notice: M,
+    },
+}
+
+impl<R: Copy + Eq, P, M> Task<R, P, M> {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    /// Keep an irrevocable write observable, but drop all retry data.
+    pub fn detach_source(&mut self) {
+        if let Self::Active { request, .. } = self {
+            *request = Request::new(None, Vec::new(), request.mode);
+        }
+    }
+
+    pub fn belongs_to_history(&self, deleted: Option<R>) -> bool {
+        let row = match self {
+            Self::Active { request, .. } => request.row,
+            Self::Finished { row, .. } => *row,
+            Self::Idle => None,
+        };
+        row.is_some() && (deleted.is_none() || row == deleted)
+    }
+
+    /// Invalidate both active work and completed retries when the user changes
+    /// delivery mode, forgets a device, or removes the originating history.
+    pub fn retire(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    /// A late result must not clear a newer task or restore a dismissed retry.
+    pub fn finish(&mut self, id: u64, retry: Option<Retry>, notice: M) -> bool {
+        if !matches!(self, Self::Active { id: active, .. } if *active == id) {
+            return false;
+        }
+        let Self::Active { request, .. } = self.retire() else {
+            unreachable!()
+        };
+        // A disconnect can interrupt the very first pass before all files opened.
+        let retry = retry.filter(|_| request.sources.get().is_some());
+        *self = Self::Finished {
+            id,
+            row: request.row,
+            retry: retry.map(|how| (how, request)),
+            notice,
+        };
+        true
+    }
+
+    /// Retry reopens the original paths through the same preparation pipeline.
+    pub fn retry(&self, id: u64) -> Option<Request<R>> {
+        let Self::Finished {
+            id: previous,
+            retry: Some((how, request)),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if *previous != id {
+            return None;
+        }
+        let mut request = request.clone();
+        if *how == Retry::Zip {
+            request.mode = Mode::Zip;
+        }
+        Some(request)
+    }
+
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        if matches!(self, Self::Finished { id: previous, .. } if *previous == id) {
+            *self = Self::Idle;
+            return true;
+        }
+        false
+    }
+}
+
+/// Only explicit tray multi-selections can opt in. Allocate names once so
+/// selecting a single item later never changes its original collision suffix.
+pub fn batch_names(
+    paths: &[PathBuf],
+    mode: Mode,
+    tray: bool,
+    enabled: bool,
+) -> Option<Vec<String>> {
+    if !enabled || !tray || mode != Mode::Shortcut || !(2..=128).contains(&paths.len()) {
+        return None;
+    }
+    let mut names = HashSet::new();
+    paths
+        .iter()
+        .map(|p| Some(unique_name(p.file_name()?.to_str()?, &mut names)))
+        .collect()
+}
+
+/// Local and central headers of a Stored entry with the UTF-8 name in both.
+pub fn zip_entry_overhead(name: &str) -> u64 {
+    30 + 46 + 2 * name.len() as u64
+}
+
+pub fn unique_name(name: &str, names: &mut HashSet<String>) -> String {
+    let mut unique = name.to_owned();
+    let mut n = 2;
+    while !names.insert(unique.to_lowercase()) {
+        unique = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{name} ({n})"),
+        };
+        n += 1;
+    }
+    unique
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    type SendTask = Task<u64, Arc<()>, &'static str>;
+
+    const SAMPLE: SourceStamp = SourceStamp {
+        volume: 1,
+        index: 2,
+        created: 3,
+        modified: 4,
+        size: 5,
+    };
+
+    #[test]
+    fn individual_retry_cannot_send_a_replacement_or_unchecked_source() {
+        let request = Request::new(None::<u64>, vec!["a".into(), "b".into()], Mode::Shortcut);
+        let other = SourceStamp {
+            index: SAMPLE.index + 1,
+            ..SAMPLE
+        };
+        assert!(!request.verify_batch(1..2, vec![other]));
+        assert!(request.verify_batch(0..2, vec![SAMPLE, other]));
+        assert!(!request.verify_batch(1..2, vec![SAMPLE]));
+        assert!(request.verify_batch(1..2, vec![other]));
+    }
+
+    #[test]
+    fn manual_retry_includes_both_utf8_names_and_zip_trailer() {
+        for name in ["a.pdf", "文档.pdf"] {
+            let limit = 32 << 20;
+            let max_size = limit - 98 - 2 * name.len() as u64;
+            for size in [max_size - 1, max_size, max_size + 1, limit] {
+                let request = Request::new(None::<u64>, vec![name.into()], Mode::Manual);
+                assert!(request.verify_sources(vec![SourceStamp { size, ..SAMPLE }]));
+                assert_eq!(request.zip_fits(limit), size <= max_size);
+            }
+        }
+    }
+
+    #[test]
+    fn irrevocable_writes_keep_the_result_without_reviving_a_retry() {
+        for mode in [Mode::Manual, Mode::Shortcut] {
+            let mut task = active(7, Some(3), mode);
+            task.detach_source();
+            assert!(!task.belongs_to_history(None));
+            assert!(task.finish(7, Some(Retry::Same), "result"));
+            assert!(task.retry(7).is_none());
+        }
+    }
+
+    fn active(id: u64, row: Option<u64>, mode: Mode) -> SendTask {
+        let request = Request::new(row, vec!["sample.pdf".into()], mode);
+        assert!(request.verify_sources(vec![SAMPLE]));
+        Task::Active {
+            id,
+            phase: Arc::new(()),
+            request,
+        }
+    }
+
+    #[test]
+    fn a_disconnect_before_opening_all_sources_does_not_enable_unsound_retry() {
+        let mut task = SendTask::Active {
+            id: 1,
+            request: Request::new(None, vec!["a.pdf".into(), "b.pdf".into()], Mode::Manual),
+            phase: Arc::new(()),
+        };
+        assert!(task.finish(1, Some(Retry::Same), "disconnected"));
+        assert!(task.retry(1).is_none());
+    }
+
+    #[test]
+    fn direct_retry_is_manual_zip_with_or_without_history() {
+        for row in [None, Some(42)] {
+            let mut task = active(1, row, Mode::new(false, false));
+            assert!(task.busy());
+            assert_eq!(task.belongs_to_history(None), row.is_some());
+            assert!(!task.belongs_to_history(Some(43)));
+            let Task::Active { phase, .. } = &task else {
+                unreachable!()
+            };
+            let handle = Arc::downgrade(phase);
+            assert!(task.finish(1, Some(Retry::Zip), "paste"));
+            assert!(handle.upgrade().is_none());
+            assert_eq!(task.belongs_to_history(Some(42)), row.is_some());
+            let request = task.retry(1).unwrap();
+            assert_eq!(request.mode, Mode::new(false, true));
+            assert_eq!(request.row, row);
+            assert!(!request.verify_sources(vec![SourceStamp {
+                index: 99,
+                ..SAMPLE
+            }]));
+            assert!(!request.verify_sources(vec![SourceStamp {
+                modified: 10,
+                ..SAMPLE
+            }]));
+            assert!(request.verify_sources(vec![SAMPLE]));
+            assert_eq!(&*request.paths, &[PathBuf::from("sample.pdf")]);
+            let paths = Arc::downgrade(&request.paths);
+            drop(request);
+            assert!(!task.dismiss(2));
+            assert!(task.dismiss(1));
+            assert!(paths.upgrade().is_none());
+            assert!(task.retry(1).is_none());
+            assert!(!task.finish(1, Some(Retry::Same), "late"));
+        }
+    }
+
+    #[test]
+    fn retiring_on_cancel_or_mode_change_forgets_both_paths_and_progress() {
+        for finished in [false, true] {
+            let mut task = active(3, None, Mode::Manual);
+            let Task::Active { request, phase, .. } = &task else {
+                unreachable!()
+            };
+            let paths = Arc::downgrade(&request.paths);
+            let handle = Arc::downgrade(phase);
+            if finished {
+                assert!(task.finish(3, Some(Retry::Zip), "paste"));
+            }
+            drop(task.retire());
+            assert!(paths.upgrade().is_none());
+            assert!(handle.upgrade().is_none());
+            assert!(!task.busy());
+            assert!(task.retry(3).is_none());
+            assert!(!task.finish(3, Some(Retry::Same), "late"));
+        }
+    }
+
+    #[test]
+    fn replacement_and_terminal_results_release_paths_and_reject_stale_actions() {
+        let mut task = active(1, None, Mode::new(true, true));
+        assert!(task.finish(1, Some(Retry::Same), "disconnected"));
+        assert!(matches!(
+            task,
+            Task::Finished {
+                notice: "disconnected",
+                ..
+            }
+        ));
+        let request = task.retry(1).unwrap();
+        assert_eq!(request.mode, Mode::Shortcut);
+        let paths = Arc::downgrade(&request.paths);
+        drop(request);
+        task = active(2, Some(7), Mode::Zip);
+        assert!(paths.upgrade().is_none());
+        assert!(!task.finish(1, None, "late"));
+        assert!(task.busy());
+        let Task::Active { request, .. } = &task else {
+            unreachable!()
+        };
+        let paths = Arc::downgrade(&request.paths);
+        assert!(task.finish(2, None, "reselect"));
+        assert!(paths.upgrade().is_none());
+        assert!(task.retry(2).is_none());
+        assert!(!task.dismiss(1));
+    }
+
+    #[test]
+    fn only_opted_in_tray_multiselect_gets_stable_unique_names() {
+        let paths = ["a/样本.pdf", "b/样本.PDF", "c/样本 (2).pdf"].map(PathBuf::from);
+        assert_eq!(
+            batch_names(&paths, Mode::Shortcut, true, true).unwrap(),
+            ["样本.pdf", "样本 (2).PDF", "样本 (2) (2).pdf"]
+        );
+        assert!(batch_names(&paths, Mode::Manual, true, true).is_none());
+        assert!(batch_names(&paths, Mode::Zip, true, true).is_none());
+        assert!(batch_names(&paths, Mode::Shortcut, false, true).is_none());
+        assert!(batch_names(&paths, Mode::Shortcut, true, false).is_none());
+        assert!(batch_names(&paths[..1], Mode::Shortcut, true, true).is_none());
+        assert!(batch_names(&vec![paths[0].clone(); 129], Mode::Shortcut, true, true).is_none());
+        let mut task = active(4, None, Mode::Shortcut);
+        assert!(task.finish(4, Some(Retry::Item(0)), "partial"));
+        let paths = Arc::downgrade(&task.retry(4).unwrap().paths);
+        assert!(task.dismiss(4));
+        assert!(paths.upgrade().is_none());
+    }
+}

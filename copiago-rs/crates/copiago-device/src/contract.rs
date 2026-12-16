@@ -4,7 +4,7 @@ use copiago_core::ddi::{DdiStage, Progress};
 use copiago_core::files::ReceivedFile;
 use copiago_core::i18n::Message;
 
-use crate::{FileTransferError, PasteboardError};
+use crate::{FileTransferError, PasteboardError, UploadError, UploadProgress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnState {
@@ -24,11 +24,14 @@ pub enum ConnState {
 pub enum DeviceEvent {
     Status(ConnState, Message),
     DeviceInfo(DeviceInfo),
+    /// Revoke any retry belonging to the previously paired phone.
+    FileTargetChanged(u64),
     Clip {
         clip: Clip,
         while_disconnected: bool,
     },
     UploadProgress(u64, UploadProgress),
+    /// Transport result. A requested save has its own per-upload SaveReceipt.
     UploadResult(u64, Result<(), UploadError>),
     FileOffer(FileOffer),
     FileProgress(u64, FileProgress),
@@ -50,6 +53,8 @@ pub enum DeviceEvent {
     /// stays up; the content syncs once it is copied again on the phone. Sent once
     /// until the pasteboard is readable again.
     RemoteClipboard,
+    /// The file has left the queue and can no longer be cancelled.
+    FileWriteStarted(u64),
     PushResult(Option<u64>, Result<(), PasteboardError>),
     ForgetResult(bool),
     /// The tunnel opened but RSD did not advertise the pasteboard service.
@@ -83,29 +88,20 @@ pub enum DeviceCommand {
     Shutdown,
 }
 
-/// One local handle, never a path to be reopened by the device worker.
+/// Only prevalidated handles cross the device queue, never local paths.
+pub enum UploadSource {
+    Single {
+        file: std::fs::File,
+        name: String,
+        size: u64,
+        receipt: Option<crate::SaveReceipt>,
+    },
+    Batch(Vec<crate::BatchFile>),
+}
+
 /// Dropping the host's sender cancels the queued or active request.
 pub struct Upload {
-    pub file: std::fs::File,
-    pub name: String,
-    pub size: u64,
+    pub target_epoch: u64,
+    pub source: UploadSource,
     pub cancel: tokio::sync::oneshot::Receiver<()>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UploadProgress {
-    pub acknowledged: u64,
-    pub bytes_per_second: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadError {
-    Busy,
-    Disconnected,
-    Cancelled,
-    Shortcut,
-    AuthorizationTimeout,
-    InvalidRequest,
-    Read,
-    Stalled,
 }

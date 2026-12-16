@@ -145,6 +145,7 @@ impl PasteboardBackend for FakeBackend {
         progress: &mut dyn FnMut(crate::UploadProgress),
     ) -> Result<(), crate::UploadError> {
         progress(crate::UploadProgress {
+            item: None,
             acknowledged: 0,
             bytes_per_second: 0,
         });

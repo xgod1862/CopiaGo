@@ -8,13 +8,17 @@ mod contract;
 mod device_info;
 #[cfg(windows)]
 pub mod discovery;
+#[cfg(any(windows, test))]
+mod download;
 #[cfg(windows)]
 pub mod file_bench;
 #[cfg(windows)]
 mod pasteboard;
-#[cfg(test)]
+#[cfg(any(windows, test))]
 #[path = "pasteboard/rsd/receipt.rs"]
 mod receipt;
+#[cfg(windows)]
+pub use receipt::{SaveReceipt, SaveResult};
 #[cfg(windows)]
 mod tcp_diag;
 #[cfg(windows)]
@@ -30,9 +34,9 @@ pub use connection::{
     WIFI_UNREACHABLE, run_device,
 };
 #[cfg(windows)]
-pub use contract::{
-    ConnState, DeviceCommand, DeviceEvent, FileProgress, Upload, UploadError, UploadProgress,
-};
+pub use contract::{ConnState, DeviceCommand, DeviceEvent, FileProgress, Upload};
+#[cfg(any(windows, test))]
+pub use download::{UploadError, UploadProgress};
 #[cfg(windows)]
 pub use pasteboard::{FileTransferError, PasteboardError};
 #[cfg(windows)]

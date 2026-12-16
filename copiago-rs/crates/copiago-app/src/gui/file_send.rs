@@ -327,9 +327,13 @@ impl Host<'_> {
             }) => {
                 let (cancel, rx) = oneshot::channel();
                 let upload = Upload {
-                    file,
-                    name,
-                    size,
+                    target_epoch: 0,
+                    source: copiago_device::UploadSource::Single {
+                        file,
+                        name,
+                        size,
+                        receipt: None,
+                    },
                     cancel: rx,
                 };
                 match self

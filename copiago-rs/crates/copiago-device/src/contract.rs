@@ -83,11 +83,22 @@ pub enum DeviceCommand {
     Shutdown,
 }
 
-/// One local handle, never a path to be reopened by the device worker.
+/// Only prevalidated handles cross the device queue, never local paths.
+pub enum UploadSource {
+    Single {
+        file: std::fs::File,
+        name: String,
+        size: u64,
+        receipt: Option<crate::SaveReceipt>,
+    },
+    Batch(Vec<crate::BatchFile>),
+    /// Versioned one-to-many transfer to the shared CopiaGo shortcut.
+    Manifest(Vec<crate::BatchFile>),
+}
+
 /// Dropping the host's sender cancels the queued or active request.
 pub struct Upload {
-    pub file: std::fs::File,
-    pub name: String,
-    pub size: u64,
+    pub target_epoch: u64,
+    pub source: UploadSource,
     pub cancel: tokio::sync::oneshot::Receiver<()>,
 }

@@ -87,7 +87,6 @@ impl SaveReceipt {
         Self::configured(enabled("COPIAGO_RECEIPT"), enabled("COPIAGO_X_CALLBACK"))
     }
 
-    #[cfg(test)]
     pub(crate) fn new(probe: bool) -> Self {
         Self::configured(true, probe)
     }
@@ -263,6 +262,10 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    pub(crate) fn download_threshold(&self) -> AckThreshold {
+        self.required.clone()
+    }
+
     /// Bind each report to the complete HTTP response, including its headers.
     pub(crate) async fn reserve(
         adapter: &AdapterHandle,
@@ -311,7 +314,6 @@ impl Endpoint {
 
     /// Own both futures, so cancellation and session teardown also close the
     /// listener. Never consume a pre-download request as evidence of a save.
-    #[cfg(test)]
     pub(crate) async fn run<E>(
         self,
         download: impl Future<Output = Result<(), E>>,

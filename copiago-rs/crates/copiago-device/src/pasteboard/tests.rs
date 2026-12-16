@@ -757,9 +757,13 @@ async fn an_upload_can_be_cancelled_while_text_pushes_continue() {
     let (cancel, token) = tokio::sync::oneshot::channel();
     let mut cancel = Some(cancel);
     let file = crate::Upload {
-        file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
-        name: "sample".into(),
-        size: 123,
+        target_epoch: 0,
+        source: crate::UploadSource::Single {
+            file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+            name: "sample".into(),
+            size: 123,
+            receipt: None,
+        },
         cancel: token,
     };
     let mut started = false;

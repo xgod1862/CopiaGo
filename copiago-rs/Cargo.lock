@@ -234,6 +234,7 @@ dependencies = [
  "copiago-device",
  "copiago-ui",
  "copiago-win",
+ "sha2",
  "tokio",
  "windows",
  "windows-numerics",

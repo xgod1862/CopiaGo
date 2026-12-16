@@ -420,3 +420,13 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 下载请求无效，请重新发送文件	Invalid download request. Send the file again.
 文件发送中断，请在 iPhone 连接后重新发送	Transfer interrupted. Reconnect your iPhone and send again.
 文件发送超时，请检查连接后重新发送	Transfer timed out. Check the connection and send again.
+快捷指令不支持此文件名，请重命名后重新选择	Unsupported shortcut filename. Rename the file and select it again.
+发送文件	Send files
+找不到原文件，请重新选择文件	Original file not found. Select the files again.
+无法读取文件，请重新选择文件	Could not read the file. Select the files again.
+请先把云端文件下载到电脑，再选择发送	Download the cloud file to your PC, then select it again.
+请先将文件另存到本机，再选择发送	Save the file locally on this PC, then select it again.
+文件已更改，请重新选择文件	File changed. Select the files again.
+打包失败，请重新选择文件	Could not create the ZIP. Select the files again.
+无法准备文件，请重试	Could not prepare the files. Try again.
+失败	Failed

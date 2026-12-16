@@ -29,6 +29,10 @@ impl FileSender {
                 None,
             ));
         };
+        // An empty body reports zero bytes while the response header awaits its ACK.
+        if task.size == 0 {
+            return Some((task.id, message!("正在发送到 iPhone…"), None));
+        }
         let n = progress.acknowledged.min(task.size);
         let percent = (u128::from(n) * 100 / u128::from(task.size)) as u8;
         let detail = message!(

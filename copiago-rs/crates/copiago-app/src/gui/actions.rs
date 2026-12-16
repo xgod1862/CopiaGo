@@ -36,6 +36,7 @@ impl Host<'_> {
 
     fn history_action(&mut self, action: HistoryAction, now: Instant) {
         match action {
+            HistoryAction::ChooseFiles => self.choose_files(),
             HistoryAction::SelectItem(id, forward) => self.select_batch_item(id, forward),
             HistoryAction::RetryItem(id, i) => self.retry_batch_item(id, i),
             HistoryAction::RetryFile(id) => self.retry_file(id),
@@ -232,9 +233,16 @@ impl Host<'_> {
             self.settings.settings().clone(),
             self.clipboard.sequence_number(),
         );
+        // The manual ZIP preference applies to the next selection only.
+        // Never abort an automatic save or discard its receipt when it changes.
+        if matches!(change, SettingsChange::ZipSingleFile(_))
+            && !self.settings.settings().file_shortcut
+        {
+            self.sender.invalidate_picker();
+        }
         if matches!(change, SettingsChange::FileShortcut(_)) {
             self.history_page.clear_file_hint();
-
+            self.sender.invalidate_picker();
             if !self.stop_receipt_wait() {
                 let cancelled = self.sender.cancel_before_write();
                 if self.sender.upload_status().is_some() {
@@ -318,7 +326,7 @@ impl Host<'_> {
 
     fn begin_forget(&mut self) {
         self.history_page.clear_file_hint();
-
+        self.sender.invalidate_picker();
         if !self.stop_receipt_wait()
             && let Some(row) = self.sender.cancel("forget")
         {

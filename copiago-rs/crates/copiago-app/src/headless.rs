@@ -91,6 +91,7 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
         worker: &worker,
         file_answers,
         pending_offer: PendingOffer::default(),
+        target_epoch: 0,
         downloads: HashMap::new(),
         log,
     };
@@ -109,6 +110,7 @@ struct Host<'a> {
     worker: &'a DeviceWorker,
     file_answers: Option<mpsc::Receiver<Answer>>,
     pending_offer: PendingOffer,
+    target_epoch: u64,
     /// Windows clipboard sequence when each requested download began.
     downloads: HashMap<u64, u32>,
     log: &'a Log,
@@ -209,6 +211,7 @@ impl Host<'_> {
     }
 
     fn on_device_event(&mut self, event: DeviceEvent) {
+        self.sync.observe_device_event(&event);
         match event {
             DeviceEvent::Status(ConnState::Connected { wireless }, _) => {
                 self.sync.connected(true);
@@ -228,6 +231,12 @@ impl Host<'_> {
                 self.pending_offer.clear();
                 self.on_phone_clipboard(clip, while_disconnected);
             }
+            DeviceEvent::FileWriteStarted(_) => {}
+            DeviceEvent::FileTargetChanged(epoch) => {
+                self.target_epoch = epoch;
+                self.pending_offer.clear();
+                self.downloads.clear();
+            }
             DeviceEvent::PushResult(_, Ok(())) => self.log.event("push_complete", format_args!("")),
             DeviceEvent::PushResult(_, Err(error)) => {
                 if error == PasteboardError::PushBusy {
@@ -246,6 +255,7 @@ impl Host<'_> {
                 ),
             ),
             DeviceEvent::FileResult(id, result) => self.on_file_result(id, result),
+            DeviceEvent::ClipboardCleared => self.pending_offer.clear(),
             DeviceEvent::Unsupported { .. } => {
                 self.pending_offer.clear();
                 self.log.event("unsupported", format_args!(""));
@@ -337,7 +347,7 @@ impl Host<'_> {
         match self
             .worker
             .commands
-            .try_send(DeviceCommand::FetchOffer(offer, id))
+            .try_send(DeviceCommand::FetchOffer(offer, id, self.target_epoch))
         {
             Ok(()) => {
                 self.downloads.insert(id, self.clipboard.sequence_number());
@@ -356,7 +366,9 @@ impl Host<'_> {
     }
 
     fn on_file_result(&mut self, id: u64, result: Result<ReceivedFile, FileTransferError>) {
-        let started = self.downloads.remove(&id).unwrap_or(0);
+        let Some(started) = self.downloads.remove(&id) else {
+            return;
+        };
         match result {
             // Headless keeps no history, so the superseded file is discarded.
             Ok(file) if superseded(started, self.clipboard.sequence_number()) => self

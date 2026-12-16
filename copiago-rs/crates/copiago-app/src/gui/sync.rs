@@ -792,7 +792,11 @@ impl Host<'_> {
         if self
             .worker
             .commands
-            .try_send(DeviceCommand::FetchOffer(offer, id))
+            .try_send(DeviceCommand::FetchOffer(
+                offer,
+                id,
+                self.sender.target_epoch,
+            ))
             .is_err()
         {
             let notice = message!("iPhone 未连接，无法同步文件");
@@ -1093,12 +1097,16 @@ fn push_error(error: PasteboardError, kind: SyncKind) -> Message {
             kind = kind_name(kind)
         ),
         PasteboardError::PushBusy => message!("待发送的内容过多，已暂停发送。请稍后再试"),
+        PasteboardError::FileCancelled => message!("已取消发送"),
         PasteboardError::FileSuperseded => message!("手机剪贴板已变化，请重新发送"),
         PasteboardError::FileVerificationFailed => {
             message!("无法核对 iPhone 剪贴板里的文件，请重新发送")
         }
         PasteboardError::ShortcutRejected | PasteboardError::ShortcutUnavailable => {
             message!("无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令")
+        }
+        PasteboardError::ShortcutUnconfirmed => {
+            message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本")
         }
         PasteboardError::UnsupportedPush => {
             message!("暂不支持发送这种内容")

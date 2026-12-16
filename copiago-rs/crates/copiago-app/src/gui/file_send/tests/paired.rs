@@ -73,9 +73,14 @@ fn merged_shortcut_on_device() {
                     match prepare_payload(&[samples.join(name)], true, true, id, |_, _| Ok(()))
                         .unwrap()
                     {
-                        Payload::Inline(bytes, delivery) => {
-                            DeviceCommand::Push(Clip::OutboundFile { bytes, delivery }, Some(id))
-                        }
+                        Payload::Inline(bytes, delivery) => DeviceCommand::Push(
+                            Clip::OutboundFile {
+                                bytes,
+                                delivery,
+                                write: Default::default(),
+                            },
+                            Some(id),
+                        ),
                         Payload::Stream {
                             file, name, size, ..
                         } => DeviceCommand::Upload(

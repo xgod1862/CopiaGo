@@ -200,7 +200,7 @@ impl Backend for NativeDevice<'_> {
                     follow_saved_language: self.options.follow_saved_language,
                 },
                 clipboard,
-                async || Some(commands.recv().await),
+                async |upload_only| Some(commands.recv(upload_only).await),
                 emit,
             )
             .await

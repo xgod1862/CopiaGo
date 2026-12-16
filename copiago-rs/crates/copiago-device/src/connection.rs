@@ -531,6 +531,7 @@ enum Interrupted {
 
 #[derive(Default)]
 struct DeviceState {
+    target_epoch: u64,
     serial: Option<String>,
     clipboard: PasteboardState,
     first_setup: bool,
@@ -541,16 +542,23 @@ struct DeviceState {
 }
 
 impl DeviceState {
-    fn select(&mut self, device: &PairedDevice) {
+    /// Keep retry ownership across USB/Wi-Fi transitions, never across phones.
+    fn select(&mut self, device: &PairedDevice) -> bool {
+        let changed = self.serial.as_ref().is_some_and(|s| s != &device.serial);
+        if changed {
+            self.target_epoch += 1;
+        }
         if self.serial.as_deref() != Some(&device.serial) {
             self.serial = Some(device.serial.clone());
             self.clipboard = PasteboardState::default();
             self.misses = 0;
         }
+        changed
     }
 
     fn forget(&mut self) {
         *self = Self {
+            target_epoch: self.target_epoch + u64::from(self.serial.is_some()),
             first_setup: true,
             ..Self::default()
         };
@@ -572,6 +580,9 @@ async fn run(
                 let success = backend.forget().is_ok();
                 if success {
                     state.forget();
+                    if emit(DeviceEvent::FileTargetChanged(state.target_epoch)).is_break() {
+                        return;
+                    }
                 }
                 if emit(DeviceEvent::ForgetResult(success)).is_break() {
                     return;
@@ -611,7 +622,9 @@ async fn connect_or_wait(
     let mut retry_delay = RETRY_DELAY;
     let wait = match pairing {
         Ok(device) => {
-            state.select(&device);
+            if state.select(&device) {
+                emit_event(emit, DeviceEvent::FileTargetChanged(state.target_epoch))?;
+            }
             let attempt_start = tokio::time::Instant::now();
             let error = connect_cycle(backend, inputs, emit, state, &device).await?;
             // After a failed TCP dial the scan keeps collecting late addresses.
@@ -648,7 +661,12 @@ async fn connect_or_wait(
             error.wait(state.first_setup || needs_intervention)
         }
         Err(WifiProbeError::NoPairingRecord) => {
-            state.forget();
+            if state.serial.is_some() {
+                state.forget();
+                emit_event(emit, DeviceEvent::FileTargetChanged(state.target_epoch))?;
+            } else {
+                state.forget();
+            }
             return setup(backend, inputs, emit).await;
         }
         Err(WifiProbeError::MultiplePairingRecords) => Wait {
@@ -878,6 +896,7 @@ async fn attempt(
     emit_event(emit, DeviceEvent::Status(ConnState::Connecting, connecting))?;
     let network_intact = || backend.network_path_intact(transport);
     let active = ActiveSession {
+        target_epoch: state.target_epoch,
         transport,
         network_intact: &network_intact,
         ready: Cell::new(false),
@@ -960,6 +979,7 @@ async fn attempt(
 }
 
 struct ActiveSession<'a> {
+    target_epoch: u64,
     transport: Transport,
     network_intact: &'a dyn Fn() -> bool,
     ready: Cell<bool>,
@@ -974,20 +994,24 @@ impl ActiveSession<'_> {
         if !self.ready.get() {
             return Err(PasteboardError::Disconnected);
         }
+        if matches!(&clip, Clip::OutboundFile {write, ..} if !write.matches_target(self.target_epoch))
+        {
+            return Err(PasteboardError::Disconnected);
+        }
         self.commands.send_push(clip, id)?;
         self.outstanding_pushes.borrow_mut().push_back(id);
         Ok(())
     }
 
-    fn queue_file(&self, offer: FileOffer, id: u64) -> Result<(), FileTransferError> {
-        if !self.ready.get() {
+    fn queue_file(&self, offer: FileOffer, id: u64, epoch: u64) -> Result<(), FileTransferError> {
+        if !self.ready.get() || epoch != self.target_epoch {
             return Err(FileTransferError::Disconnected);
         }
         if self.outstanding_file.get().is_some() {
             return Err(FileTransferError::Busy);
         }
         self.outstanding_file.set(Some(id));
-        self.commands.send_offer(offer, id);
+        self.commands.send_offer(offer, id, epoch);
         Ok(())
     }
 }
@@ -1022,7 +1046,20 @@ impl<S: HostSignals> Inputs<'_, S> {
         loop {
             tokio::select! {
                 biased;
-                input = self.next() => phase.handle(input, emit)?,
+                input = self.next() => {
+                    // The host can cancel and enqueue a replacement between
+                    // worker polls. Let a ready cancellation release its slot
+                    // before replying Busy. Never wait for a live transfer.
+                    if let Input::Command(DeviceCommand::Upload(_, id)) = &input
+                        && let Phase::Session(active) = &phase
+                        && active.outstanding_upload.get().is_some()
+                        && let Some(done) = futures_util::FutureExt::now_or_never(operation.as_mut())
+                    {
+                        emit_event(emit, DeviceEvent::UploadResult(*id, Err(crate::UploadError::Disconnected)))?;
+                        return Ok(done);
+                    }
+                    phase.handle(input, emit)?;
+                }
                 result = &mut operation => return Ok(result),
             };
         }
@@ -1124,7 +1161,9 @@ impl Phase<'_> {
             }
             Input::Command(DeviceCommand::Upload(upload, id)) => {
                 let error = match self {
-                    Self::Session(active) if active.ready.get() => {
+                    Self::Session(active)
+                        if active.ready.get() && upload.target_epoch == active.target_epoch =>
+                    {
                         if active.outstanding_upload.get().is_none() {
                             active.outstanding_upload.set(Some(id));
                             active.commands.send_upload(upload, id);
@@ -1136,9 +1175,9 @@ impl Phase<'_> {
                 };
                 emit_event(emit, DeviceEvent::UploadResult(id, Err(error)))?;
             }
-            Input::Command(DeviceCommand::FetchOffer(offer, id)) => {
+            Input::Command(DeviceCommand::FetchOffer(offer, id, epoch)) => {
                 let result = match self {
-                    Self::Session(active) => active.queue_file(offer, id),
+                    Self::Session(active) => active.queue_file(offer, id, epoch),
                     _ => Err(FileTransferError::Disconnected),
                 };
                 if let Err(error) = result {

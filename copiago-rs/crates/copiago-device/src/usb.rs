@@ -210,7 +210,8 @@ async fn run_usb(
             follow_saved_language: false,
         },
         &mut PasteboardState::default(),
-        async || match &mut commands {
+        async |upload_only| match &mut commands {
+            _ if upload_only => pending().await,
             Some(receiver) => receiver.recv().await,
             None => pending().await,
         },

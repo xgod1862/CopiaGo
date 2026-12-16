@@ -5,7 +5,7 @@ use copiago_core::{
     files::{OfferDecision, decide_offer},
     settings::{Settings, SyncKind},
 };
-use copiago_device::DeviceCommand;
+use copiago_device::{DeviceCommand, DeviceEvent};
 use copiago_win::clipboard::{ClipboardCopy, ClipboardRead};
 use tokio::sync::mpsc;
 
@@ -190,7 +190,28 @@ impl ClipboardSync {
         self.last_sent = None;
     }
 
+    /// These changes bypass receive_phone. Never offer a stale held copy or
+    /// suppress the next PC copy just because it matched an earlier push.
+    pub(super) fn observe_device_event(&mut self, event: &DeviceEvent) {
+        if matches!(
+            event,
+            DeviceEvent::ClipboardCleared
+                | DeviceEvent::FileOffer(_)
+                | DeviceEvent::Unsupported { .. }
+                | DeviceEvent::ReadFailed { .. }
+                | DeviceEvent::RemoteClipboard
+                | DeviceEvent::FileTargetChanged(_)
+        ) {
+            self.allow_resend();
+            self.pending_clip = None;
+        }
+    }
+
     pub(super) fn receive_phone(&mut self, clip: Clip, stale: bool, sequence: u32) -> PhoneClip {
+        // The worker already filtered echoes. The previous PC push no longer
+        // describes the phone's clipboard, even if the new copy is filtered.
+        self.allow_resend();
+        self.pending_clip = None;
         let kind = clip_kind(&clip);
         if kind == SyncKind::File {
             return PhoneClip::Ignore;
@@ -205,7 +226,6 @@ impl ClipboardSync {
             self.pending_clip = Some(clip);
             return PhoneClip::Hold(kind);
         }
-        drop(self.pending_clip.take());
         PhoneClip::Write(clip, kind)
     }
 
@@ -262,6 +282,65 @@ mod tests {
             PhoneClip::Write(Clip::Text(_), SyncKind::Text)
         ));
         assert!(sync.pending_clip.is_none());
+    }
+
+    #[test]
+    fn a_new_phone_copy_allows_the_same_windows_text_or_image_again() {
+        for clip in [
+            text(),
+            Clip::Image {
+                bytes: vec![4, 5],
+                uti: "public.png".into(),
+            },
+        ] {
+            let mut sync = ClipboardSync::new(Settings::default(), 10);
+            let (tx, mut rx) = mpsc::channel(2);
+            assert!(matches!(
+                sync.queue_push(clip.clone(), None, false, &tx),
+                Ok(true)
+            ));
+            assert!(matches!(
+                sync.queue_push(clip.clone(), None, false, &tx),
+                Ok(false)
+            ));
+            sync.receive_phone(Clip::Text("different".into()), false, 11);
+            assert!(matches!(sync.queue_push(clip, None, false, &tx), Ok(true)));
+            assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn phone_changes_without_text_invalidate_previous_push_and_held_copy() {
+        for event in [
+            DeviceEvent::ClipboardCleared,
+            DeviceEvent::FileOffer(copiago_core::clip::FileOffer {
+                name: "sample.pdf".into(),
+                uti: "com.adobe.pdf".into(),
+                size: 1,
+                change: None,
+                data: None,
+            }),
+            DeviceEvent::RemoteClipboard,
+        ] {
+            let mut sync = ClipboardSync::new(Settings::default(), 10);
+            let (tx, _rx) = mpsc::channel(2);
+            sync.pending_clip = Some(text());
+            assert!(matches!(
+                sync.queue_push(text(), None, false, &tx),
+                Ok(true)
+            ));
+            sync.observe_device_event(&DeviceEvent::PushResult(None, Ok(())));
+            assert!(matches!(
+                sync.queue_push(text(), None, false, &tx),
+                Ok(false)
+            ));
+            sync.observe_device_event(&event);
+            assert!(matches!(
+                sync.queue_push(text(), None, false, &tx),
+                Ok(true)
+            ));
+            assert!(!sync.has_pending());
+        }
     }
 
     #[test]

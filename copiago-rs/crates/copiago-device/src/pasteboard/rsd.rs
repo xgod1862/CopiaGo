@@ -78,7 +78,7 @@ pub(crate) async fn watch_rsd(
     rsd: &mut RsdHandshake,
     options: WatchOptions<'_>,
     state: &mut PasteboardState,
-    next_command: impl AsyncFnMut() -> Option<DeviceCommand>,
+    next_command: impl AsyncFnMut(bool) -> Option<DeviceCommand>,
     emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let port = pasteboard_port(rsd)?;
@@ -210,7 +210,11 @@ impl PasteboardBackend for RsdPasteboard<'_> {
             .map_err(|_| PasteboardError::RequestFailed)
     }
 
-    async fn set(&mut self, item: SetItem) -> Result<Option<PasteboardChange>, PasteboardError> {
+    async fn set(
+        &mut self,
+        item: SetItem,
+        accepted: &mut Option<PasteboardChange>,
+    ) -> Result<(), PasteboardError> {
         if let SetItem::File {
             delivery,
             digest,
@@ -218,10 +222,11 @@ impl PasteboardBackend for RsdPasteboard<'_> {
             ..
         } = item
         {
-            return self.send_file(item, delivery, digest, id).await;
+            return self.send_file(item, delivery, digest, id, accepted).await;
         }
         let reply = self.request(set_request(item)).await?;
-        set_reply(&reply)
+        *accepted = set_reply(&reply)?;
+        Ok(())
     }
 
     async fn fetch_file(

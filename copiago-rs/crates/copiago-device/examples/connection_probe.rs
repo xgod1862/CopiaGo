@@ -83,6 +83,7 @@ mod windows {
         let connected = Cell::new(0);
         let resume_at = Cell::new(None::<Instant>);
         let first_offer = RefCell::new(None::<FileOffer>);
+        let target_epoch = Cell::new(0);
         let expiry_requested = Cell::new(false);
         let expiry_verified = Cell::new(false);
         let (send, mut commands) = mpsc::channel(1);
@@ -137,13 +138,20 @@ mod windows {
                         "elapsed_ms={elapsed} clip_received while_disconnected={while_disconnected}"
                     );
                 }
+                DeviceEvent::FileTargetChanged(epoch) => {
+                    target_epoch.set(epoch);
+                    first_offer.borrow_mut().take();
+                }
                 DeviceEvent::FileOffer(offer) => {
                     println!("elapsed_ms={elapsed} file_offered");
                     if check_expiry && !expiry_requested.get() && offer.change.is_some() {
                         let mut first = first_offer.borrow_mut();
                         if first.as_ref().is_some_and(|old| old.change != offer.change) {
                             let old = first.take().unwrap();
-                            if send.try_send(DeviceCommand::FetchOffer(old, 1)).is_ok() {
+                            if send
+                                .try_send(DeviceCommand::FetchOffer(old, 1, target_epoch.get()))
+                                .is_ok()
+                            {
                                 expiry_requested.set(true);
                                 println!("elapsed_ms={elapsed} expired_offer_requested");
                             }

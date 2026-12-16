@@ -15,11 +15,9 @@ use copiago_ui::settings_page::{ConnectionPhase, ConnectionState};
 use super::{Host, driver};
 use crate::{VERSION, service};
 
+mod log;
+
 const ISSUE_URL: &str = "https://github.com/xgod1862/CopiaGo/issues/new";
-/// Enough to cover a pairing attempt and its retries while staying pasteable: GitHub
-/// rejects issue bodies over 65,536 characters.
-const LOG_LINES: usize = 300;
-const LOG_BYTES: u64 = 48 * 1024;
 
 impl Host<'_> {
     /// Copies the report to the clipboard and tells the user how to send it.
@@ -92,14 +90,13 @@ impl Host<'_> {
         let prefs = self.settings.settings();
         let _ = writeln!(
             text,
-            "pc_history={} file_shortcut={} zip_single={}",
-            prefs.pc_history, prefs.file_shortcut, prefs.zip_single_file
+            "pc_history={} file_shortcut={} zip_single={} verbose={}",
+            prefs.pc_history,
+            prefs.file_shortcut,
+            prefs.zip_single_file,
+            diagnostic::verbose()
         );
-        let _ = writeln!(text, "--- recent log ---");
-        for line in diagnostic::recent_lines(LOG_LINES, LOG_BYTES) {
-            let _ = writeln!(text, "{}", redact_port_owner(&line));
-        }
-        text
+        log::compose(text, diagnostic::retained_lines())
     }
 }
 

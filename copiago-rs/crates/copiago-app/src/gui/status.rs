@@ -160,7 +160,7 @@ impl Host<'_> {
     }
 
     fn connection_status(&mut self, state: ConnState, detail: Message, now: Instant) {
-        let detail = self.network_hint(detail);
+        let detail = self.network_hint(state, detail);
         let mut connection = self.settings.connection().clone();
         let previous = connection.phase;
         let phase = connection_phase(state);
@@ -288,7 +288,10 @@ impl Host<'_> {
             ) {
                 self.clear_waiting_offer();
             }
-            diagnostic::event(format_args!("event=status state={state:?}"));
+            if diagnostic::verbose() || !matches!(state, ConnState::Connecting | ConnState::Waiting)
+            {
+                diagnostic::event(format_args!("event=status state={state:?}"));
+            }
         }
 
         let retry_hint = self
@@ -451,7 +454,7 @@ impl Host<'_> {
 
     /// While a paired phone is unreachable, names an active VPN or proxy adapter, the most
     /// common PC-side reason for a phone that never reappears on Wi-Fi.
-    fn network_hint(&mut self, detail: Message) -> Message {
+    fn network_hint(&mut self, state: ConnState, detail: Message) -> Message {
         let adapter = if copiago_device::NETWORK_WAIT_HINTS
             .iter()
             .any(|&hint| detail == Message::new(hint))
@@ -460,7 +463,11 @@ impl Host<'_> {
         } else {
             None
         };
-        self.connection.vpn_adapter_active = adapter.is_some();
+        let already_reported = self.connection.vpn_adapter_active;
+        // A reconnect attempt in between two waits isn't a fresh adapter check.
+        if state != ConnState::Connecting || adapter.is_some() {
+            self.connection.vpn_adapter_active = adapter.is_some();
+        }
         let Some(adapter) = adapter else {
             return detail;
         };
@@ -468,7 +475,7 @@ impl Host<'_> {
             "等待 iPhone 连接。电脑正在使用 VPN 或代理虚拟网卡「{adapter}」，它可能拦截局域网连接；如果一直连不上，请暂时关闭它或开启局域网直连，并确认手机和电脑在同一 Wi-Fi。",
             adapter = adapter,
         );
-        if self.settings.connection().detail.as_ref() != Some(&hint) {
+        if !already_reported || diagnostic::verbose() {
             // The adapter name is user-chosen, so only record that one was found.
             diagnostic::event(format_args!("event=vpn_adapter_active"));
         }

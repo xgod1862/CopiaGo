@@ -80,9 +80,13 @@ fn merged_shortcut_on_device() {
                             file, name, size, ..
                         } => DeviceCommand::Upload(
                             Upload {
-                                file,
-                                name,
-                                size,
+                                target_epoch: 0,
+                                source: copiago_device::UploadSource::Single {
+                                    file,
+                                    name,
+                                    size,
+                                    receipt: None,
+                                },
                                 cancel: token,
                             },
                             id,

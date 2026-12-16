@@ -1,5 +1,10 @@
 //! iPhone connections and clipboard synchronization.
 
+#[cfg(any(windows, test))]
+mod batch;
+#[cfg(windows)]
+pub use batch::{Batch, BatchFile, ItemResult};
+
 #[cfg(windows)]
 mod connection;
 #[cfg(windows)]
@@ -34,7 +39,7 @@ pub use connection::{
     WIFI_UNREACHABLE, run_device,
 };
 #[cfg(windows)]
-pub use contract::{ConnState, DeviceCommand, DeviceEvent, FileProgress, Upload};
+pub use contract::{ConnState, DeviceCommand, DeviceEvent, FileProgress, Upload, UploadSource};
 #[cfg(any(windows, test))]
 pub use download::{UploadError, UploadProgress};
 #[cfg(windows)]

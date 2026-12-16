@@ -4,7 +4,10 @@ use super::{
     outbound::{launch_accepted, launch_error_code, launch_request, launch_uri},
 };
 pub(super) use crate::download::escape;
-use crate::{Upload, UploadError as Error, UploadProgress, download::Transfer, receipt::Endpoint};
+use crate::{
+    Upload, UploadError as Error, UploadProgress, UploadSource, download::Transfer,
+    receipt::Endpoint,
+};
 use copiago_core::diagnostic;
 use std::{net::IpAddr, time::Duration};
 use tokio::time::timeout;
@@ -19,12 +22,31 @@ impl RsdPasteboard<'_> {
         progress: &mut dyn FnMut(UploadProgress),
     ) -> Result<(), Error> {
         let Upload {
-            file,
-            name,
-            size,
-            mut cancel,
+            source, mut cancel, ..
         } = upload;
-        let receipt: Option<crate::SaveReceipt> = None;
+        let unified = matches!(source, UploadSource::Manifest(_));
+        let (file, name, size, receipt) = match source {
+            UploadSource::Single {
+                file,
+                name,
+                size,
+                receipt,
+            } => (file, name, size, receipt),
+            UploadSource::Batch(files) | UploadSource::Manifest(files) => {
+                let count = files.len();
+                let start = std::time::Instant::now();
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancel => Err(Error::Cancelled),
+                    result = self.download_batch(files, id, progress, unified) => result,
+                };
+                diagnostic::event(format_args!(
+                    "event=file_batch id={id} stage=end count={count} duration_ms={} transport_result={result:?}",
+                    start.elapsed().as_millis()
+                ));
+                return result;
+            }
+        };
         let mut transfer = Transfer::new(id, size, progress);
         transfer.receipt = receipt.clone();
         transfer.log("start");
@@ -40,6 +62,59 @@ impl RsdPasteboard<'_> {
         };
         transfer.outcome = Some(result);
         result
+    }
+
+    async fn download_batch(
+        &mut self,
+        files: Vec<crate::BatchFile>,
+        id: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+        unified: bool,
+    ) -> Result<(), Error> {
+        let count = files.len();
+        let failed = |step: &str, error: &Error| {
+            diagnostic::event(format_args!(
+                "event=file_batch id={id} stage=prepare step={step} result={error:?}"
+            ));
+        };
+        let mut service = self
+            .fork_for_launch()
+            .inspect_err(|e| failed("app_service", e))?;
+        let session = timeout(
+            Duration::from_secs(5),
+            crate::batch::Session::reserve(&self.adapter, files, unified),
+        )
+        .await
+        .unwrap_or(Err(Error::Stalled))
+        .inspect_err(|e| failed("reserve", e))?;
+        let request = launch_uri(&session.uri)
+            .map_err(|_| Error::Shortcut)
+            .inspect_err(|e| failed("encode_shortcut", e))?;
+        diagnostic::event(format_args!(
+            "event=file_batch id={id} stage=launch count={count} unified={unified}"
+        ));
+        let reply = match timeout(super::super::SET_TIMEOUT, service.request(request)).await {
+            Ok(Ok(reply)) => reply,
+            failure => {
+                let reason = if failure.is_err() {
+                    "timeout"
+                } else {
+                    "transport"
+                };
+                diagnostic::event(format_args!(
+                    "event=file_batch id={id} stage=launch result=failed reason={reason}"
+                ));
+                return Err(Error::Shortcut);
+            }
+        };
+        if !launch_accepted(&reply) {
+            diagnostic::event(format_args!(
+                "event=file_batch id={id} stage=launch result=rejected code={:?}",
+                launch_error_code(&reply)
+            ));
+            return Err(Error::Shortcut);
+        }
+        session.run(id, progress).await
     }
 
     async fn download_once(

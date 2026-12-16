@@ -719,7 +719,11 @@ mod example {
                 driver.refresh(scene, now)?;
                 let view = driver.view.as_ref().unwrap();
                 let controls = view.controls(&driver.page, now);
-                for action in [HistoryAction::RetryFile(8), HistoryAction::DismissFile(8)] {
+                for action in [
+                    HistoryAction::ChooseFiles,
+                    HistoryAction::RetryFile(8),
+                    HistoryAction::DismissFile(8),
+                ] {
                     let target = HistoryTarget::Action(action);
                     let rect = controls
                         .iter()

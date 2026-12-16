@@ -63,6 +63,7 @@ pub struct HistoryRowId {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    ChooseFiles,
     RetryFile(u64),
     SelectItem(u64, bool),
     RetryItem(u64, usize),
@@ -525,6 +526,7 @@ impl HistoryPage {
                     || (a == FileHintAction::RetryZip && hint == FileHint::Paste)
                     || (a == FileHintAction::Manual && hint == FileHint::Help)
             }),
+            HistoryAction::ChooseFiles => true,
             HistoryAction::RetryFile(id) => self.status.file_result.as_ref().is_some_and(|r| {
                 r.id == id && matches!(r.retry, Some(FileRetry::Same | FileRetry::Zip))
             }),

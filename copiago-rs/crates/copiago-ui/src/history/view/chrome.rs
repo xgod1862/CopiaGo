@@ -574,6 +574,7 @@ impl Chrome {
                     HistoryTarget::Tab(Source::Phone) => "iPhone",
                     HistoryTarget::Tab(Source::Pc) => "电脑",
                     HistoryTarget::Action(action) => match action {
+                        HistoryAction::ChooseFiles => "发送文件",
                         HistoryAction::RetryFile(_)
                             if self.state.result.as_ref().and_then(|r| r.retry)
                                 == Some(FileRetry::Zip) =>
@@ -657,7 +658,16 @@ impl Chrome {
         previous: Source,
     ) -> Result<()> {
         let y = layout.tabs_top();
-        let tabs_width = INNER;
+        let title = tr!(self.state.language, "发送文件");
+        let width = button_width(&layout.measure, &title, 26.)?;
+        let bounds = Rect::new(WIDTH - PAD - width, y, width, 32.);
+        let button = Button::text(scene, bounds, ButtonStyle::Tinted, &title, &LIGHT_THEME)?;
+        self.button(
+            button,
+            Some(HistoryTarget::Action(HistoryAction::ChooseFiles)),
+            layout.scroll_all,
+        )?;
+        let tabs_width = INNER - width - 8.;
         shape(
             scene,
             self.layer(layout.scroll_all),

@@ -1,7 +1,7 @@
 //! Both the tray picker and PC history submit explicit, in-memory send requests.
 mod archive;
 mod batch;
-
+mod picker;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -22,6 +22,7 @@ use std::{
     io::{self, Cursor, Read, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::mpsc,
     thread,
     time::Instant,
 };
@@ -148,7 +149,7 @@ impl Drop for InlineWrite {
 
 pub(super) struct FileSender {
     wake: WindowWaker,
-
+    picker: Option<picker::Picker>,
     batch: Option<Batch>,
     task: Task<HistoryRowId, Phase, (Message, StatusTone)>,
     pub(super) first: bool,
@@ -161,7 +162,7 @@ impl FileSender {
     pub(super) fn new(wake: WindowWaker) -> Self {
         Self {
             wake,
-
+            picker: None,
             batch: None,
             task: Task::Idle,
             first: false,
@@ -220,10 +221,16 @@ impl FileSender {
 
     pub(super) fn switch_target(&mut self, epoch: u64) {
         self.target_epoch = epoch;
-
+        self.invalidate_picker();
         self.cancel("target_changed");
         self.paste_result = None;
         diagnostic::event(format_args!("event=file_target_changed"));
+    }
+
+    pub(super) fn invalidate_picker(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            picker.invalidate();
+        }
     }
 
     /// Decide before displaying a cancellation notice. The worker can claim
@@ -358,7 +365,9 @@ impl Host<'_> {
     }
 
     fn can_start_file(&mut self) -> bool {
-        let (reason, notice) = if self.sender.task.busy() || self.pushes.file_pending() {
+        let (reason, notice) = if self.sender.picker.is_some() {
+            ("picker", message!("请先完成文件选择"))
+        } else if self.sender.task.busy() || self.pushes.file_pending() {
             ("busy", message!("文件正在发送，请稍候"))
         } else if self.settings.forgetting()
             || !matches!(
@@ -510,16 +519,21 @@ impl Host<'_> {
     }
 
     pub(super) fn preparation_pending(&self) -> bool {
-        matches!(
-            self.sender.task,
-            Task::Active {
-                phase: Phase::Preparing(_),
-                ..
-            }
-        )
+        self.sender.picker.is_some()
+            || matches!(
+                self.sender.task,
+                Task::Active {
+                    phase: Phase::Preparing(_),
+                    ..
+                }
+            )
     }
 
     pub(super) fn file_prepared(&mut self, now: Instant) {
+        if self.sender.picker.is_some() {
+            self.poll_picker(now);
+            return;
+        }
         let Task::Active {
             id,
             phase: Phase::Preparing(job),
@@ -696,6 +710,7 @@ impl Host<'_> {
     }
 
     pub(super) fn file_disconnected(&mut self) {
+        self.sender.invalidate_picker();
         if let Task::Active { id, .. } = self.sender.task {
             diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));
             if self.sender.batch.is_some() {

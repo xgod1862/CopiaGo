@@ -4,7 +4,7 @@ use copiago_core::ddi::{DdiStage, Progress};
 use copiago_core::files::ReceivedFile;
 use copiago_core::i18n::Message;
 
-use crate::{FileTransferError, PasteboardError};
+use crate::{FileTransferError, PasteboardError, UploadError, UploadProgress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnState {
@@ -90,22 +90,4 @@ pub struct Upload {
     pub name: String,
     pub size: u64,
     pub cancel: tokio::sync::oneshot::Receiver<()>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UploadProgress {
-    pub acknowledged: u64,
-    pub bytes_per_second: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadError {
-    Busy,
-    Disconnected,
-    Cancelled,
-    Shortcut,
-    AuthorizationTimeout,
-    InvalidRequest,
-    Read,
-    Stalled,
 }

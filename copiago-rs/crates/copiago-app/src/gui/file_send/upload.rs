@@ -114,7 +114,9 @@ impl Host<'_> {
                     UploadError::AuthorizationTimeout => {
                         message!("未收到下载请求。请解锁 iPhone，确认已添加快捷指令后重发")
                     }
-                    UploadError::InvalidRequest => message!("下载请求无效，请重新发送文件"),
+                    UploadError::ShortcutVersion | UploadError::InvalidRequest => {
+                        message!("下载请求无效，请重新发送文件")
+                    }
                     UploadError::Disconnected => {
                         message!("文件发送中断，请在 iPhone 连接后重新发送")
                     }

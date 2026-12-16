@@ -9,7 +9,7 @@ use std::{
     net::Ipv6Addr,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -67,6 +67,7 @@ struct State {
     requested: bool,
     // Exactly one winner: false blocks the final write, true lets it proceed.
     final_write: OnceLock<bool>,
+    write_rejected: AtomicBool,
     started: OnceLock<()>,
     probe: bool,
     required: OnceLock<AckThreshold>,
@@ -86,6 +87,7 @@ impl SaveReceipt {
         Self::configured(enabled("COPIAGO_RECEIPT"), enabled("COPIAGO_X_CALLBACK"))
     }
 
+    #[cfg(test)]
     pub(crate) fn new(probe: bool) -> Self {
         Self::configured(true, probe)
     }
@@ -94,6 +96,7 @@ impl SaveReceipt {
         Self(Arc::new(State {
             requested,
             final_write: OnceLock::new(),
+            write_rejected: AtomicBool::new(false),
             started: OnceLock::new(),
             probe: requested && probe,
             required: OnceLock::new(),
@@ -125,9 +128,29 @@ impl SaveReceipt {
         Ok(required)
     }
 
+    pub(crate) fn begin_final_write(&self) -> bool {
+        self.0.final_write.set(true).is_ok()
+    }
+
     /// Atomically prevent the final write if the worker has not claimed it.
     pub fn prevent_final_write(&self) -> bool {
         !*self.0.final_write.get_or_init(|| false) && !self.sent()
+    }
+
+    /// Only a definite write error establishes that the last block was incomplete.
+    pub(crate) fn reject_final_write(&self) {
+        self.0.write_rejected.store(true, Ordering::Release);
+    }
+
+    /// The last block may have left the sender. Check `sent` for transport confirmation
+    /// before reporting success; a retry at this point could create a duplicate.
+    pub fn may_have_arrived(&self) -> bool {
+        (self.0.final_write.get() == Some(&true) && !self.0.write_rejected.load(Ordering::Acquire))
+            || self.sent()
+    }
+
+    pub(crate) fn started(&self) {
+        let _ = self.0.started.set(());
     }
 
     pub(crate) fn response_confirmed(&self) -> bool {

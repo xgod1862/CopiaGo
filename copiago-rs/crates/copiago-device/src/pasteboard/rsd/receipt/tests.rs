@@ -549,6 +549,47 @@ async fn queued_receipt_expires_from_wire_ack_even_when_the_application_was_not_
 }
 
 #[tokio::test]
+async fn tray_sees_ack_before_final_progress_for_empty_and_nonempty_files() {
+    for size in [0, 1] {
+        use crate::download::Transfer;
+        let receipt = SaveReceipt::new(false);
+        let mut observations = Vec::new();
+        let mut emit = |_| observations.push(receipt.sent());
+        let mut task = Transfer::new(7, size, &mut emit);
+        task.receipt = Some(receipt.clone());
+        let (mut server, mut client) = tokio::io::duplex(1024);
+        let (ack, acks) = tokio::sync::watch::channel(0u64);
+        let phone = async {
+            client.write_all(b"GET /a HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(client.read_u8().await.unwrap());
+            }
+            assert!(!receipt.sent());
+            if size != 0 {
+                assert_eq!(client.read_u8().await.unwrap(), 0);
+            }
+            ack.send(header.len() as u64 + size).unwrap();
+        };
+        let pc = async {
+            task.serve(
+                &mut server,
+                "/a",
+                &mut tokio::io::repeat(0),
+                "empty.txt",
+                acks,
+            )
+            .await
+            .unwrap();
+        };
+        tokio::join!(pc, phone);
+        drop(task);
+        assert_eq!(observations, [false, true]);
+        assert_eq!(receipt.result(), Some(SaveResult::Unconfirmed));
+    }
+}
+
+#[tokio::test]
 async fn no_receipt_mode_still_observes_the_last_ack_on_cancel() {
     let (pc, mut phone) = tunnel();
     let receipt = SaveReceipt::configured(false, false);
@@ -658,4 +699,31 @@ async fn a_flushed_response_is_not_a_confirmed_response() {
         confirm_report(&mut tokio::io::sink(), rx, &AckThreshold::default()).await,
         "confirmed"
     );
+}
+
+#[tokio::test]
+async fn cancel_callback_can_end_the_wait_for_a_download_that_never_started() {
+    let (pc, mut phone) = tunnel();
+    let receipt = SaveReceipt::new(true);
+    let download = pc.listen_once().await.unwrap();
+    let endpoint = Endpoint::reserve(&pc, receipt.clone(), &download, 1)
+        .await
+        .unwrap();
+    assert!(download.port() < 57344 && endpoint.listener.port() >= 57344);
+    let mut stream = phone.connect(endpoint.listener.port()).await.unwrap();
+    let request = format!("GET {}/cancel HTTP/1.1\r\n\r\n", endpoint.path);
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let result = timeout(
+        Duration::from_secs(4),
+        endpoint.run_with_abort(
+            std::future::pending(),
+            Some((crate::UploadError::Cancelled, crate::UploadError::Shortcut)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, Err(crate::UploadError::Cancelled));
+    assert!(!receipt.sent());
+    assert!(receipt.summary().contains("XCancel"));
 }

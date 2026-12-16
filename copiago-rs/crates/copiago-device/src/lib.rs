@@ -18,6 +18,8 @@ mod tcp_diag;
 mod usb;
 #[cfg(windows)]
 mod wifi;
+#[cfg(any(windows, test))]
+mod wifi_connect;
 
 #[cfg(windows)]
 pub use connection::{

@@ -43,6 +43,8 @@ enum Pairing {
 }
 
 struct FakePhone {
+    scan_idle: Duration,
+    usb_offline: bool,
     renew_result: Cell<Result<(), PairingError>>,
     record: Cell<Result<&'static str, WifiProbeError>>,
     attached: Cell<Option<&'static str>>,
@@ -57,6 +59,8 @@ struct FakePhone {
 impl FakePhone {
     fn new(attached: Option<&'static str>, sessions: impl IntoIterator<Item = Session>) -> Self {
         Self {
+            scan_idle: Duration::ZERO,
+            usb_offline: false,
             renew_result: Cell::new(Ok(())),
             record: Cell::new(Ok(PHONE)),
             attached: Cell::new(attached),
@@ -91,6 +95,10 @@ impl FakePhone {
 }
 
 impl Backend for FakePhone {
+    fn wifi_scan_idle(&self) -> Duration {
+        self.scan_idle
+    }
+
     fn paired_device(&self) -> Result<PairedDevice, WifiProbeError> {
         self.record_call(Call::Scan);
         self.record.get().map(record)
@@ -133,6 +141,9 @@ impl Backend for FakePhone {
 
     async fn usb_id(&self, device: &PairedDevice) -> Result<Option<u32>, UsbProbeError> {
         self.record_call(Call::UsbList);
+        if self.usb_offline {
+            return Err(UsbProbeError::Usbmuxd);
+        }
         Ok((self.attached.get() == Some(device.serial.as_str())).then_some(USB_ID))
     }
 
@@ -204,6 +215,39 @@ fn record(serial: &str) -> PairedDevice {
     PairedDevice {
         serial: serial.into(),
         path: PathBuf::new(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_post_failure_scan_time_counts_towards_handshake_retry_delay() {
+    for (idle_ms, backoff_ms, usb_offline) in [
+        (0, 4000, false),
+        (1500, 2500, false),
+        (4900, 250, false),
+        (4900, 250, true),
+    ] {
+        let mut phone = FakePhone::new(
+            None,
+            [
+                Session::Failure(Failure::Wifi(WifiProbeError::PairVerify)),
+                Session::Connected,
+            ],
+        );
+        phone.scan_idle = Duration::from_millis(idle_ms);
+        phone.usb_offline = usb_offline;
+        let (_tx, mut commands) = mpsc::channel(1);
+        let mut inputs = rig(&mut commands, (), None);
+        let start = Instant::now();
+        run(&phone, &mut inputs, &|event| {
+            if matches!(event, DeviceEvent::Status(ConnState::Connected { .. }, _)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .await;
+        assert_eq!(phone.attempts(), [Transport::Wifi, Transport::Wifi]);
+        assert_eq!(start.elapsed(), Duration::from_millis(backoff_ms));
     }
 }
 

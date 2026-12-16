@@ -17,7 +17,7 @@ use crate::{
     },
     wifi::{
         PairedDevice, WifiProbeOptions, WifiTunnel, choose_paired_device, find_paired_device,
-        forget_remote_records, local_address_present, open_wifi_tunnel, paired_devices,
+        forget_remote_records, local_address_present, open_wifi_tunnel_timed, paired_devices,
         wait_for_advertisement,
     },
 };
@@ -35,6 +35,7 @@ pub(super) struct NativeDevice<'a> {
     pub cable_attached: Cell<bool>,
     /// The local end of the most recently opened Wi-Fi tunnel.
     pub wifi_local: Cell<Option<SocketAddr>>,
+    pub scan_idle: Cell<std::time::Duration>,
 }
 
 impl Backend for NativeDevice<'_> {
@@ -100,6 +101,11 @@ impl Backend for NativeDevice<'_> {
 
     fn set_cable_attached(&self, attached: bool) {
         self.cable_attached.set(attached);
+        self.scan_idle.set(std::time::Duration::ZERO);
+    }
+
+    fn wifi_scan_idle(&self) -> std::time::Duration {
+        self.scan_idle.get()
     }
 
     async fn advertisement(&self, device: &PairedDevice) {
@@ -135,6 +141,9 @@ impl Backend for NativeDevice<'_> {
         emit: impl Fn(DeviceEvent) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
         let wireless = transport == Transport::Wifi;
+        // A USB lookup error is not a USB attempt. Only starting a real
+        // session discards any idle discovery time from the previous attempt.
+        self.scan_idle.set(std::time::Duration::ZERO);
         let opened = open_pasteboard(
             async || self.open(device, transport).await,
             async |tunnel: &mut Tunnel| {
@@ -218,9 +227,10 @@ impl NativeDevice<'_> {
                         .then_some(crate::discovery::QUICK_DISCOVERY_TIMEOUT),
                     ..WifiProbeOptions::default()
                 };
-                let (tunnel, _) = open_wifi_tunnel(device, options)
-                    .await
-                    .map_err(Failure::Wifi)?;
+                let (tunnel, _) =
+                    open_wifi_tunnel_timed(device, options, |idle| self.scan_idle.set(idle))
+                        .await
+                        .map_err(Failure::Wifi)?;
                 self.wifi_local.set(tunnel.local_addr);
                 Ok(Tunnel::Wifi(tunnel))
             }

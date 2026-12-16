@@ -136,6 +136,7 @@ pub async fn run_device(
         options,
         cable_attached: Cell::new(false),
         wifi_local: Cell::new(None),
+        scan_idle: Cell::new(Duration::ZERO),
     };
     let (detached, events) = mpsc::channel(16);
     let mut inputs = Inputs {
@@ -172,6 +173,9 @@ trait Backend {
     async fn usb_id(&self, device: &PairedDevice) -> Result<Option<u32>, UsbProbeError>;
     /// Told before each Wi-Fi attempt whether the paired phone is also on USB.
     fn set_cable_attached(&self, _attached: bool) {}
+    fn wifi_scan_idle(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Resolves when the paired phone reappears on the network. The default never does.
     async fn advertisement(&self, _device: &PairedDevice) {
         pending::<()>().await;
@@ -331,7 +335,7 @@ impl Failure {
                 "电脑无法在局域网中搜索 iPhone。请重启电脑后重试；也可以先用数据线连接。"
             }
             Self::Wifi(WifiProbeError::Connect) => {
-                "已在 Wi-Fi 中发现 iPhone，但它拒绝了连接。请解锁手机，稍后会自动重试；反复出现时请重启 iPhone。"
+                "已在 Wi-Fi 中发现 iPhone，但无法建立连接。请检查网络并解锁手机，稍后会自动重试。"
             }
             Self::Wifi(WifiProbeError::Timeout) => {
                 "已找到 iPhone，无线握手超时。请保持手机解锁，将自动重试。"
@@ -541,6 +545,7 @@ impl DeviceState {
         if self.serial.as_deref() != Some(&device.serial) {
             self.serial = Some(device.serial.clone());
             self.clipboard = PasteboardState::default();
+            self.misses = 0;
         }
     }
 
@@ -592,7 +597,9 @@ async fn connect_or_wait(
         Err(WifiProbeError::MultiplePairingRecords) => "2+",
         Err(_) => "unavailable",
     };
-    diagnostic::event(format_args!("paired_records={records}"));
+    if records != "1" || diagnostic::verbose() {
+        diagnostic::event(format_args!("paired_records={records}"));
+    }
     // Several records used to stop here until the user forgot the phone and paired
     // again. Connecting with the most likely one keeps a working phone usable.
     if matches!(pairing, Err(WifiProbeError::MultiplePairingRecords))
@@ -601,10 +608,30 @@ async fn connect_or_wait(
         pairing = Ok(device);
     }
     let mut paired = None;
+    let mut retry_delay = RETRY_DELAY;
     let wait = match pairing {
         Ok(device) => {
             state.select(&device);
+            let attempt_start = tokio::time::Instant::now();
             let error = connect_cycle(backend, inputs, emit, state, &device).await?;
+            // After a failed TCP dial the scan keeps collecting late addresses.
+            // Count that time toward the fast retry interval instead of adding
+            // another four seconds. Leave the long idle backoff unchanged.
+            if matches!(
+                error,
+                Failure::Wifi(WifiProbeError::Connect | WifiProbeError::Unreachable)
+            ) {
+                retry_delay = RETRY_DELAY
+                    .saturating_sub(attempt_start.elapsed())
+                    .max(Duration::from_millis(250));
+            } else {
+                // A fast handshake failure may be followed by several seconds
+                // waiting only for late advertisements. Keep the full backoff
+                // after a slow handshake or a subsequent failed candidate.
+                retry_delay = RETRY_DELAY
+                    .saturating_sub(backend.wifi_scan_idle())
+                    .max(Duration::from_millis(250));
+            }
             paired = Some(device);
             // An explicit retry can expose repair controls or trust prompts. Ordinary
             // connectivity failures on an already paired phone still retry automatically.
@@ -634,10 +661,19 @@ async fn connect_or_wait(
             ..Failure::Wifi(error).wait(false)
         },
     };
-    diagnostic::event(format_args!(
-        "event=wait mode={:?} state={:?}",
-        wait.mode, wait.state
-    ));
+    // wifi_connect still records every scan. Keep the first wait, the switch
+    // to idle backoff and periodic counts when the phone stays away.
+    if diagnostic::verbose()
+        || state.user_retry
+        || !matches!(wait.mode, WaitMode::Reconnect)
+        || state.misses == FAST_RETRIES
+        || state.misses.is_multiple_of(10)
+    {
+        diagnostic::event(format_args!(
+            "event=wait mode={:?} state={:?} previous_misses={}",
+            wait.mode, wait.state, state.misses
+        ));
+    }
     emit_event(emit, DeviceEvent::Status(wait.state, wait.message))?;
     let idle = match (wait.mode, &paired) {
         (WaitMode::Reconnect, Some(device)) => {
@@ -648,12 +684,15 @@ async fn connect_or_wait(
     };
     let timer = async {
         let Some(device) = idle else {
+            if matches!(wait.mode, WaitMode::Reconnect) {
+                return sleep(retry_delay).await;
+            }
             return wait.mode.timer().await;
         };
         sleep(RETRY_DELAY).await;
         tokio::select! {
             () = backend.advertisement(device) => {
-                diagnostic::event(format_args!("event=advertisement_seen"));
+                diagnostic::detail(format_args!("event=advertisement_seen"));
             }
             () = sleep(IDLE_RETRY - RETRY_DELAY) => {}
         }
@@ -884,9 +923,18 @@ async fn attempt(
         Ok(Ok(())) | Err(Interrupted::Stop) => return Err(Interrupted::Stop),
         Err(other) => Err(other),
     };
-    if let Ok(failure) = &ended {
+    if let Ok(failure) = &ended
+        && (diagnostic::verbose()
+            || active.ready.get()
+            || !matches!(failure, Failure::Wifi(WifiProbeError::NoEndpoint)))
+    {
         diagnostic::event(format_args!(
-            "event=attempt_failed transport={transport:?} ready={} failure={failure:?}",
+            "event=attempt_failed transport={} ready={} failure={failure:?}",
+            if matches!(transport, Transport::Wifi) {
+                "Wifi"
+            } else {
+                "Usb"
+            },
             active.ready.get()
         ));
     }
@@ -1044,8 +1092,12 @@ impl Phase<'_> {
             {
                 if let Self::Session(active) = self {
                     diagnostic::event(format_args!(
-                        "event=network_change_ignored transport={:?}",
-                        active.transport
+                        "event=network_change_ignored transport={}",
+                        if matches!(active.transport, Transport::Wifi) {
+                            "Wifi"
+                        } else {
+                            "Usb"
+                        }
                     ));
                 }
             }

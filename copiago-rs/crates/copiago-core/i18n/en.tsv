@@ -264,7 +264,7 @@ Apple Devices 已打开，但它的设备连接进程仍未就绪。请稍等片
 已在 Wi-Fi 中发现 iPhone，但电脑连不上它，USB 也未检测到它。当前网络可能禁止设备互相访问，请把手机接到电脑，或改用手机热点后重试。	The iPhone was found on Wi-Fi, but this PC cannot reach it, and it was not found over USB. The network may block devices from talking to each other. Plug the phone into the PC, or switch to the phone's hotspot and retry.
 iPhone 未通过这台电脑的无线配对验证，USB 也未检测到它。请在设置中点「忘记此 iPhone」，再用数据线重新配对。	The iPhone rejected this PC's wireless pairing check, and it was not found over USB. Select Forget this iPhone in Settings, then pair again with a cable.
 电脑无法在局域网中搜索 iPhone。请重启电脑后重试；也可以先用数据线连接。	This PC cannot search the local network for the iPhone. Restart the PC and retry, or connect with a cable for now.
-已在 Wi-Fi 中发现 iPhone，但它拒绝了连接。请解锁手机，稍后会自动重试；反复出现时请重启 iPhone。	The iPhone was found on Wi-Fi but refused the connection. Unlock it; CopiaGo retries automatically. If this keeps happening, restart the iPhone.
+已在 Wi-Fi 中发现 iPhone，但无法建立连接。请检查网络并解锁手机，稍后会自动重试。	Found your iPhone on Wi-Fi but couldn't connect. Check the network and unlock your phone. CopiaGo will retry automatically.
 已找到 iPhone，无线握手超时。请保持手机解锁，将自动重试。	Found iPhone, but the handshake timed out. Keep it unlocked. CopiaGo will retry.
 iPhone 未通过这台电脑的无线配对验证，可能已在手机上取消信任。可先插上数据线使用；若反复出现，请在设置中点「忘记此 iPhone」后重新配对。	The iPhone rejected this PC's wireless pairing check; trust may have been removed on the phone. You can use a cable for now. If this keeps happening, select Forget this iPhone in Settings and pair again.
 已连上 iPhone，但无线加密通道未能建立。请保持手机解锁，稍后会自动重试；反复出现时请重启 iPhone 或改用数据线。	Reached the iPhone, but the encrypted wireless tunnel could not be opened. Keep the phone unlocked; CopiaGo retries automatically. If this keeps happening, restart the iPhone or use a cable.

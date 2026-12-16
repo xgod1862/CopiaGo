@@ -10,7 +10,7 @@ publish.workspace = true
 copiago-core = { path = "../copiago-core" }
 copiago-ddi = { path = "../copiago-ddi" }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 idevice = { version = "=0.1.68", default-features = false, features = [
     "ring",
     "usbmuxd",
@@ -38,9 +38,12 @@ windows-sys = { version = "0.59", features = [
 ] }
 zeroize = "1.9"
 
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+tokio = { version = "1", default-features = false, features = ["rt", "io-util", "macros", "sync", "time", "test-util", "fs"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-tokio = { version = "1", default-features = false, features = ["fs", "test-util"] }
 windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

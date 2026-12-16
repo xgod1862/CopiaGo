@@ -14,12 +14,13 @@ use idevice::{
     tcp::{adapter::Adapter, handle::AdapterHandle},
 };
 use tokio::net::TcpStream;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use tracing::{Dispatch, instrument::WithSubscriber};
 
 use crate::{
     discovery,
     pasteboard::{PASTEBOARD_SERVICE, PasteboardError, read_rsd_types},
+    wifi_connect::{self, Failure, Handshake},
 };
 
 mod record;
@@ -38,8 +39,6 @@ pub fn has_pairing_records(data_dir: &Path) -> bool {
     )
 }
 
-const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(4);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IPV6_TCP_HEADERS: usize = 60;
 
 /// Options for probing one already-paired iPhone.
@@ -80,11 +79,10 @@ pub enum WifiProbeError {
     HostName,
     Discovery,
     NoEndpoint,
-    /// The phone was advertised, but no TCP connection to it ever completed: packets
-    /// were dropped or the host was unreachable. Typical of Wi-Fi client (AP) isolation,
-    /// where multicast discovery still works but unicast between clients is blocked.
+    /// A matched endpoint was advertised, but no TCP dial received a response.
+    /// A timeout alone cannot establish what blocked the connection.
     Unreachable,
-    /// The phone answered but refused the TCP connection.
+    /// TCP failed, possibly locally. The peer need not have refused it.
     Connect,
     PairVerify,
     CreateListener,
@@ -97,17 +95,14 @@ pub enum WifiProbeError {
     CloseTimeout,
 }
 
-impl WifiProbeError {
-    /// How far one endpoint attempt got. With several endpoints (IPv4 and IPv6), the
-    /// furthest failure is reported, so a blocked IPv6 link-local address cannot hide
-    /// an IPv4 handshake problem and vice versa.
-    fn connect_progress(self) -> u8 {
-        match self {
-            Self::NoEndpoint => 0,
-            Self::Unreachable => 1,
-            Self::Connect => 2,
-            Self::Timeout => 3,
-            _ => 4,
+impl From<Failure<WifiProbeError>> for WifiProbeError {
+    fn from(failure: Failure<WifiProbeError>) -> Self {
+        match failure {
+            Failure::NoEndpoint => Self::NoEndpoint,
+            Failure::Unreachable => Self::Unreachable,
+            Failure::Connect => Self::Connect,
+            Failure::Timeout => Self::Timeout,
+            Failure::Handshake(error) => error,
         }
     }
 }
@@ -123,7 +118,7 @@ impl fmt::Display for WifiProbeError {
             Self::Discovery => "could not start DNS-SD discovery",
             Self::NoEndpoint => "no matching RemotePairing endpoint found",
             Self::Unreachable => "RemotePairing endpoint was advertised but did not answer",
-            Self::Connect => "RemotePairing endpoint refused the connection",
+            Self::Connect => "could not connect to the RemotePairing endpoint",
             Self::PairVerify => "RemotePairing pair-verify failed",
             Self::CreateListener => "could not create the CoreDevice tunnel listener",
             Self::Tunnel => "could not open the TLS-PSK tunnel",
@@ -194,108 +189,108 @@ pub(crate) async fn open_wifi_tunnel(
     device: &PairedDevice,
     options: WifiProbeOptions,
 ) -> Result<(WifiTunnel, IdentifierMigration), WifiProbeError> {
+    open_wifi_tunnel_timed(device, options, |_| {}).await
+}
+
+pub(crate) async fn open_wifi_tunnel_timed(
+    device: &PairedDevice,
+    options: WifiProbeOptions,
+    mut report_idle: impl FnMut(Duration),
+) -> Result<(WifiTunnel, IdentifierMigration), WifiProbeError> {
     // Upstream debug tracing can include RemotePairing and RSD payloads.
-    open(device, options)
-        .with_subscriber(Dispatch::none())
-        .await
+    let started = Instant::now();
+    wifi_connect::with_summary(
+        async |stats| open(device, options, stats).await,
+        |stats, outcome| {
+            if matches!(outcome, Some(Err(_))) && let Some(last) = stats.last_failure {
+                report_idle(last.elapsed());
+            }
+            diagnostic::event(format_args!(
+                "event=wifi_connect total_ms={} first_match_ms={:?} candidates={} attempts={} connected={} handshakes={} error={:?} cancelled={} advertisements={}",
+                started.elapsed().as_millis(),
+                stats.first_match.map(|time| (time - started).as_millis()),
+                stats.candidates,
+                stats.attempts,
+                stats.connected,
+                stats.handshakes,
+                outcome.and_then(Result::err),
+                outcome.is_none(),
+                stats.advertisements,
+            ));
+        },
+    )
+    .with_subscriber(Dispatch::none())
+    .await
 }
 
 async fn open(
     device: &PairedDevice,
     options: WifiProbeOptions,
+    stats: &mut wifi_connect::Stats,
 ) -> Result<(WifiTunnel, IdentifierMigration), WifiProbeError> {
     let mut record = record::RemoteRecord::read(&device.path)?;
-    let endpoints = match options.address {
-        Some(address) => vec![address],
-        None => {
-            let irk = record.peer_alt_irk().ok_or(WifiProbeError::NoEndpoint)?;
-            let budget = options
-                .discovery_timeout
-                .unwrap_or(discovery::DISCOVERY_TIMEOUT);
-            let candidates = discovery::discover_within(Some(irk), budget)
-                .await
-                .map_err(|_| WifiProbeError::Discovery)?;
-            let matched = discovery::matched_addresses(&candidates);
-            if matched.is_empty() {
-                // Tells "phone not advertising on this network" (0) apart from
-                // "advertisements seen, none from the paired phone" (>0).
-                diagnostic::event(format_args!(
-                    "event=wifi_no_endpoint advertisements={}",
-                    candidates.len()
-                ));
-            }
-            matched
-        }
+    let started = Instant::now();
+    let mut direct = options.address;
+    let mut scan = if direct.is_some() {
+        None
+    } else {
+        let irk = record.peer_alt_irk().ok_or(WifiProbeError::NoEndpoint)?;
+        Some(discovery::matched_scan(*irk).map_err(|_| WifiProbeError::Discovery)?)
     };
-
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut last_error = WifiProbeError::NoEndpoint;
-    let candidates = endpoints.len();
-    for (index, endpoint) in endpoints.into_iter().enumerate() {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        // Reserve time for alternate addresses and USB fallback. With one
-        // wireless address, allow the handshake to use the remaining budget
-        // after TCP succeeds, without increasing the TCP dial timeout.
-        let dial_deadline = deadline.min(now + ENDPOINT_TIMEOUT);
-        let handshake_deadline = if candidates == 1 && options.discovery_timeout.is_none() {
-            deadline
-        } else {
-            dial_deadline
-        };
-        let mut progress = Handshake::new(now);
-        let error = match timeout_at(
-            handshake_deadline,
-            open_at(endpoint, &mut record.pairing, dial_deadline, &mut progress),
-        )
-        .await
-        {
-            Ok(Ok(tunnel)) => {
-                // Logged, not enforced: see `PairedDevice::rsd_identity_fields`.
-                diagnostic::event(format_args!(
-                    "event=wifi_tunnel_opened handshake_ms={} mtu={} {} services={} pasteboard={} {}",
-                    now.elapsed().as_millis(),
-                    tunnel.mtu,
-                    crate::tcp_diag::format_handshake(tunnel.adapter.last_handshake()),
-                    tunnel.rsd.services.len(),
-                    tunnel.rsd.services.contains_key(PASTEBOARD_SERVICE),
-                    device.rsd_identity_fields(&tunnel.rsd)
-                ));
-                let migration = record.persist_identifier(options.write_identifier);
-                return Ok((tunnel, migration));
-            }
-            Ok(Err(error)) => error,
-            Err(_) if progress.step != "tcp" => WifiProbeError::Timeout,
-            Err(_) => WifiProbeError::Unreachable,
-        };
-        diagnostic::event(format_args!(
-            "event=wifi_endpoint_failed family={} error={error:?} step={} step_ms={} total_ms={} candidate={} candidates={candidates}",
-            if endpoint.is_ipv4() { "v4" } else { "v6" },
-            progress.step,
-            progress.since.elapsed().as_millis(),
-            now.elapsed().as_millis(),
-            index + 1
+    // An explicit probe bypasses mDNS even when its discovery budget is zero.
+    let budget = options
+        .discovery_timeout
+        .filter(|_| direct.is_none())
+        .unwrap_or(discovery::DISCOVERY_TIMEOUT);
+    let result = wifi_connect::connect(
+        started + budget,
+        options.discovery_timeout.is_some(),
+        async move || match &mut scan {
+            Some(next) => next().await,
+            None => direct.take().map(|endpoint| vec![endpoint]),
+        },
+        TcpStream::connect,
+        async |endpoint, control, progress| {
+            open_at(endpoint, control, &mut record.pairing, progress).await
+        },
+        stats,
+        |attempt, progress, failure, stats| {
+            let error = WifiProbeError::from(failure);
+            diagnostic::event(format_args!(
+                "event=wifi_endpoint_failed family={} error={error:?} step={} step_ms={} total_ms={} candidate={} candidates={}",
+                if attempt.endpoint.is_ipv4() { "v4" } else { "v6" },
+                progress.step,
+                progress.since.elapsed().as_millis(),
+                attempt.start.elapsed().as_millis(),
+                attempt.index,
+                stats.candidates,
+            ));
+        },
+    )
+    .await
+    .map_err(WifiProbeError::from);
+    if matches!(result, Err(WifiProbeError::NoEndpoint)) {
+        diagnostic::detail(format_args!(
+            "event=wifi_no_endpoint advertisements={}",
+            stats.advertisements
         ));
-        if error.connect_progress() >= last_error.connect_progress() {
-            last_error = error;
-        }
     }
-    Err(last_error)
-}
-
-/// Only an explicit refusal proves the phone answered. Dropped packets surface as a
-/// timeout and isolation or routing filters as unreachable host or network errors.
-fn connect_failure(kind: std::io::ErrorKind) -> WifiProbeError {
-    use std::io::ErrorKind;
-    match kind {
-        ErrorKind::ConnectionRefused => WifiProbeError::Connect,
-        ErrorKind::TimedOut | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
-            WifiProbeError::Unreachable
-        }
-        _ => WifiProbeError::Connect,
-    }
+    let (tunnel, attempt) = result?;
+    // Logged, not enforced: see `PairedDevice::rsd_identity_fields`.
+    diagnostic::event(format_args!(
+        "event=wifi_tunnel_opened handshake_ms={} dial_ms={} queued_ms={} candidate={} mtu={} {} services={} pasteboard={} {}",
+        stats.handshake_time.as_millis(),
+        stats.dial_time.as_millis(),
+        stats.queued_time.as_millis(),
+        attempt.index,
+        tunnel.mtu,
+        crate::tcp_diag::format_handshake(tunnel.adapter.last_handshake()),
+        tunnel.rsd.services.len(),
+        tunnel.rsd.services.contains_key(PASTEBOARD_SERVICE),
+        device.rsd_identity_fields(&tunnel.rsd)
+    ));
+    let migration = record.persist_identifier(options.write_identifier);
+    Ok((tunnel, migration))
 }
 
 /// Records which RSD step failed; both map to [`WifiProbeError::Rsd`].
@@ -304,34 +299,12 @@ fn rsd_failed(step: &str) -> WifiProbeError {
     WifiProbeError::Rsd
 }
 
-struct Handshake {
-    step: &'static str,
-    since: Instant,
-}
-impl Handshake {
-    fn new(now: Instant) -> Self {
-        Self {
-            step: "tcp",
-            since: now,
-        }
-    }
-    fn enter(&mut self, step: &'static str) {
-        self.step = step;
-        self.since = Instant::now();
-    }
-}
-
 async fn open_at(
     endpoint: SocketAddr,
+    mut control: TcpStream,
     pairing: &mut RpPairingFile,
-    dial_deadline: Instant,
-    progress: &mut Handshake,
+    progress: &Handshake,
 ) -> Result<WifiTunnel, WifiProbeError> {
-    let mut control = timeout_at(dial_deadline, TcpStream::connect(endpoint))
-        .await
-        .map_err(|_| WifiProbeError::Unreachable)?
-        .map_err(|error| connect_failure(error.kind()))?;
-    progress.enter("pair_verify");
     let local_addr = control.local_addr().ok();
     let tunnel = {
         let mut client =

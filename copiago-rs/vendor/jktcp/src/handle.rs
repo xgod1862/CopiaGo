@@ -51,10 +51,15 @@ use crate::adapter::{
     UdpDatagram,
 };
 use crate::time::timeout;
+pub use crate::adapter::AckThreshold;
+use crate::adapter::FirstByteCheck;
 
 enum HandleMessage {
     ListenOnce {
-        ready: oneshot::Sender<u16>,
+        requested: Option<u16>,
+        first_byte: Option<FirstByteCheck>,
+        threshold: AckThreshold,
+        ready: oneshot::Sender<std::io::Result<u16>>,
         accepted: oneshot::Sender<ConnectResult>,
         acknowledged: tokio::sync::watch::Sender<u64>,
     },
@@ -241,11 +246,13 @@ impl AdapterHandle {
                     msg = rx.recv() => {
                         match msg {
                             Some(m) => match m {
-                                HandleMessage::ListenOnce { ready, accepted, acknowledged } => {
+                                HandleMessage::ListenOnce { requested, first_byte, threshold, ready, accepted, acknowledged } => {
                                     if !ready.is_closed() {
-                                        let port = adapter.listen_once(acknowledged);
-                                        pending_connects.insert(port, accepted);
-                                        let _ = ready.send(port);
+                                        let result = adapter.listen_once(requested, acknowledged, threshold, first_byte);
+                                        if let Ok(port) = &result {
+                                            pending_connects.insert(*port, accepted);
+                                        }
+                                        let _ = ready.send(result);
                                     }
                                 }
                                 HandleMessage::ConnectToPort { target, receipt, res } => {
@@ -432,14 +439,54 @@ impl AdapterHandle {
     /// Reserve a one-shot HTTP request stream inside this tunnel. This never
     /// binds an OS socket. Dropping the waiter cancels the reservation.
     pub async fn listen_once(&self) -> std::io::Result<IncomingStream> {
+        self.reserve_incoming(None, None, AckThreshold::default()).await
+    }
+
+    /// Re-arm a previously issued ephemeral tunnel port after dropping its
+    /// stream. Never displace an active connection or another reservation.
+    pub async fn relisten_once(&self, port: u16) -> std::io::Result<IncomingStream> {
+        self.reserve_incoming(Some(port), None, AckThreshold::default()).await
+    }
+
+    /// Retry a rejected request on the same download port. The caller must
+    /// drop the rejected stream without writing any response bytes first.
+    /// The existing receipt still checks this task's original ACK threshold.
+    pub async fn relisten_unanswered(&self, port: u16, threshold: &AckThreshold) -> std::io::Result<IncomingStream> {
+        if threshold.reached() || !(49152..57344).contains(&port) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        self.reserve_incoming(Some(port), None, threshold.clone()).await
+    }
+
+    /// Reserve or re-arm a stream and report whether the required ACKs
+    /// had arrived when the first in-order payload byte was received.
+    /// The verdict is available before the first non-empty read completes.
+    pub async fn listen_with_ack_check(
+        &self,
+        requested: Option<u16>,
+        required: &AckThreshold,
+    ) -> std::io::Result<(IncomingStream, oneshot::Receiver<bool>)> {
+        let (tx, rx) = oneshot::channel();
+        let stream = self.reserve_incoming(requested, Some((required.clone(), tx)), AckThreshold::default()).await?;
+        Ok((stream, rx))
+    }
+
+    async fn reserve_incoming(
+        &self,
+        requested: Option<u16>,
+        first_byte: Option<FirstByteCheck>,
+        threshold: AckThreshold,
+    ) -> std::io::Result<IncomingStream> {
         let (ready, port) = oneshot::channel();
         let (accepted, result) = oneshot::channel();
         let (acknowledged, progress) = tokio::sync::watch::channel(0);
-        self.sender.send(HandleMessage::ListenOnce { ready, accepted, acknowledged })
+        self.sender.send(HandleMessage::ListenOnce {
+            requested, first_byte, threshold: threshold.clone(), ready, accepted, acknowledged,
+        })
             .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
         Ok(IncomingStream {
-            port: port.await.map_err(|_| std::io::ErrorKind::BrokenPipe)?,
-            result, progress, sender: self.sender.clone(),
+            port: port.await.map_err(|_| std::io::ErrorKind::BrokenPipe)??,
+            result, progress, threshold, sender: self.sender.clone(),
         })
     }
 
@@ -540,6 +587,7 @@ impl AdapterHandle {
 /// A single inbound connection reserved within the current tunnel.
 pub struct IncomingStream {
     port: u16,
+    threshold: AckThreshold,
     result: oneshot::Receiver<ConnectResult>,
     progress: tokio::sync::watch::Receiver<u64>,
     sender: mpsc::UnboundedSender<HandleMessage>,
@@ -547,6 +595,12 @@ pub struct IncomingStream {
 
 impl IncomingStream {
     pub fn port(&self) -> u16 { self.port }
+
+    /// Arm a single byte threshold before accepting this stream. Callers
+    /// cannot move a previously armed threshold to an earlier or later ACK.
+    pub fn ack_threshold(&self, bytes: u64) -> std::io::Result<AckThreshold> {
+        self.threshold.arm(bytes)
+    }
 
     /// The progress channel reports cumulative TCP payload bytes acknowledged
     /// on this exact stream, including any response headers. Input is capped at 16 KiB.

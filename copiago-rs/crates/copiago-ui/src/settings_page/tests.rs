@@ -59,6 +59,17 @@ fn file_shortcut_requires_confirmation_and_can_be_reinstalled() {
     state.activate(SettingsAction::ShowFileShortcut, now);
     state.activate(SettingsAction::ConfirmFileShortcut, now);
     assert!(state.settings().file_shortcut);
+    assert!(!state.settings().unified_file_shortcut);
+    state.activate(SettingsAction::ShowFileShortcut, now);
+    state.activate(SettingsAction::confirm_qr_shortcut(), now);
+    state.reload();
+    assert!(state.settings().file_shortcut && state.settings().unified_file_shortcut);
+    assert!(!state.shortcut_setup);
+    state.activate(SettingsAction::ShowFileShortcut, now);
+    assert_eq!(
+        state.activate(SettingsAction::confirm_qr_shortcut(), now),
+        None
+    );
     assert!(!state.shortcut_setup);
     state.activate(SettingsAction::ShowFileShortcut, now);
     assert!(state.shortcut_setup);
@@ -70,6 +81,9 @@ fn file_shortcut_requires_confirmation_and_can_be_reinstalled() {
     assert!(state.settings().file_shortcut);
     state.activate(toggle, now);
     assert!(!state.settings().file_shortcut);
+    assert!(!state.settings().unified_file_shortcut);
+    state.activate(SettingsAction::ConfirmFileShortcut, now);
+    assert!(state.settings().file_shortcut && !state.settings().unified_file_shortcut);
 }
 
 #[test]
@@ -142,6 +156,7 @@ fn writes_each_json_setting_using_the_python_schema() {
             history: true,
             pc_history: true,
             file_shortcut: false,
+            unified_file_shortcut: false,
             zip_single_file: true,
             pull: false,
             push: true,

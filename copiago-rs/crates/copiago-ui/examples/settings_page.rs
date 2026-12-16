@@ -404,6 +404,9 @@ mod preview {
         let now = Instant::now();
         let phase = match step {
             0 => {
+                live.click(scene, state, SettingsAction::ShowFileShortcut)?;
+                live.click(scene, state, SettingsAction::ConfirmUnifiedShortcut)?;
+                assert!(state.settings().unified_file_shortcut);
                 live.click(
                     scene,
                     state,
@@ -411,6 +414,9 @@ mod preview {
                 )?;
                 live.click(scene, state, SettingsAction::Toggle(SettingSwitch::Pull))?;
                 assert_eq!(state.language(), LanguagePreference::En.resolve());
+                live.click(scene, state, SettingsAction::ShowFileShortcut)?;
+                live.click(scene, state, SettingsAction::ConfirmFileShortcut)?;
+                assert!(state.settings().file_shortcut && !state.settings().unified_file_shortcut);
                 "en_settings"
             }
             1 => {

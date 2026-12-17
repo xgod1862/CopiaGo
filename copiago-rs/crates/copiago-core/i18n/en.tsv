@@ -359,6 +359,37 @@ CopiaGo {version} 已保存，打开设置查看下一步	CopiaGo {version} is s
 CopiaGo 新版本下载失败	Could not download the new version of CopiaGo.
 设置自动保存	Set up auto-save
 已添加	Added
+从 iPhone 到电脑	From iPhone to PC
+在 iPhone 上复制，电脑上直接粘贴	Copy on iPhone, paste on this PC
+同步哪些内容	What to sync
+大文件先问我	Ask me about large files
+超过这个大小，先问要不要同步	Above this size, ask before syncing
+记住 iPhone 复制过的内容	Remember what iPhone copied
+加密保存在本机，可随时清空	Encrypted on this PC. Clear it any time.
+从电脑到 iPhone	From PC to iPhone
+在电脑上复制，iPhone 上直接粘贴。文件要手动发送	Copy on this PC, paste on iPhone. Files are sent by hand.
+包括密码管理器复制的内容	Include password manager copies
+这类内容不会记在电脑历史里	These are never kept in PC history
+记住电脑复制过的内容	Remember what this PC copied
+之后可以一键发到 iPhone	Send them to iPhone later with one click
+文件怎么存到 iPhone	How files are saved on iPhone
+开机自动启动	Start with Windows
+弹出通知	Show notifications
+同步、断开和出错时提醒	For syncs, disconnects and errors
+发给开发者，帮助定位问题	Send it to the developer to help find the problem
+复制诊断信息并打开 GitHub	Copies diagnostics and opens GitHub
+反馈	Report
+自动存好（推荐）	Save automatically (recommended)
+由快捷指令存进 iPhone 的「文件」，保留原名，不动剪贴板	A shortcut saves them in Files on iPhone with their names, without touching the clipboard
+手动粘贴	Paste by hand
+放进 iPhone 剪贴板，在「文件」里长按粘贴	Put on the iPhone clipboard; touch and hold in Files to paste
+单个文件也打包成 ZIP	Zip single files too
+关掉后，iPhone 可能改文件名	When off, iPhone may rename the file
+重新添加	Add again
+快捷指令已添加 · 逐项保存和回执	Shortcut added · saves each file and confirms
+快捷指令已添加 · 旧版兼容模式	Shortcut added · legacy mode
+忘记	Forget
+之后要用数据线重新配对	You will need a cable to pair again
 重新添加快捷指令	Re-add shortcut
 改用手动粘贴	Paste manually
 文件名可能会变	The filename may change.

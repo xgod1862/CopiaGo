@@ -23,6 +23,17 @@ impl Host<'_> {
                 self.redraw(now);
             }
             Target::Settings(action) => {
+                // The file-mode options stand for the shortcut switch, so the
+                // switch's logging and follow-up below apply to them too.
+                let action = match action {
+                    SettingsAction::FileMode(automatic) => {
+                        match self.settings.file_mode_action(automatic) {
+                            Some(action) => action,
+                            None => return,
+                        }
+                    }
+                    action => action,
+                };
                 if action == SettingsAction::Toggle(SettingSwitch::FileShortcut) {
                     diagnostic::event(format_args!(
                         "event=file_shortcut_requested source=settings enabled={}",

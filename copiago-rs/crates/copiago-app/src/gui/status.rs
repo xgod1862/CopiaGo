@@ -482,6 +482,21 @@ impl Host<'_> {
         });
         self.history_page
             .set_offer(self.offer.presentation(language));
+        self.publish_card();
+    }
+
+    /// Updates the stream card of the current panel or picker send.
+    pub(super) fn publish_card(&mut self) {
+        let connected = matches!(
+            self.settings.connection().phase,
+            ConnectionPhase::Connected { .. }
+        );
+        // Per-item retry relaunches the batch shortcut, so it needs that setting.
+        let can_retry = connected
+            && (self.sender.batch_open().is_none() || self.settings.settings().file_shortcut);
+        if let Some(card) = self.sender.refresh_card(can_retry) {
+            self.history_page.upsert_card(card);
+        }
     }
 
     /// While a paired phone is unreachable, names an active VPN or proxy adapter, the most

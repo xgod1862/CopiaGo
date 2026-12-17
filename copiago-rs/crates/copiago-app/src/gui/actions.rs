@@ -42,7 +42,8 @@ impl Host<'_> {
             HistoryAction::RetryFile(id) => self.retry_file(id),
             HistoryAction::DismissFile(id) => self.dismiss_file(id),
             HistoryAction::FileHint(action) => {
-                let Some(row) = self.history_page.selected() else {
+                // The hint sits under the row that was sent, wherever the keyboard row is.
+                let Some((row, _)) = self.history_page.file_hint_row() else {
                     return;
                 };
                 diagnostic::event(format_args!("event=file_hint action={action:?}"));

@@ -428,6 +428,11 @@ impl Host<'_> {
                 .then(|| Instant::now() + std::time::Duration::from_millis(250)),
             self.settings.confirmation_deadline(),
             self.history_page.clear_deadline(),
+            // The disconnect banner appears after a grace period, without another event.
+            self.popup
+                .visible()
+                .then(|| self.history_page.banner_deadline(Instant::now()))
+                .flatten(),
             self.copy_hide_at,
             self.connection.deadline(self.settings.connection().phase),
             self.driver_install.as_ref().map(DriverInstall::deadline),
@@ -444,6 +449,7 @@ impl Host<'_> {
         }
         let mut changed = self.settings.expire_confirmation(now)
             | self.history_page.expire_confirmation(now)
+            | (self.popup.visible() && self.history_page.banner_changed(now))
             | self.connection_tick(now);
         if let Some((state, notice)) = self.driver_install.as_mut().and_then(|job| job.poll(now)) {
             if state == copiago_ui::settings_page::DriverState::Installing {

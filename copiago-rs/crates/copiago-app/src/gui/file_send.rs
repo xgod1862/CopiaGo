@@ -1,6 +1,7 @@
 //! Both the tray picker and PC history submit explicit, in-memory send requests.
 mod archive;
 mod batch;
+mod card;
 mod picker;
 #[cfg(test)]
 mod tests;
@@ -156,6 +157,7 @@ pub(super) struct FileSender {
     show_busy: bool,
     paste_result: Option<u64>,
     pub(super) target_epoch: u64,
+    track: card::CardTrack,
 }
 
 impl FileSender {
@@ -169,6 +171,7 @@ impl FileSender {
             show_busy: false,
             paste_result: None,
             target_epoch: 0,
+            track: card::CardTrack::default(),
         }
     }
 
@@ -443,6 +446,13 @@ impl Host<'_> {
         let wake = self.sender.wake;
         let started = Instant::now();
         let id = self.pushes.allocate();
+        self.sender.track.start(
+            id,
+            &request,
+            batch.as_ref(),
+            previous,
+            self.settings.language(),
+        );
         if let Some(previous) = previous {
             diagnostic::event(format_args!(
                 "event=file_push id={id} stage=retry previous_id={previous} mode={:?}",
@@ -760,6 +770,7 @@ impl Host<'_> {
                 "event=file_push id={id} stage=finished result=launch_unknown save=unconfirmed"
             ));
             let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
+            self.sender.track.outcome = Some(copiago_ui::stream::batch::RowState::Unconfirmed);
             self.sender
                 .task
                 .finish(id, None, (notice.clone(), StatusTone::Warning));

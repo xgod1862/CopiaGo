@@ -479,3 +479,32 @@ iPhone 剪贴板内容已变化	The iPhone clipboard has changed.
 已写入 iPhone 剪贴板，请在「文件」中粘贴。打包为 ZIP 会超出限制，如需保留原名请开启自动保存。	Paste in Files on your iPhone. The ZIP would exceed the limit. Turn on auto-save to keep the original name.
 {reason} · {summary}	{reason} · {summary}
 已写入 iPhone 剪贴板，请在「文件」中粘贴	Paste in Files on your iPhone.
+{month}月{day}日 {time}	{month}/{day} {time}
+{year}年{month}月{day}日 {time}	{year}/{month}/{day} {time}
+收起	Show less
+展开全部	Show all
+展开全部 · 共 {count} 字	Show all · {count} characters
+查看	View
+iPhone 已断开 {minutes} 分钟，正在重连	iPhone disconnected for {minutes} min. Reconnecting.
+连接 iPhone 后才能发送文件	Connect your iPhone to send files.
+发送中请保持 iPhone 解锁	Keep your iPhone unlocked while sending.
+在 iPhone 上复制，这里就会出现	Copy on your iPhone and it appears here.
+仍要重试	Retry anyway
+重新选择	Select again
+逐个存到 iPhone · 第 {item} / {total} 个	Saving to iPhone · {item} of {total}
+正在存到 iPhone	Saving to iPhone
+全部已保存 · {count} 个	All {count} saved
+已保存 {count}	Saved {count}
+失败 {count}	Failed {count}
+未确认 {count}	Unconfirmed {count}
+未开始 {count}	Not started {count}
+排队中	Queued
+准备中	Preparing
+确认中	Confirming
+已发送	Sent
+iPhone 已断开，正在自动重连	iPhone disconnected. Reconnecting.
+{name} 等 {count} 个文件	{name} and others ({count} files)
+已保存	Saved
+全部	All
+发到 iPhone	Send to iPhone
+只在电脑上	Only on this PC

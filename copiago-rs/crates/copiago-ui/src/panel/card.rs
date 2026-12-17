@@ -1,0 +1,679 @@
+//! The file card. Rows keep their visuals across updates: progress swaps
+//! digits in a fixed slot, and a change of state fades only that row's text.
+
+use copiago_core::i18n::Language;
+use windows::{
+    UI::{Color, Composition::ContainerVisual},
+    core::Result,
+};
+use windows_numerics::Vector2;
+
+use super::widgets::{Align, Bar, FadeLabel, glyph, group, label, pulse, shape};
+use crate::{
+    animation::{Animator, Tween},
+    components::{Button, ButtonStyle, Interaction, LIGHT_THEME, Rect, xy},
+    composition::{Font, PopupScene, TextMeasurer},
+    history::{HistoryAction, HistoryTarget},
+    stream::batch::{Card, CardAction, RowState, Slot},
+};
+
+pub(super) const WIDTH: f32 = 372.0;
+const PAD: f32 = 14.0;
+const HEADER: f32 = 40.0;
+const NOTE: f32 = 20.0;
+const ROW: f32 = 50.0;
+const SUMMARY: f32 = 30.0;
+const SLOT: f32 = 92.0;
+const ICON: f32 = 30.0;
+
+/// Everything that decides the card's geometry. A change here rebuilds the card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Shape {
+    rows: usize,
+    note: bool,
+    summary: bool,
+    action: Option<CardAction>,
+    language: Language,
+}
+
+impl Shape {
+    pub(super) fn of(card: &Card, language: Language) -> Self {
+        Self {
+            rows: card.rows.len(),
+            note: card.note.is_some(),
+            summary: card.summary().is_some(),
+            action: card.action(),
+            language,
+        }
+    }
+
+    pub(super) fn height(self) -> f32 {
+        HEADER
+            + if self.note { NOTE } else { 0.0 }
+            + ROW * self.rows as f32
+            + if self.summary { SUMMARY } else { 8.0 }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum SlotKey {
+    Text(String),
+    Saved,
+    Percent,
+    Busy(String),
+    Action(String),
+}
+
+struct RowVisual {
+    parent: ContainerVisual,
+    top: f32,
+    detail: FadeLabel,
+    slot: ContainerVisual,
+    slot_key: SlotKey,
+    percent: Option<FadeLabel>,
+    button: Option<Button>,
+    bar: Bar,
+    bar_shown: bool,
+}
+
+pub(super) struct CardVisual {
+    pub(super) shape: Shape,
+    card_id: u64,
+    task: u64,
+    root: ContainerVisual,
+    header: FadeLabel,
+    action: Option<Button>,
+    note: Option<FadeLabel>,
+    summary: Option<FadeLabel>,
+    rows: Vec<RowVisual>,
+}
+
+impl CardVisual {
+    /// `x` is the card's left edge inside `parent`.
+    pub(super) fn new(
+        scene: &PopupScene,
+        animator: &Animator,
+        measure: &TextMeasurer,
+        parent: &ContainerVisual,
+        x: f32,
+        card: &Card,
+        language: Language,
+    ) -> Result<Self> {
+        let shape = Shape::of(card, language);
+        let root = group(scene, parent, Rect::new(x, 0.0, WIDTH, shape.height()))?;
+        super::widgets::shape(
+            scene,
+            &root,
+            Rect::new(0.0, 0.0, WIDTH, shape.height()),
+            14.0,
+            LIGHT_THEME.tint,
+        )?;
+        let action = match shape.action {
+            Some(action) => {
+                let caption = action.label().render(language);
+                let width = measure.width(&caption, Font::Regular, 12.5)?.ceil() + 24.0;
+                let button = Button::text(
+                    scene,
+                    Rect::new(WIDTH - PAD - width + 6.0, 8.0, width, 26.0),
+                    ButtonStyle::Neutral,
+                    &caption,
+                    &LIGHT_THEME,
+                )?;
+                root.Children()?.InsertAtTop(button.visual())?;
+                Some(button)
+            }
+            None => None,
+        };
+        let header_width =
+            WIDTH - 2.0 * PAD - action.as_ref().map_or(0.0, |b| b.bounds().width + 8.0);
+        let header = FadeLabel::new(
+            scene,
+            &root,
+            Vector2::new(PAD, 12.0),
+            Align::Left,
+            header_width,
+            (Font::Semibold, 13.0),
+            &card.header().render(language),
+            LIGHT_THEME.ink,
+        )?;
+        let mut y = HEADER;
+        let note = match &card.note {
+            Some(note) => {
+                let label = FadeLabel::new(
+                    scene,
+                    &root,
+                    Vector2::new(PAD, y - 6.0),
+                    Align::Left,
+                    WIDTH - 2.0 * PAD,
+                    (Font::Regular, 12.0),
+                    &note.render(language),
+                    LIGHT_THEME.muted,
+                )?;
+                y += NOTE;
+                Some(label)
+            }
+            None => None,
+        };
+        let mut rows = Vec::with_capacity(card.rows.len());
+        for (index, row) in card.rows.iter().enumerate() {
+            rows.push(RowVisual::new(
+                scene, animator, &root, y, card, index, row, language,
+            )?);
+            y += ROW;
+        }
+        let summary = match card.summary() {
+            Some(summary) => {
+                shape_line(scene, &root, y + 2.0)?;
+                Some(FadeLabel::new(
+                    scene,
+                    &root,
+                    Vector2::new(PAD, y + 8.0),
+                    Align::Left,
+                    WIDTH - 2.0 * PAD,
+                    (Font::Regular, 12.0),
+                    &summary.render(language),
+                    LIGHT_THEME.muted,
+                )?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            shape,
+            card_id: card.id,
+            task: card.task,
+            root,
+            header,
+            action,
+            note,
+            summary,
+            rows,
+        })
+    }
+
+    /// Applies a card with the same shape in place.
+    pub(super) fn update(
+        &mut self,
+        scene: &PopupScene,
+        animator: &Animator,
+        card: &Card,
+        language: Language,
+    ) -> Result<()> {
+        debug_assert!(self.shape == Shape::of(card, language));
+        self.task = card.task;
+        self.header.set(
+            scene,
+            animator,
+            &card.header().render(language),
+            LIGHT_THEME.ink,
+            true,
+        )?;
+        if let (Some(label), Some(note)) = (&mut self.note, &card.note) {
+            label.set(
+                scene,
+                animator,
+                &note.render(language),
+                LIGHT_THEME.muted,
+                true,
+            )?;
+        }
+        if let (Some(label), Some(summary)) = (&mut self.summary, card.summary()) {
+            label.set(
+                scene,
+                animator,
+                &summary.render(language),
+                LIGHT_THEME.muted,
+                true,
+            )?;
+        }
+        for (index, (visual, row)) in self.rows.iter_mut().zip(&card.rows).enumerate() {
+            visual.update(scene, animator, card, index, row, language)?;
+        }
+        Ok(())
+    }
+
+    /// Buttons with their targets, in reading order.
+    pub(super) fn buttons(&mut self) -> impl Iterator<Item = (HistoryTarget, &mut Button)> {
+        let task = self.task;
+        let card = self.card_id;
+        self.action
+            .iter_mut()
+            .map(move |button| {
+                (
+                    HistoryTarget::Action(HistoryAction::CancelUpload(task)),
+                    button,
+                )
+            })
+            .chain(
+                self.rows
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(move |(i, row)| {
+                        row.button
+                            .as_mut()
+                            .map(|button| (HistoryTarget::CardRow(card, i), button))
+                    }),
+            )
+    }
+
+    /// Bounds of a button in the card's parent coordinates.
+    pub(super) fn offset(&self) -> Vector2 {
+        self.root
+            .Offset()
+            .map(|offset| Vector2::new(offset.X, offset.Y))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_interaction(
+        &mut self,
+        animator: &Animator,
+        hovered: Option<HistoryTarget>,
+        pressed: Option<HistoryTarget>,
+    ) -> Result<()> {
+        for (target, button) in self.buttons() {
+            let interaction = if pressed == Some(target) {
+                Interaction::Pressed
+            } else if hovered == Some(target) {
+                Interaction::Hovered
+            } else {
+                Interaction::Idle
+            };
+            button.set_interaction(animator, interaction)?;
+        }
+        Ok(())
+    }
+}
+
+fn shape_line(scene: &PopupScene, parent: &ContainerVisual, y: f32) -> Result<()> {
+    shape(
+        scene,
+        parent,
+        Rect::new(PAD, y, WIDTH - 2.0 * PAD, 1.0),
+        0.0,
+        LIGHT_THEME.tint_hover,
+    )?;
+    Ok(())
+}
+
+fn detail_color(state: RowState) -> Color {
+    match state {
+        RowState::Failed | RowState::Rejected => LIGHT_THEME.danger,
+        RowState::Unconfirmed => LIGHT_THEME.disconnected.text,
+        _ => LIGHT_THEME.muted,
+    }
+}
+
+/// File-type badge: the extension in a colored tile.
+fn badge(name: &str) -> (String, Color) {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_uppercase())
+        .filter(|ext| !ext.is_empty() && ext.len() <= 4)
+        .unwrap_or_else(|| "FILE".into());
+    let color = match extension.as_str() {
+        "PDF" => crate::composition::rgb(196, 64, 48),
+        "JPG" | "JPEG" | "PNG" | "HEIC" | "GIF" | "WEBP" => crate::composition::rgb(52, 116, 196),
+        "MP4" | "MOV" | "M4A" | "MP3" | "WAV" => crate::composition::rgb(124, 84, 184),
+        "DOC" | "DOCX" => crate::composition::rgb(43, 87, 154),
+        "XLS" | "XLSX" | "CSV" => crate::composition::rgb(30, 120, 72),
+        "ZIP" | "RAR" | "7Z" => crate::composition::rgb(150, 110, 40),
+        _ => LIGHT_THEME.soft_ink,
+    };
+    (extension, color)
+}
+
+impl RowVisual {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        scene: &PopupScene,
+        animator: &Animator,
+        parent: &ContainerVisual,
+        top: f32,
+        card: &Card,
+        index: usize,
+        row: &crate::stream::batch::Row,
+        language: Language,
+    ) -> Result<Self> {
+        let (extension, color) = badge(&row.name);
+        shape(
+            scene,
+            parent,
+            Rect::new(PAD, top + (ROW - ICON) / 2.0 - 2.0, ICON, ICON),
+            7.0,
+            color,
+        )?;
+        label_centered(
+            scene,
+            parent,
+            PAD + ICON / 2.0,
+            top + ROW / 2.0 - 2.0,
+            &extension,
+        )?;
+        let text_x = PAD + ICON + 10.0;
+        let text_width = WIDTH - PAD - SLOT - 8.0 - text_x;
+        label(
+            scene,
+            parent,
+            text_x,
+            top + 7.0,
+            text_width,
+            &row.name,
+            (Font::Semibold, 12.5),
+            LIGHT_THEME.ink,
+        )?;
+        let detail = FadeLabel::new(
+            scene,
+            parent,
+            Vector2::new(text_x, top + 26.0),
+            Align::Left,
+            text_width,
+            (Font::Regular, 11.5),
+            &card.detail(row).render(language),
+            detail_color(row.state),
+        )?;
+        let bar = Bar::new(
+            scene,
+            parent,
+            Rect::new(text_x, top + ROW - 6.0, text_width, 3.0),
+            LIGHT_THEME.tint_hover,
+            LIGHT_THEME.accent,
+        )?;
+        bar.visual.SetOpacity(0.0)?;
+        let slot = group(
+            scene,
+            parent,
+            Rect::new(WIDTH - PAD - SLOT, top, SLOT, ROW - 4.0),
+        )?;
+        let mut visual = Self {
+            parent: parent.clone(),
+            top,
+            detail,
+            slot,
+            slot_key: SlotKey::Text(String::new()),
+            percent: None,
+            button: None,
+            bar,
+            bar_shown: false,
+        };
+        visual.paint_slot(scene, animator, card, index, row, language, false)?;
+        visual.paint_bar(animator, row)?;
+        Ok(visual)
+    }
+
+    fn update(
+        &mut self,
+        scene: &PopupScene,
+        animator: &Animator,
+        card: &Card,
+        index: usize,
+        row: &crate::stream::batch::Row,
+        language: Language,
+    ) -> Result<()> {
+        // Progress text ticks in place; any other change of wording fades.
+        let ticking =
+            matches!(row.state, RowState::Sending { .. }) && self.detail.value().contains('/');
+        self.detail.set(
+            scene,
+            animator,
+            &card.detail(row).render(language),
+            detail_color(row.state),
+            !ticking,
+        )?;
+        self.paint_slot(scene, animator, card, index, row, language, true)?;
+        self.paint_bar(animator, row)
+    }
+
+    fn paint_bar(&mut self, animator: &Animator, row: &crate::stream::batch::Row) -> Result<()> {
+        let fraction = match row.state {
+            RowState::Sending { acknowledged, .. } if row.size > 0 => {
+                Some(acknowledged.min(row.size) as f32 / row.size as f32)
+            }
+            RowState::Sending { .. } => Some(0.0),
+            _ => None,
+        };
+        if let Some(fraction) = fraction {
+            self.bar.set(animator, fraction)?;
+        }
+        if fraction.is_some() != self.bar_shown {
+            self.bar_shown = fraction.is_some();
+            animator.opacity(
+                &self.bar.visual,
+                if self.bar_shown { 1.0 } else { 0.0 },
+                Tween::new(160),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_slot(
+        &mut self,
+        scene: &PopupScene,
+        animator: &Animator,
+        card: &Card,
+        index: usize,
+        row: &crate::stream::batch::Row,
+        language: Language,
+        fade: bool,
+    ) -> Result<()> {
+        let slot = card.slot(row);
+        let key = match &slot {
+            Slot::Text(text) => SlotKey::Text(text.render(language).into_owned()),
+            Slot::Saved => SlotKey::Saved,
+            Slot::Percent(_) => SlotKey::Percent,
+            Slot::Busy(text) => SlotKey::Busy(text.render(language).into_owned()),
+            Slot::Action(action) => SlotKey::Action(action.label().render(language).into_owned()),
+        };
+        if key == self.slot_key {
+            // Same kind: only numbers and the enabled state change.
+            if let (Slot::Percent(percent), Some(label)) = (&slot, &mut self.percent) {
+                label.set(
+                    scene,
+                    animator,
+                    &format!("{percent}%"),
+                    LIGHT_THEME.ink,
+                    false,
+                )?;
+            }
+            if let Some(button) = &mut self.button {
+                let enabled = card
+                    .row_action(index)
+                    .is_some_and(|action| card.action_enabled(action));
+                button.set_enabled(animator, enabled)?;
+            }
+            return Ok(());
+        }
+        let height = ROW - 4.0;
+        let next = scene.compositor().CreateContainerVisual()?;
+        next.SetSize(Vector2::new(SLOT, height))?;
+        next.SetOffset(xy(WIDTH - PAD - SLOT, self.top))?;
+        self.percent = None;
+        self.button = None;
+        let right = SLOT;
+        let middle = height / 2.0 - 8.0;
+        match &slot {
+            Slot::Text(text) => {
+                FadeLabel::new(
+                    scene,
+                    &next,
+                    Vector2::new(right, middle),
+                    Align::Right,
+                    SLOT,
+                    (Font::Regular, 12.0),
+                    &text.render(language),
+                    LIGHT_THEME.muted,
+                )?;
+            }
+            Slot::Saved => {
+                let label = FadeLabel::new(
+                    scene,
+                    &next,
+                    Vector2::new(right, middle),
+                    Align::Right,
+                    SLOT,
+                    (Font::Semibold, 12.0),
+                    &copiago_core::i18n::tr!(language, "已保存"),
+                    LIGHT_THEME.accent,
+                )?;
+                glyph(
+                    scene,
+                    &next,
+                    Vector2::new(right - label.width() - 10.0, middle + 8.0),
+                    '\u{E73E}',
+                    12.0,
+                    LIGHT_THEME.accent,
+                )?;
+            }
+            Slot::Percent(percent) => {
+                self.percent = Some(FadeLabel::new(
+                    scene,
+                    &next,
+                    Vector2::new(right, middle),
+                    Align::Right,
+                    SLOT,
+                    (Font::Semibold, 12.0),
+                    &format!("{percent}%"),
+                    LIGHT_THEME.ink,
+                )?);
+            }
+            Slot::Busy(text) => {
+                let busy = scene.compositor().CreateContainerVisual()?;
+                busy.SetSize(Vector2::new(SLOT, height))?;
+                next.Children()?.InsertAtTop(&busy)?;
+                let label = FadeLabel::new(
+                    scene,
+                    &busy,
+                    Vector2::new(right, middle),
+                    Align::Right,
+                    SLOT,
+                    (Font::Regular, 12.0),
+                    &text.render(language),
+                    LIGHT_THEME.muted,
+                )?;
+                glyph(
+                    scene,
+                    &busy,
+                    Vector2::new(right - label.width() - 10.0, middle + 8.0),
+                    '\u{E823}',
+                    12.0,
+                    LIGHT_THEME.muted,
+                )?;
+                pulse(animator, &busy)?;
+            }
+            Slot::Action(action) => {
+                let caption = action.label().render(language);
+                let width = (caption
+                    .chars()
+                    .map(|c| if c.is_ascii() { 7.0 } else { 12.5 })
+                    .sum::<f32>()
+                    + 22.0)
+                    .min(SLOT);
+                let enabled = card
+                    .row_action(index)
+                    .is_some_and(|action| card.action_enabled(action));
+                let button = Button::text(
+                    scene,
+                    Rect::new(right - width, (height - 26.0) / 2.0, width, 26.0),
+                    ButtonStyle::Neutral,
+                    &caption,
+                    &LIGHT_THEME,
+                )?
+                .with_enabled(enabled)?;
+                if card.row_action(index).is_some() {
+                    next.Children()?.InsertAtTop(button.visual())?;
+                    self.button = Some(button);
+                }
+            }
+        }
+        let parent = self.parent.clone();
+        let children = parent.Children()?;
+        let old = std::mem::replace(&mut self.slot, next);
+        children.InsertAbove(&self.slot, &old)?;
+        if fade && animator.policy().allows_motion() {
+            self.slot.SetOpacity(0.0)?;
+            animator.opacity(&self.slot, 1.0, Tween::delayed(140, 90).enter())?;
+            animator.detach_after(&parent, &old, || {
+                animator.opacity(&old, 0.0, Tween::new(90).exit())
+            })?;
+        } else {
+            children.Remove(&old)?;
+        }
+        self.slot_key = key;
+        Ok(())
+    }
+
+    /// The slot's button rect relative to the card.
+    fn button_rect(&self) -> Option<Rect> {
+        let button = self.button.as_ref()?;
+        let bounds = button.bounds();
+        Some(bounds.translated(Vector2::new(WIDTH - PAD - SLOT, self.top)))
+    }
+}
+
+impl CardVisual {
+    /// Hit rectangles of enabled buttons, relative to the card's parent.
+    pub(super) fn hits(&self) -> Vec<(Rect, HistoryTarget)> {
+        let origin = self.offset();
+        let mut hits = Vec::new();
+        if let Some(button) = &self.action
+            && button.enabled()
+        {
+            hits.push((
+                button.bounds().translated(origin),
+                HistoryTarget::Action(HistoryAction::CancelUpload(self.task)),
+            ));
+        }
+        for (index, row) in self.rows.iter().enumerate() {
+            if let Some(rect) = row.button_rect()
+                && row.button.as_ref().is_some_and(Button::enabled)
+            {
+                hits.push((
+                    rect.translated(origin),
+                    HistoryTarget::CardRow(self.card_id, index),
+                ));
+            }
+        }
+        hits
+    }
+
+    /// All buttons with their bounds relative to the card's parent, for focus.
+    pub(super) fn controls(&self, language: Language) -> Vec<(HistoryTarget, String, Rect, bool)> {
+        let origin = self.offset();
+        let mut controls = Vec::new();
+        if let (Some(button), Some(action)) = (&self.action, self.shape.action) {
+            controls.push((
+                HistoryTarget::Action(HistoryAction::CancelUpload(self.task)),
+                action.label().render(language).into_owned(),
+                button.bounds().translated(origin),
+                button.enabled(),
+            ));
+        }
+        for (index, row) in self.rows.iter().enumerate() {
+            if let (Some(rect), Some(SlotKey::Action(caption))) =
+                (row.button_rect(), Some(&row.slot_key))
+            {
+                controls.push((
+                    HistoryTarget::CardRow(self.card_id, index),
+                    caption.clone(),
+                    rect.translated(origin),
+                    row.button.as_ref().is_some_and(Button::enabled),
+                ));
+            }
+        }
+        controls
+    }
+}
+
+fn label_centered(
+    scene: &PopupScene,
+    parent: &ContainerVisual,
+    x: f32,
+    y: f32,
+    value: &str,
+) -> Result<()> {
+    let surface = crate::components::text(scene, value, Font::Bold, 8.5, ICON, LIGHT_THEME.white)?;
+    surface.visual.SetOffset(xy(
+        (x - surface.size.X / 2.0).round(),
+        (y - surface.size.Y / 2.0).round(),
+    ))?;
+    parent.Children()?.InsertAtTop(&surface.visual)
+}

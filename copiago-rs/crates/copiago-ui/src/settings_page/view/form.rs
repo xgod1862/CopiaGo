@@ -141,28 +141,36 @@ impl Builder<'_> {
             THEME.ink,
         )?;
         let status = pill_status(self.state.connection().phase);
+        let (shown, text) = self
+            .pill_from
+            .take()
+            .unwrap_or_else(|| (status, pill_label(language, status).into_owned()));
         let pill = StatusPill::new(
             scene,
             self.animator,
             Vector2::new(WIDTH - PAD, 20.0),
             135.0,
-            status,
-            &pill_label(language, status),
+            shown,
+            &text,
             &THEME,
         )?;
         self.target(false).Children()?.InsertAtTop(pill.visual())?;
         self.body.pill = Some(pill);
+        self.end();
 
         let mut y = start + 4.0;
         let state = self.state;
         if let Some(update) = state.update() {
+            self.begin("update".into(), format!("{:?}", update.layout_key()), y)?;
             y = self.update_card(update, y)? + 14.0;
+            self.end();
         }
         if let Some(device) = &self.state.connection().device {
             y = self.device_card(device, y)? + 14.0;
         }
         let paired = self.state.connection().device.is_some();
         for (section, rows) in FORM {
+            self.begin(format!("title:{section}"), String::new(), y)?;
             label(
                 scene,
                 self.target(true),
@@ -179,6 +187,11 @@ impl Builder<'_> {
                 .filter(|row| paired || !matches!(row, Row::Forget))
                 .enumerate()
             {
+                // The file modes split themselves into blocks.
+                if !matches!(row, Row::FileModes) {
+                    let sig = self.row_sig(row, confirming);
+                    self.begin(format!("row:{section}:{index}"), sig, y)?;
+                }
                 if index > 0 {
                     self.divider(y, 0.0)?;
                 }
@@ -197,8 +210,10 @@ impl Builder<'_> {
                 };
             }
             // Behind every row of the group, drawn once its height is known.
-            let card = shape(scene, Rect::new(PAD, top, INNER, y - top), 16.0, THEME.card)?;
-            self.target(true).Children()?.InsertAtBottom(&card.visual)?;
+            self.group_card(
+                format!("card:{section}"),
+                Rect::new(PAD, top, INNER, y - top),
+            )?;
             y += 14.0;
         }
         let bottom = y - 14.0;
@@ -207,12 +222,32 @@ impl Builder<'_> {
         } else {
             self.body.height
         };
+        self.begin("footer".into(), String::new(), footer_bottom)?;
         self.settings_footer(footer_bottom)?;
+        self.end();
         Ok(if self.body.scroll_all {
             footer_bottom
         } else {
             bottom
         })
+    }
+
+    /// Everything a row draws that can change while the page stays open.
+    fn row_sig(&self, row: &Row, confirming: bool) -> String {
+        match *row {
+            Row::Switch(setting, ..) => format!("{:?}", self.state.switch(setting)),
+            Row::Choices(kind, ..) => kind
+                .options(self.state)
+                .iter()
+                .map(|(_, name, selected)| format!("{name}={selected};"))
+                .collect(),
+            Row::Forget => format!(
+                "{confirming}{}",
+                self.state.can_activate(SettingsAction::ForgetDevice)
+            ),
+            Row::Command(action, ..) => format!("{}", self.state.can_activate(action)),
+            Row::FileModes => String::new(),
+        }
     }
 
     fn divider(&self, y: f32, indent: f32) -> Result<()> {
@@ -278,6 +313,11 @@ impl Builder<'_> {
         let (title, summary) = device_strings(device);
         let phase = self.state.connection().phase;
         let retry = self.state.connection().can_retry() || self.state.retry_hint().is_some();
+        self.begin(
+            "device".into(),
+            format!("{device:?}{retry}{}", continue_label(phase)),
+            y,
+        )?;
         let text_x = PAD + 60.0;
         let text_width = WIDTH - PAD - 14.0 - text_x;
         let title_lines = self
@@ -348,6 +388,7 @@ impl Builder<'_> {
                 ControlRole::Button,
             )?;
         }
+        self.end();
         Ok(y + height)
     }
 
@@ -476,6 +517,7 @@ impl Builder<'_> {
         // Choosing automatic save first shows the shortcut setup; the mode
         // changes only when the user confirms the shortcut was added.
         let automatic = settings.file_shortcut || self.state.shortcut_setup;
+        let zip = self.state.switch(SettingSwitch::ZipSingleFile);
         let mut top = y;
         for (value, title, note) in [
             (
@@ -489,10 +531,11 @@ impl Builder<'_> {
                 "放进 iPhone 剪贴板，在「文件」里长按粘贴",
             ),
         ] {
+            let selected = value == automatic;
+            self.begin(format!("mode:{value}"), format!("{selected}"), top)?;
             if !value {
                 self.divider(top, 0.0)?;
             }
-            let selected = value == automatic;
             let height = self.texts(
                 title,
                 note,
@@ -525,6 +568,16 @@ impl Builder<'_> {
             });
             top += height;
             if selected {
+                // The chosen mode's own settings appear and leave on their own.
+                let sig = if value {
+                    format!(
+                        "{}{}",
+                        self.state.shortcut_setup, settings.unified_file_shortcut
+                    )
+                } else {
+                    format!("{zip:?}")
+                };
+                self.begin(format!("mode-detail:{value}"), sig, top)?;
                 top += if value {
                     self.file_shortcut(top)?
                 } else {

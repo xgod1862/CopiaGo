@@ -35,11 +35,20 @@ const HEADER: f32 = 56.0;
 const BANNER: f32 = 42.0;
 const COMPOSER: f32 = 60.0;
 /// The panel uses this height when the work area allows it.
-const PREFERRED_HEIGHT: f32 = 700.0;
+pub(crate) const PREFERRED_HEIGHT: f32 = 700.0;
 const MIN_HEIGHT: f32 = 320.0;
 const GAP: f32 = 10.0;
 const EDGE: f32 = 12.0;
 const MAX_VISIBLE_THUMBNAILS: usize = 6;
+
+/// The popup's height for a work area, shared by the panel and the settings
+/// page so that moving between them never resizes the popup.
+pub(crate) fn popup_height(available_height: f32) -> f32 {
+    PREFERRED_HEIGHT
+        .min(available_height)
+        .max(MIN_HEIGHT)
+        .round()
+}
 
 /// Item moves share one duration, so the stream reflows as one piece.
 const MOVE: Tween = Tween::new(240);
@@ -59,10 +68,7 @@ pub struct PanelLayout {
 impl PanelLayout {
     pub fn new(page: &HistoryPage, available_height: f32) -> Self {
         Self {
-            height: PREFERRED_HEIGHT
-                .min(available_height)
-                .max(MIN_HEIGHT)
-                .round(),
+            height: popup_height(available_height),
             banner: page.banner(Instant::now()).is_some(),
         }
     }
@@ -310,9 +316,18 @@ impl PanelView {
                             },
                             _ => false,
                         };
-                        if !updated && let Some(item) = items::build(&ctx, &next[to])? {
+                        if !updated && let Some(mut item) = items::build(&ctx, &next[to])? {
                             item.root.SetOffset(xy(0.0, slot.y))?;
-                            if animate {
+                            if animate
+                                && items::resize_bubble(
+                                    &self.animator,
+                                    &content,
+                                    &slot.item,
+                                    &mut item,
+                                )?
+                            {
+                                // Expanded or collapsed: the bubble resized in place.
+                            } else if animate {
                                 // New content fades in over the old, then the old leaves.
                                 crate::page_transition::crossfade(
                                     &self.animator,

@@ -4,7 +4,7 @@
 use copiago_core::i18n::Language;
 use windows::{
     UI::{Color, Composition::ContainerVisual},
-    core::Result,
+    core::{Interface, Result, h},
 };
 use windows_numerics::Vector2;
 
@@ -12,7 +12,7 @@ use super::widgets::{Align, Bar, FadeLabel, glyph, group, label, pulse, shape};
 use crate::{
     animation::{Animator, Tween},
     components::{Button, ButtonStyle, Interaction, LIGHT_THEME, Rect, xy},
-    composition::{Font, PopupScene, TextMeasurer},
+    composition::{Font, PopupScene, RoundedRectangle, TextMeasurer},
     history::{HistoryAction, HistoryTarget},
     stream::batch::{Card, CardAction, RowState, Slot},
 };
@@ -81,10 +81,14 @@ pub(super) struct CardVisual {
     card_id: u64,
     task: u64,
     root: ContainerVisual,
+    background: RoundedRectangle,
     header: FadeLabel,
     action: Option<Button>,
     note: Option<FadeLabel>,
-    summary: Option<FadeLabel>,
+    /// The divider and summary line, in one holder so they fade together.
+    summary: Option<(ContainerVisual, FadeLabel)>,
+    /// Where the summary line starts, below the last row.
+    rows_bottom: f32,
     rows: Vec<RowVisual>,
 }
 
@@ -101,7 +105,7 @@ impl CardVisual {
     ) -> Result<Self> {
         let shape = Shape::of(card, language);
         let root = group(scene, parent, Rect::new(x, 0.0, WIDTH, shape.height()))?;
-        super::widgets::shape(
+        let background = super::widgets::shape(
             scene,
             &root,
             Rect::new(0.0, 0.0, WIDTH, shape.height()),
@@ -109,29 +113,15 @@ impl CardVisual {
             LIGHT_THEME.tint,
         )?;
         let action = match shape.action {
-            Some(action) => {
-                let caption = action.label().render(language);
-                let width = measure.width(&caption, Font::Regular, 12.5)?.ceil() + 24.0;
-                let button = Button::text(
-                    scene,
-                    Rect::new(WIDTH - PAD - width + 6.0, 8.0, width, 26.0),
-                    ButtonStyle::Neutral,
-                    &caption,
-                    &LIGHT_THEME,
-                )?;
-                root.Children()?.InsertAtTop(button.visual())?;
-                Some(button)
-            }
+            Some(action) => Some(action_button(scene, measure, &root, action, language)?),
             None => None,
         };
-        let header_width =
-            WIDTH - 2.0 * PAD - action.as_ref().map_or(0.0, |b| b.bounds().width + 8.0);
         let header = FadeLabel::new(
             scene,
             &root,
             Vector2::new(PAD, 12.0),
             Align::Left,
-            header_width,
+            header_width(action.as_ref()),
             (Font::Semibold, 13.0),
             &card.header().render(language),
             LIGHT_THEME.ink,
@@ -162,19 +152,7 @@ impl CardVisual {
             y += ROW;
         }
         let summary = match card.summary() {
-            Some(summary) => {
-                shape_line(scene, &root, y + 2.0)?;
-                Some(FadeLabel::new(
-                    scene,
-                    &root,
-                    Vector2::new(PAD, y + 8.0),
-                    Align::Left,
-                    WIDTH - 2.0 * PAD,
-                    (Font::Regular, 12.0),
-                    &summary.render(language),
-                    LIGHT_THEME.muted,
-                )?)
-            }
+            Some(summary) => Some(summary_line(scene, &root, y, &summary.render(language))?),
             None => None,
         };
         Ok(Self {
@@ -182,12 +160,83 @@ impl CardVisual {
             card_id: card.id,
             task: card.task,
             root,
+            background,
             header,
             action,
             note,
             summary,
+            rows_bottom: y,
             rows,
         })
+    }
+
+    /// Applies a card whose rows stay but whose cancel button or summary line
+    /// comes or goes, as when sending ends or a retry starts. Those fade, the
+    /// card grows or shrinks, and the rows keep their visuals. Returns false
+    /// when the rows or the note changed, which needs a new card.
+    pub(super) fn reshape(
+        &mut self,
+        scene: &PopupScene,
+        animator: &Animator,
+        measure: &TextMeasurer,
+        card: &Card,
+        language: Language,
+    ) -> Result<bool> {
+        const MOVE: Tween = Tween::new(240);
+        const IN: Tween = Tween::delayed(180, 80);
+        const OUT: Tween = Tween::new(120).exit();
+        let next = Shape::of(card, language);
+        if (next.rows, next.note, next.language)
+            != (self.shape.rows, self.shape.note, self.shape.language)
+        {
+            return Ok(false);
+        }
+        if next.action != self.shape.action {
+            if let Some(old) = self.action.take() {
+                let visual = old.visual().clone();
+                animator
+                    .detach_after(&self.root, &visual, || animator.opacity(&visual, 0.0, OUT))?;
+            }
+            if let Some(action) = next.action {
+                let button = action_button(scene, measure, &self.root, action, language)?;
+                button.visual().SetOpacity(0.0)?;
+                animator.opacity(button.visual(), 1.0, IN)?;
+                self.action = Some(button);
+            }
+            self.header
+                .set_max_width(scene, header_width(self.action.as_ref()))?;
+        }
+        if next.summary != self.shape.summary {
+            if let Some((holder, _)) = self.summary.take() {
+                animator
+                    .detach_after(&self.root, &holder, || animator.opacity(&holder, 0.0, OUT))?;
+            }
+            if let Some(summary) = card.summary() {
+                let line = summary_line(
+                    scene,
+                    &self.root,
+                    self.rows_bottom,
+                    &summary.render(language),
+                )?;
+                line.0.SetOpacity(0.0)?;
+                animator.opacity(&line.0, 1.0, IN)?;
+                self.summary = Some(line);
+            }
+            let size = Vector2::new(WIDTH, next.height());
+            // The shape visual clips its geometry, so it only ever grows.
+            let visual = &self.background.visual;
+            if visual.Size()?.Y < size.Y {
+                visual.SetSize(size)?;
+            }
+            let geometry = &self.background.geometry;
+            animator.animate_v2(&geometry.cast()?, h!("Size"), size, MOVE, |size| {
+                geometry.SetSize(size)
+            })?;
+            self.root.SetSize(size)?;
+        }
+        self.shape = next;
+        self.update(scene, animator, card, language)?;
+        Ok(true)
     }
 
     /// Applies a card with the same shape in place.
@@ -216,7 +265,7 @@ impl CardVisual {
                 true,
             )?;
         }
-        if let (Some(label), Some(summary)) = (&mut self.summary, card.summary()) {
+        if let (Some((_, label)), Some(summary)) = (&mut self.summary, card.summary()) {
             label.set(
                 scene,
                 animator,
@@ -281,6 +330,53 @@ impl CardVisual {
         }
         Ok(())
     }
+}
+
+fn action_button(
+    scene: &PopupScene,
+    measure: &TextMeasurer,
+    root: &ContainerVisual,
+    action: CardAction,
+    language: Language,
+) -> Result<Button> {
+    let caption = action.label().render(language);
+    let width = measure.width(&caption, Font::Regular, 12.5)?.ceil() + 24.0;
+    let button = Button::text(
+        scene,
+        Rect::new(WIDTH - PAD - width + 6.0, 8.0, width, 26.0),
+        ButtonStyle::Neutral,
+        &caption,
+        &LIGHT_THEME,
+    )?;
+    root.Children()?.InsertAtTop(button.visual())?;
+    Ok(button)
+}
+
+/// The header leaves room for the top-right button when there is one.
+fn header_width(action: Option<&Button>) -> f32 {
+    WIDTH - 2.0 * PAD - action.map_or(0.0, |button| button.bounds().width + 8.0)
+}
+
+/// The divider and summary under the rows, starting at `y`.
+fn summary_line(
+    scene: &PopupScene,
+    root: &ContainerVisual,
+    y: f32,
+    text: &str,
+) -> Result<(ContainerVisual, FadeLabel)> {
+    let holder = group(scene, root, Rect::new(0.0, 0.0, WIDTH, 1.0))?;
+    shape_line(scene, &holder, y + 2.0)?;
+    let label = FadeLabel::new(
+        scene,
+        &holder,
+        Vector2::new(PAD, y + 8.0),
+        Align::Left,
+        WIDTH - 2.0 * PAD,
+        (Font::Regular, 12.0),
+        text,
+        LIGHT_THEME.muted,
+    )?;
+    Ok((holder, label))
 }
 
 fn shape_line(scene: &PopupScene, parent: &ContainerVisual, y: f32) -> Result<()> {

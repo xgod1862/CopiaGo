@@ -7,8 +7,11 @@ use copiago_core::{
     i18n::{Language, tr},
 };
 use windows::{
-    UI::{Color, Composition::ContainerVisual},
-    core::Result,
+    UI::{
+        Color,
+        Composition::{ContainerVisual, InsetClip},
+    },
+    core::{Interface, Result, h},
 };
 use windows_numerics::Vector2;
 
@@ -18,9 +21,9 @@ use super::{
     widgets::{Align, Bar, FadeLabel, glyph, group, label, shape},
 };
 use crate::{
-    animation::Animator,
-    components::{Button, ButtonStyle, LIGHT_THEME, Rect, holder},
-    composition::{Font, PopupScene, TextMeasurer, TextStyle},
+    animation::{Animator, Tween},
+    components::{Button, ButtonStyle, LIGHT_THEME, Rect, holder, xy},
+    composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
     history::{
         FileHint, HistoryAction, HistoryOffer, HistoryPage, HistoryRowId, HistoryTarget, SendMark,
     },
@@ -85,6 +88,18 @@ pub(super) struct ItemVisual {
     pub(super) image: Option<Image>,
     pub(super) card: Option<CardVisual>,
     pub(super) offer: Option<OfferProgress>,
+    pub(super) bubble: Option<BubbleParts>,
+}
+
+/// The parts of a history bubble that `resize_bubble` animates.
+pub(super) struct BubbleParts {
+    shape: RoundedRectangle,
+    /// The bubble in item coordinates.
+    rect: Rect,
+    /// Everything drawn inside the bubble, offset to its left edge.
+    content: ContainerVisual,
+    /// The status line under the bubble, offset to its bottom edge.
+    below: Option<ContainerVisual>,
 }
 
 pub(super) struct Context<'a> {
@@ -116,6 +131,7 @@ impl ItemVisual {
             image: None,
             card: None,
             offer: None,
+            bubble: None,
         })
     }
 
@@ -526,13 +542,8 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         }
     };
     let x = bubble_x(source, bubble_width);
-    shape(
-        ctx.scene,
-        &item.root,
-        Rect::new(x, 0.0, bubble_width, bubble_height),
-        14.0,
-        bubble_fill(source),
-    )?;
+    let rect = Rect::new(x, 0.0, bubble_width, bubble_height);
+    let bubble_shape = shape(ctx.scene, &item.root, rect, 14.0, bubble_fill(source))?;
     content.SetOffset(crate::components::xy(x, 0.0))?;
     content.SetSize(Vector2::new(bubble_width, bubble_height))?;
     item.root.Children()?.InsertAtTop(&content)?;
@@ -612,6 +623,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
     item.actions = Some(layer);
 
     let mut height = bubble_height;
+    let mut below = None;
     // One status line under the bubble: copy feedback or the send result.
     let status = if ctx.page.is_copied(id) {
         Some(("已复制", LIGHT_THEME.accent))
@@ -625,16 +637,18 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
             Source::Phone => x + 4.0,
             Source::Pc => x + bubble_width - 4.0 - width,
         };
+        let line = group(ctx.scene, &item.root, Rect::new(0.0, height, WIDTH, 20.0))?;
         label(
             ctx.scene,
-            &item.root,
+            &line,
             left,
-            height + 3.0,
+            3.0,
             width,
             &value,
             (Font::Regular, 11.5),
             color,
         )?;
+        below = Some(line);
         height += 20.0;
     }
     if let Some((row, hint)) = ctx.page.file_hint_row()
@@ -643,8 +657,114 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         height += 6.0;
         height += hint_block(ctx, &mut item, hint, height)?;
     }
+    item.bubble = Some(BubbleParts {
+        shape: bubble_shape,
+        rect,
+        content: content.clone(),
+        below,
+    });
     item.resize(height)?;
     Ok(Some(item))
+}
+
+/// Replaces `old` with `new` when only the bubble's size changed, as when
+/// long text expands or collapses. The new bubble starts at the old size and
+/// eases to its own; the text crossfades inside it, each copy clipped to the
+/// moving edge; the status line under it rides along. Returns false, and
+/// leaves both alone, when this does not apply.
+pub(super) fn resize_bubble(
+    animator: &Animator,
+    parent: &ContainerVisual,
+    old: &ItemVisual,
+    new: &mut ItemVisual,
+) -> Result<bool> {
+    const MOVE: Tween = Tween::new(240);
+    let (Some(from), Some(to)) = (&old.bubble, &new.bubble) else {
+        return Ok(false);
+    };
+    if !animator.policy().allows_motion() || from.rect == to.rect || old.row != new.row {
+        return Ok(false);
+    }
+    let (a, b) = (from.rect, to.rect);
+    let children = parent.Children()?;
+    children.InsertAbove(&new.root, &old.root)?;
+    // The old text stays under the new copy until the new copy is opaque.
+    old.root.Children()?.Remove(&from.content)?;
+    new.root
+        .Children()?
+        .InsertBelow(&from.content, &to.content)?;
+    children.Remove(&old.root)?;
+
+    let geometry = &to.shape.geometry;
+    let visual = &to.shape.visual;
+    geometry.SetSize(a.size())?;
+    visual.SetSize(Vector2::new(a.width.max(b.width), a.height.max(b.height)))?;
+    visual.SetOffset(xy(a.x, a.y))?;
+    animator.animate_v2(&geometry.cast()?, h!("Size"), b.size(), MOVE, |size| {
+        geometry.SetSize(size)
+    })?;
+    animator.offset(visual, xy(b.x, b.y), MOVE)?;
+
+    // Each copy shows only what lies inside the bubble at that moment.
+    let clip = |visual: &ContainerVisual,
+                start: [f32; 3],
+                end: [f32; 3],
+                timing: Tween|
+     -> Result<InsetClip> {
+        let clip = animator.compositor().CreateInsetClip()?;
+        clip.SetLeftInset(start[0])?;
+        clip.SetRightInset(start[1])?;
+        clip.SetBottomInset(start[2])?;
+        visual.SetClip(&clip)?;
+        let target = clip.cast()?;
+        animator.animate_scalar(&target, h!("LeftInset"), end[0], timing, |v| {
+            clip.SetLeftInset(v)
+        })?;
+        animator.animate_scalar(&target, h!("RightInset"), end[1], timing, |v| {
+            clip.SetRightInset(v)
+        })?;
+        animator.animate_scalar(&target, h!("BottomInset"), end[2], timing, |v| {
+            clip.SetBottomInset(v)
+        })?;
+        Ok(clip)
+    };
+    let new_insets = [
+        (a.x - b.x).max(0.0),
+        (b.right() - a.right()).max(0.0),
+        (b.height - a.height).max(0.0),
+    ];
+    clip(&to.content, new_insets, [0.0; 3], MOVE)?;
+    to.content.SetOpacity(0.0)?;
+    animator.opacity(&to.content, 1.0, crate::page_transition::CROSSFADE_IN)?;
+    let old_insets = [
+        (b.x - a.x).max(0.0),
+        (a.right() - b.right()).max(0.0),
+        (a.height - b.height).max(0.0),
+    ];
+    animator.detach_after(&new.root, &from.content, || {
+        clip(&from.content, [0.0; 3], old_insets, MOVE)?;
+        animator.opacity(&from.content, 0.0, crate::page_transition::CROSSFADE_OUT)
+    })?;
+
+    match (&from.below, &to.below) {
+        (Some(_), Some(line)) => {
+            line.SetOffset(xy(0.0, a.bottom()))?;
+            animator.offset(line, xy(0.0, b.bottom()), MOVE)?;
+        }
+        (None, Some(line)) => {
+            line.SetOpacity(0.0)?;
+            animator.opacity(line, 1.0, Tween::delayed(180, 80))?;
+        }
+        _ => {}
+    }
+    // Hover actions that were showing stay shown.
+    if old.actions_shown
+        && let Some(actions) = &new.actions
+    {
+        actions.SetOpacity(1.0)?;
+        new.actions_shown = true;
+    }
+    Ok(true)
 }
 
 /// The in-bubble guidance under a PC file, with its buttons.
@@ -768,10 +888,14 @@ pub(super) fn update_card(
     let Some(visual) = &mut item.card else {
         return Ok(false);
     };
-    if visual.shape != card::Shape::of(card, ctx.language) {
+    let shape = card::Shape::of(card, ctx.language);
+    if visual.shape == shape {
+        visual.update(ctx.scene, ctx.animator, card, ctx.language)?;
+    } else if visual.reshape(ctx.scene, ctx.animator, ctx.measure, card, ctx.language)? {
+        item.resize(shape.height())?;
+    } else {
         return Ok(false);
     }
-    visual.update(ctx.scene, ctx.animator, card, ctx.language)?;
     item.name = card.header().render(ctx.language).into_owned();
     Ok(true)
 }

@@ -111,6 +111,31 @@ impl FadeLabel {
     }
 }
 
+impl FadeLabel {
+    /// Changes the width the text may take, redrawing it at once.
+    pub(super) fn set_max_width(&mut self, scene: &PopupScene, max_width: f32) -> Result<()> {
+        if self.max_width == max_width {
+            return Ok(());
+        }
+        self.max_width = max_width;
+        let surface = text(
+            scene,
+            &self.value,
+            self.font,
+            self.size,
+            max_width,
+            self.color,
+        )?;
+        place(&surface, self.anchor, self.align)?;
+        let children = self.parent.Children()?;
+        children.InsertAbove(&surface.visual, &self.visual)?;
+        children.Remove(&self.visual)?;
+        self.width = surface.size.X;
+        self.visual = surface.visual;
+        Ok(())
+    }
+}
+
 fn place(surface: &TextSurface, anchor: Vector2, align: Align) -> Result<()> {
     let x = match align {
         Align::Left => anchor.X,

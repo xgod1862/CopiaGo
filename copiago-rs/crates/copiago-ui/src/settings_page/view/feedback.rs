@@ -94,7 +94,9 @@ impl SettingsLayout {
             + if driver.is_some() { 40.0 } else { 0.0 }
             + if help { 40.0 } else { 0.0 };
         let header = if header > 0.0 { header + 8.0 } else { 0.0 };
-        let height = (HEIGHT + header).min(available_height).max(1.0);
+        // Same height as the panel. Status lines take room from the scrolled
+        // settings below them rather than making the popup taller.
+        let height = crate::panel::popup_height(available_height);
         let footer = if guide { 75.0 } else { 62.0 };
         // In a very small work area a single scroll surface starts with the errors.
         // There is never a second scroll area inside the pairing steps.

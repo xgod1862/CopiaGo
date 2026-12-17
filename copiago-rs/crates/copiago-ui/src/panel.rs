@@ -751,8 +751,12 @@ impl PanelView {
         };
         self.show_actions(self.hovered.and_then(row_of).or(self.selected))?;
         // Reveal the actual button, not the entire (possibly 128-row) card.
-        let found = self.slots.iter().find_map(|slot| {
-            let item = &slot.item;
+        let mut items = self
+            .empty
+            .iter()
+            .map(|(_, item)| (item_y(item), item))
+            .chain(self.slots.iter().map(|slot| (slot.y(), &slot.item)));
+        let found = items.find_map(|(y, item)| {
             let local = if item.row.is_some_and(|id| target == HistoryTarget::Row(id)) {
                 Rect::new(0.0, 0.0, WIDTH, item.height)
             } else if let Some(button) = item.buttons.iter().find(|b| b.target == target) {
@@ -767,7 +771,7 @@ impl PanelView {
                     .find(|(_, t)| *t == target)?
                     .0
             };
-            Some(local.translated(Vector2::new(0.0, slot.y())))
+            Some(local.translated(Vector2::new(0.0, y)))
         });
         if let Some(rect) = found {
             self.following = false;

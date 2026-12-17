@@ -181,6 +181,36 @@ fn folding_respects_manual_scroll_and_reduced_motion() -> Result<()> {
 }
 
 #[test]
+fn keyboard_reveals_disabled_history_buttons_above_session_notices() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    for notices in [0, 6] {
+        let mut page = HistoryPage::new(Language::ZhCn);
+        for index in 0..notices {
+            page.notice(
+                copiago_core::i18n::message!("已忽略「{name}」", name = index),
+                crate::stream::Tone::Info,
+            );
+        }
+        let layout = PanelLayout::new(&page, 250.0);
+        let scene = PopupScene::offscreen(layout.bounds())?;
+        let now = Instant::now();
+        let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+        for side in [Source::Phone, Source::Pc] {
+            let target = HistoryTarget::Action(HistoryAction::Enable(side));
+            view.reveal_control(target, now)?;
+            let settled = now + Duration::from_secs(1);
+            let rect = bounds(&view, settled, target);
+            assert!(rect.y >= layout.viewport().y && rect.bottom() <= layout.viewport().bottom());
+            assert_eq!(
+                view.hit(Vector2::new(rect.x + 8.0, rect.y + 8.0), settled),
+                Some(target)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_layout_keeps_the_composer_inside_the_work_area() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let page = sample();

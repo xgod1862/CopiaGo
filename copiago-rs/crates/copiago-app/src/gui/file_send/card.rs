@@ -13,6 +13,7 @@ pub(in crate::gui) struct CardTrack {
     next_id: u64,
     /// Terminal row state of a single-file send, when the result says more than the tone.
     pub(super) outcome: Option<RowState>,
+    saved_zip: bool,
     /// A batch can fail before any particular file is requested.
     pub(super) batch_reason: Option<Message>,
     /// Only a source rejected during preparation has a known failing index.
@@ -21,6 +22,15 @@ pub(in crate::gui) struct CardTrack {
 }
 
 impl CardTrack {
+    pub(super) fn received(&mut self, save: SaveResult, bundle: bool) {
+        self.saved_zip = bundle && save == SaveResult::Saved;
+        self.outcome = Some(match save {
+            SaveResult::Saved => RowState::Saved,
+            SaveResult::Failed => RowState::Failed,
+            SaveResult::Unconfirmed => RowState::Unconfirmed,
+        });
+    }
+
     pub(super) fn finish_batch(
         &mut self,
         rejected: Option<usize>,
@@ -42,6 +52,7 @@ impl CardTrack {
         language: Language,
     ) {
         self.outcome = None;
+        self.saved_zip = false;
         self.batch_reason = None;
         self.rejected = None;
         self.cancelled = false;
@@ -173,8 +184,9 @@ impl FileSender {
                             _ => None,
                         };
                         // Give actionable instructions the full width of the card.
-                        card.note = matches!(state, RowState::Delivered | RowState::Rejected)
-                            .then(|| message.clone());
+                        card.note = (self.track.saved_zip
+                            || matches!(state, RowState::Delivered | RowState::Rejected))
+                        .then(|| message.clone());
                         card.can_act = can_retry && retry.is_some();
                     }
                 }

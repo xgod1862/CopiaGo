@@ -177,18 +177,20 @@ impl Host<'_> {
         };
         if let Some(row) = request.row {
             use copiago_ui::history::SendMark;
-            self.history_page.mark_send(
-                row,
-                if retry.is_none() {
-                    SendMark::Saved
-                } else if saved > 0 {
-                    SendMark::PartiallySaved
-                } else if unknown > 0 {
-                    SendMark::DeliveryUnconfirmed
-                } else {
-                    SendMark::Failed
-                },
-            );
+            let mark = if retry.is_none() {
+                SendMark::Saved
+            } else if saved > 0 {
+                SendMark::PartiallySaved
+            } else if unknown > 0 {
+                SendMark::DeliveryUnconfirmed
+            } else {
+                SendMark::Failed
+            };
+            if retry.is_some() && cause != "cancelled" {
+                self.history_page.file_warning(row, mark, notice.clone());
+            } else {
+                self.history_page.mark_send(row, mark);
+            }
         }
         self.sender.task.finish(id, retry, (notice.clone(), tone));
         // Seal the card's rows now: callers may drop the batch right after this.

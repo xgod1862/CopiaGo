@@ -298,7 +298,7 @@ impl Host<'_> {
                 .finish(id, None, (notice.clone(), StatusTone::Warning));
             if let Some(row) = row {
                 self.history_page
-                    .mark_send(row, SendMark::DeliveryUnconfirmed);
+                    .file_warning(row, SendMark::DeliveryUnconfirmed, notice.clone());
             }
             if !self.popup.visible() {
                 self.notify(
@@ -336,14 +336,18 @@ impl Host<'_> {
             let row = request.row;
             let retry = (request.mode == Mode::Unified && save == SaveResult::Failed)
                 .then_some(Retry::Same);
-            self.sender.track.outcome = Some(match save {
-                SaveResult::Saved => RowState::Saved,
-                SaveResult::Failed => RowState::Failed,
-                SaveResult::Unconfirmed => RowState::Unconfirmed,
-            });
+            let bundle = task.bundle;
+            self.sender.track.received(save, bundle);
             self.sender.task.finish(id, retry, (notice.clone(), tone));
             if let Some(row) = row {
-                self.history_page.mark_send(row, mark);
+                if tone == StatusTone::Warning {
+                    self.history_page.file_warning(row, mark, notice.clone());
+                } else {
+                    self.history_page.mark_send(row, mark);
+                    if bundle {
+                        self.explain(notice.clone());
+                    }
+                }
             }
             if !self.popup.visible() {
                 self.notify(

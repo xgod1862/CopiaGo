@@ -751,8 +751,11 @@ impl Host<'_> {
                 .task
                 .finish(id, None, (notice.clone(), StatusTone::Warning));
             if let Some(row) = row {
-                self.history_page
-                    .mark_send(row, copiago_ui::history::SendMark::SaveUnconfirmed);
+                self.history_page.file_warning(
+                    row,
+                    copiago_ui::history::SendMark::SaveUnconfirmed,
+                    notice.clone(),
+                );
             }
             if !self.popup.visible() {
                 self.notify(
@@ -775,7 +778,11 @@ impl Host<'_> {
             return None;
         }
         if let Some(row) = row {
-            self.history_page.send_failed(row);
+            self.history_page.file_warning(
+                row,
+                copiago_ui::history::SendMark::Failed,
+                notice.clone(),
+            );
         }
         if !self.popup.visible() {
             self.notify(
@@ -854,6 +861,8 @@ impl Host<'_> {
             }
             if !oversized_zip {
                 self.history_page.show_file_hint(row, hint);
+            } else {
+                self.explain(notice.clone());
             }
         }
         if !self.popup.visible() {

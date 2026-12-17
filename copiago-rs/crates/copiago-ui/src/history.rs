@@ -856,6 +856,12 @@ impl HistoryPage {
         self.mark_send(id, SendMark::Failed);
     }
 
+    /// History sends have no separate transfer card for the recovery steps.
+    pub fn file_warning(&mut self, id: HistoryRowId, mark: SendMark, reason: Message) {
+        self.mark_send(id, mark);
+        self.notice(reason, Tone::Warning);
+    }
+
     /// Ends a send whose result will never arrive, such as one interrupted by
     /// forgetting the phone, so its row can be sent again.
     pub fn cancel_sending(&mut self) {

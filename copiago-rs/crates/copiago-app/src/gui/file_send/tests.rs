@@ -764,6 +764,33 @@ fn batch_reopens_only_selected_source_and_keeps_the_assigned_name() {
 }
 
 #[test]
+fn saved_zip_keeps_the_instructions_but_a_regular_file_needs_no_note() {
+    use copiago_core::i18n::Language;
+    use copiago_ui::stream::batch::RowState;
+    let mut sender = FileSender::new(WindowWaker::default());
+    for bundle in [true, false] {
+        let request = Request::new(None, vec!["report.txt".into()], Mode::Shortcut);
+        sender.track.start(1, &request, None, None, Language::ZhCn);
+        sender.track.received(SaveResult::Saved, bundle);
+        let unzip = message!("ZIP 已保存，请在 iPhone 上轻点解压");
+        let notice = if bundle {
+            unzip.clone()
+        } else {
+            message!("已保存到 iPhone")
+        };
+        sender.task = Task::Finished {
+            id: 1,
+            row: None,
+            retry: None,
+            notice: (notice, StatusTone::Success),
+        };
+        let card = sender.refresh_card(true).unwrap();
+        assert_eq!(card.rows[0].state, RowState::Saved);
+        assert_eq!(card.note, bundle.then_some(unzip));
+    }
+}
+
+#[test]
 fn live_batch_progress_wins_over_the_interruption_result_until_finished() {
     use copiago_core::i18n::Language;
     use copiago_ui::stream::batch::RowState;

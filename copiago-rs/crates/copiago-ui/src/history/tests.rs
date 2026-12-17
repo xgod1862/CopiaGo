@@ -208,6 +208,27 @@ fn pinned_cancel_belongs_to_the_running_task_only() {
 }
 
 #[test]
+fn file_failure_keeps_the_specific_warning_in_the_stream() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut pc = history(&[21], true);
+    pc.entries[0].kind = "pc_files".into();
+    page.set_entries(HistoryList::default(), pc);
+    let row = HistoryRowId {
+        source: Source::Pc,
+        id: 21,
+    };
+    page.sending(row);
+    let reason = message!("请更新「CopiaGo传文件」，或在设置中选择旧版");
+    page.file_warning(row, SendMark::Failed, reason.clone());
+    assert_eq!(page.send_mark_for(row), Some(SendMark::Failed));
+    assert!(
+        page.tips
+            .iter()
+            .any(|entry| entry.tip.text == reason && entry.tip.tone == Tone::Warning)
+    );
+}
+
+#[test]
 fn file_hint_actions_follow_the_sent_row_not_the_selection() {
     let now = Instant::now();
     let mut page = HistoryPage::new(Language::ZhCn);

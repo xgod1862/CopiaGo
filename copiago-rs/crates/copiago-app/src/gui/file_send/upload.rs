@@ -18,6 +18,25 @@ impl FileSender {
         matches!(&self.task, Task::Active { phase: Phase::Upload(task), .. } if task.receipt.as_ref().is_some_and(SaveReceipt::may_have_arrived))
     }
 
+    pub(in crate::gui) fn awaiting_receipt(&self) -> bool {
+        let Task::Active {
+            phase: Phase::Upload(task),
+            ..
+        } = &self.task
+        else {
+            return false;
+        };
+        // While more files are queued the same action cancels those files too.
+        if let Some(batch) = &self.batch {
+            return batch
+                .current()
+                .is_some_and(|(index, _, sent)| sent && index + 1 == batch.indices().end);
+        }
+        task.receipt
+            .as_ref()
+            .is_some_and(|r| r.requested() && r.sent())
+    }
+
     pub(in crate::gui) fn upload_status(&self) -> Option<(Option<u64>, Message, Option<f32>)> {
         let (cancel, detail, percent) = self.progress()?;
         let detail = if self.show_busy {

@@ -438,6 +438,8 @@ impl Host<'_> {
                 .cloned()
                 .or_else(|| connection.detail.clone()),
             upload_id: upload.as_ref().and_then(|(id, _, _)| *id),
+            upload_detail: upload.map(|(_, msg, _)| msg),
+            awaiting_receipt: self.sender.awaiting_receipt(),
             can_retry: self.settings.can_activate(SettingsAction::Retry),
         });
         self.history_page

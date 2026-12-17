@@ -190,9 +190,14 @@ fn new_send_retires_older_retry_actions_and_repaints_their_rows() {
 #[test]
 fn pinned_cancel_belongs_to_the_running_task_only() {
     let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_status(HistoryStatus {
+        upload_id: Some(44),
+        ..Default::default()
+    });
     let mut active = card(44, true, false, vec![row(RowState::Queued); 128]);
     let cancel = HistoryTarget::CancelBatch(44);
     page.upsert_card(active.clone());
+    assert_eq!(page.upload_without_card(), None);
     assert_eq!(
         page.activate(cancel, Instant::now()),
         Some(HistoryAction::CancelUpload(44))

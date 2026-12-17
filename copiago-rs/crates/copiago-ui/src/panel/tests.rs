@@ -51,6 +51,59 @@ fn bounds(view: &PanelView, now: Instant, target: HistoryTarget) -> Rect {
 }
 
 #[test]
+fn history_upload_has_a_cancel_control_only_for_the_current_task() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let mut page = sample();
+    let mut status = crate::history::HistoryStatus {
+        connection: crate::components::Status::Connected,
+        upload_id: Some(42),
+        ..Default::default()
+    };
+    page.set_status(status.clone());
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+    let action = HistoryAction::CancelUpload(42);
+    let target = HistoryTarget::Action(action);
+    let check = |view: &PanelView, label: &str| {
+        let controls = view.controls(now);
+        let control = controls
+            .iter()
+            .find(|c| c.target == target)
+            .expect("history send cancellation");
+        assert!(control.enabled);
+        assert_eq!(control.label, label);
+        let b = control.bounds.unwrap();
+        assert_eq!(
+            view.hit(Vector2::new(b.x + 15.0, b.y + 15.0), now),
+            Some(target)
+        );
+    };
+    check(&view, "取消发送");
+    assert_eq!(page.activate(target, now), Some(action));
+    status.awaiting_receipt = true;
+    page.set_status(status.clone());
+    view.refresh(&scene, &page, &layout, now)?;
+    check(&view, "停止等待");
+    assert_eq!(page.activate(target, now), Some(action));
+    status.awaiting_receipt = false;
+    status.upload_id = Some(43);
+    page.set_status(status.clone());
+    assert_eq!(page.activate(target, now), None);
+    status.upload_id = None;
+    page.set_status(status);
+    view.refresh(&scene, &page, &layout, now)?;
+    assert_eq!(page.activate(target, now), None);
+    assert!(
+        view.controls(now)
+            .iter()
+            .any(|c| c.enabled && c.target == HistoryTarget::Action(HistoryAction::ChooseFiles))
+    );
+    Ok(())
+}
+
+#[test]
 fn pinned_text_folds_without_jumping_or_displacing_the_next_row() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let mut page = sample();

@@ -213,6 +213,8 @@ pub struct HistoryStatus {
     pub device_name: String,
     pub detail: Option<Message>,
     pub upload_id: Option<u64>,
+    pub upload_detail: Option<Message>,
+    pub awaiting_receipt: bool,
     pub can_retry: bool,
 }
 
@@ -223,6 +225,8 @@ impl Default for HistoryStatus {
             device_name: String::new(),
             detail: None,
             upload_id: None,
+            upload_detail: None,
+            awaiting_receipt: false,
             can_retry: false,
         }
     }
@@ -550,6 +554,12 @@ impl HistoryPage {
 
     pub fn remove_card(&mut self, id: u64) {
         self.cards.retain(|entry| entry.card.id != id);
+    }
+
+    /// A send from PC history reports on its row and has no card of its own.
+    pub(crate) fn upload_without_card(&self) -> Option<u64> {
+        let id = self.status.upload_id?;
+        (!self.cards.iter().any(|entry| entry.card.task == id)).then_some(id)
     }
 
     pub(crate) fn active_batch(&self) -> Option<&Card> {
@@ -1004,7 +1014,10 @@ impl HistoryPage {
                         .row_action(i)
                         .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
-            HistoryAction::CancelUpload(id) => card(id).is_some_and(|card| card.action().is_some()),
+            HistoryAction::CancelUpload(id) => {
+                self.status.upload_id == Some(id)
+                    && card(id).is_none_or(|card| card.action().is_some())
+            }
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),

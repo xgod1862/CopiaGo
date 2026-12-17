@@ -24,7 +24,7 @@ use crate::{
     composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
     history::{HistoryAction, HistoryPage, HistoryTarget},
     page_transition::{crossfade, slide_indicator},
-    stream::{Filter, composer_hint},
+    stream::{Filter, batch::CardAction, composer_hint},
 };
 
 const FILTERS: [(Filter, &str); 3] = [
@@ -386,7 +386,7 @@ impl Chrome {
 
         // Composer.
         let connected = status.connection == Status::Connected;
-        let sending = status.upload_id.is_some();
+        let sending = status.upload_id.is_some() || status.upload_detail.is_some();
         // When the card cannot fit, expose progress and cancellation even
         // while the user is reading another part of the stream.
         let mut hint = composer_hint(connected, sending)
@@ -395,7 +395,20 @@ impl Chrome {
         let mut target = HistoryTarget::Action(HistoryAction::ChooseFiles);
         let mut caption = tr!(language, "发送文件").into_owned();
         let mut enabled = connected && !sending;
-        if let Some(card) = page.active_batch()
+        if let Some(id) = page.upload_without_card() {
+            let action = if status.awaiting_receipt {
+                CardAction::StopWaiting
+            } else {
+                CardAction::Cancel
+            };
+            target = HistoryTarget::Action(HistoryAction::CancelUpload(id));
+            caption = action.label().render(language).into_owned();
+            enabled = true;
+            if let Some(detail) = &status.upload_detail {
+                hint = detail.render(language).into_owned();
+            }
+        } else if let Some(card) = page.active_batch()
+            && status.upload_id == Some(card.task)
             && super::card::Shape::of(card, language, measure)?.height() > layout.viewport().height
             && let Some(action) = card.action()
         {

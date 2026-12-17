@@ -2,17 +2,19 @@
 
 2026-12-16 后续统一指令的协议、生成与升级验证见[单指令 V2](../copiago-rs/docs/qa/unified-shortcut.md)。下方的三个实验副本只用于旧实验对照。
 
-Windows 接手后的实际进度见[本轮联调记录](../copiago-rs/docs/qa/windows-20261216.md)。以下为首次交接时的背景。
+[本期路线图](roadmap.md)已随 [CopiaGo 1.4.1](https://github.com/xgod1862/CopiaGo/releases/tag/v1.4.1) 完成。当前版本请参考[文件发送指南](../copiago-rs/docs/qa/windows-to-iphone.md)、[真机联调](../copiago-rs/docs/qa/windows-20261216.md)和[无线恢复记录](../copiago-rs/docs/qa/windows-20261217-reconnect.md)。
 
-2026-12-16 · 交接分支 `xgod/roadmap-windows-qa` · 基于 CopiaGo 1.4.0 · 尚未发布
+## 首次交接归档（2026-12-16）
 
-**下一步是在 Windows x64 上从源码构建，执行原生测试，然后用真实 iPhone 验收。** 五项功能和交叉修复已集成在同一分支。无需其他工作树、之前的对话、安装包或预生成样本。应用版本号仍为 1.4.0，测试时用 Git 提交号区分构建。
+当时的交接分支为 `xgod/roadmap-windows-qa`，基于 CopiaGo 1.4.0。以下为发布前的原始步骤。
+
+当时的目标是在 Windows x64 上从源码构建，执行原生测试，然后用真实 iPhone 验收。五项功能和交叉修复已集成在同一分支。无需其他工作树、之前的对话、安装包或预生成样本。应用版本号仍为 1.4.0，测试时用 Git 提交号区分构建。
 
 ## 首次接手
 
 1. 在 CopiaGo 仓库根目录运行 `git status --short --branch`、`git remote get-url origin` 和 `git log -1 --oneline`。确认远端是 `xgod1862/CopiaGo`。如果本机有未提交改动，保留原目录，使用独立检出。切勿覆盖、清理或强制重置已有工作。
 2. 交接分支已包含全部五项。已有分支用 `git merge --ff-only origin/xgod/roadmap-windows-qa` 同步，首次检出见下方命令。若本地已分叉，先检查差异。记录本次 HEAD 与远端是否一致。
-3. 读取[路线图及验收条件](roadmap.md)和 [Windows 联调清单](../copiago-rs/docs/qa/roadmap-windows.md)。先做不依赖手机的检查。发现失败时保留原始错误，区分工具链问题和代码问题，按当前授权修复、补回归并复测。没有手机时仍可完成构建、自动化和获授权的桌面测试。
+3. 读取[原路线图及验收条件](https://github.com/xgod1862/CopiaGo/blob/v1.4.1/docs/roadmap.md)和 [Windows 联调清单](../copiago-rs/docs/qa/roadmap-windows.md)。先做不依赖手机的检查。发现失败时保留原始错误，区分工具链问题和代码问题，按当前授权修复、补回归并复测。没有手机时仍可完成构建、自动化和获授权的桌面测试。
 
 ```powershell
 git fetch origin xgod/roadmap-windows-qa

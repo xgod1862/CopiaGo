@@ -5,20 +5,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use copiago_core::{history::Source, tr};
+use copiago_core::tr;
 use copiago_ui::{
     animation::{Animator, MotionPolicy},
     components::Rect,
     composition::{CompositionThread, POPUP_SETTINGS_CHANGED, PopupBounds, PopupHost, PopupScene},
     focus::{FocusElement, FocusEvent, FocusId, FocusRole},
-    history::{
-        HistoryAction, HistoryLayout, HistoryPage, HistoryTarget, HistoryView, ThumbnailPixels,
-        ThumbnailRequest,
-    },
+    history::{HistoryAction, HistoryPage, HistoryTarget},
     page_transition::{PageDirection, crossfade, transition_pages},
+    panel::{PanelLayout, PanelView, ThumbnailPixels, ThumbnailRequest},
     settings_page::{
         ControlRole, SettingsAction, SettingsLayout, SettingsScreen, SettingsState, SettingsView,
     },
+    stream::Filter,
 };
 use copiago_win::{image::decode_scaled, tray::Tray};
 use windows::{
@@ -98,6 +97,8 @@ pub(super) struct Popup<'a> {
     height: f32,
     available_height: f32,
     resize: Option<HeightTransition>,
+    /// A dialog opened from the panel, such as the file picker, has focus.
+    held: bool,
 }
 
 impl<'a> Popup<'a> {
@@ -119,6 +120,7 @@ impl<'a> Popup<'a> {
             height: 0.0,
             available_height: 0.0,
             resize: None,
+            held: false,
         }
     }
 
@@ -128,6 +130,15 @@ impl<'a> Popup<'a> {
 
     pub fn screen(&self) -> Screen {
         self.screen
+    }
+
+    /// Keeps the panel open while a dialog it opened has focus, so choosing
+    /// files does not collapse it. Releasing restores focus-loss dismissal.
+    pub fn hold_open(&mut self, held: bool) {
+        self.held = held;
+        if let Some(host) = &self.host {
+            host.set_dismiss_on_focus_loss(self.screen != Screen::Guide && !held);
+        }
     }
 
     pub fn show(
@@ -142,7 +153,7 @@ impl<'a> Popup<'a> {
             if self.screen == screen {
                 self.clear_pointer();
                 if let Some(view) = &mut self.view {
-                    view.restore_scroll(0.0, now)?;
+                    view.scroll_to_start(now)?;
                 }
                 self.render(models, now)?;
             } else {
@@ -170,7 +181,7 @@ impl<'a> Popup<'a> {
                 empty.insert(host)
             }
         };
-        host.set_dismiss_on_focus_loss(screen != Screen::Guide);
+        host.set_dismiss_on_focus_loss(screen != Screen::Guide && !self.held);
         let anchor = tray.icon_rect().ok().map(|rect| RECT {
             left: rect.left,
             top: rect.top,
@@ -218,7 +229,7 @@ impl<'a> Popup<'a> {
         self.schedule_frames(now);
         let host = self.host.as_mut().unwrap();
         let previous = self.view.as_ref().unwrap();
-        host.set_dismiss_on_focus_loss(screen != Screen::Guide);
+        host.set_dismiss_on_focus_loss(screen != Screen::Guide && !self.held);
         let scene = host.scene().unwrap();
         let view = PageView::new(scene, screen, &layout, &models, self.policy, now)?;
         transition_pages(
@@ -246,9 +257,7 @@ impl<'a> Popup<'a> {
         if self.viewport != layout.viewport() && !view.can_refresh(&layout) {
             let scroll = view.scroll_offset();
             let mut next = PageView::new(scene, self.screen, &layout, &models, self.policy, now)?;
-            if !matches!(&layout, Layout::History(history) if history.scrolls_feedback()) {
-                next.restore_scroll(scroll, now)?;
-            }
+            next.restore_scroll(scroll, now)?;
             crossfade(
                 &next.animator,
                 scene.content(),
@@ -652,7 +661,7 @@ impl<'a> Popup<'a> {
                 view.refresh_thumbnails(scene, models.history, now, |request| {
                     thumbnail(models.store, request)
                 })?;
-                let controls = view.controls(models.history, now);
+                let controls = view.controls(now);
                 let list = FocusId(0);
                 let mut last_row = None;
                 let mut list_published = false;
@@ -675,11 +684,7 @@ impl<'a> Popup<'a> {
                             last_row = Some(id);
                             (FocusRole::ListItem, Some(list))
                         }
-                        HistoryTarget::Action(
-                            HistoryAction::Copy(_)
-                            | HistoryAction::Send(_)
-                            | HistoryAction::Delete(_),
-                        ) => (FocusRole::Button, last_row),
+                        _ if control.row.is_some() => (FocusRole::Button, last_row),
                         _ => (FocusRole::Button, None),
                     };
                     elements.push(FocusElement {
@@ -688,7 +693,7 @@ impl<'a> Popup<'a> {
                         name: control.label,
                         role,
                         bounds: control.bounds,
-                        enabled: true,
+                        enabled: control.enabled,
                     });
                 }
             }
@@ -709,8 +714,12 @@ fn key_input(message: &MSG, screen: Screen, models: &Models<'_>) -> Input {
         Screen::History => match key {
             key if key == VK_UP.0 => return Input::MoveSelection(-1),
             key if key == VK_DOWN.0 => return Input::MoveSelection(1),
-            key if key == VK_LEFT.0 => Some(HistoryTarget::Tab(Source::Phone)),
-            key if key == VK_RIGHT.0 => Some(HistoryTarget::Tab(Source::Pc)),
+            key if key == VK_LEFT.0 => {
+                Some(HistoryTarget::Filter(cycle(models.history.filter(), -1)))
+            }
+            key if key == VK_RIGHT.0 => {
+                Some(HistoryTarget::Filter(cycle(models.history.filter(), 1)))
+            }
             key if key == VK_DELETE.0 => models
                 .history
                 .selected()
@@ -735,6 +744,13 @@ fn key_input(message: &MSG, screen: Screen, models: &Models<'_>) -> Input {
         _ => None,
     };
     target.map_or(Input::Dispatch, Input::Target)
+}
+
+/// Left and Right step through the header's filter segments, stopping at the ends.
+fn cycle(filter: Filter, step: isize) -> Filter {
+    const ORDER: [Filter; 3] = [Filter::All, Filter::Phone, Filter::Pc];
+    let index = ORDER.iter().position(|f| *f == filter).unwrap_or(0);
+    ORDER[index.saturating_add_signed(step).min(ORDER.len() - 1)]
 }
 
 fn control_down() -> bool {
@@ -784,16 +800,14 @@ impl HeightTransition {
 }
 
 enum Layout {
-    History(Box<HistoryLayout>),
+    History(Box<PanelLayout>),
     Settings(SettingsLayout),
 }
 
 impl Layout {
     fn new(screen: Screen, models: &Models<'_>, available_height: f32) -> Result<Self> {
         Ok(if screen == Screen::History {
-            Self::History(Box::new(
-                models.history.layout_with_limit(available_height)?,
-            ))
+            Self::History(Box::new(PanelLayout::new(models.history, available_height)))
         } else {
             Self::Settings(SettingsLayout::measure(
                 models.settings,
@@ -819,7 +833,7 @@ impl Layout {
 }
 
 enum Body {
-    History(Box<HistoryView>),
+    History(Box<PanelView>),
     Settings(Box<SettingsView>),
 }
 
@@ -839,7 +853,7 @@ impl PageView {
     ) -> Result<Self> {
         let animator = Animator::new(scene.compositor(), policy)?;
         let body = match layout {
-            Layout::History(layout) => Body::History(Box::new(HistoryView::new(
+            Layout::History(layout) => Body::History(Box::new(PanelView::new(
                 scene,
                 models.history,
                 layout,
@@ -913,6 +927,14 @@ impl PageView {
         match &mut self.body {
             Body::History(view) => view.restore_scroll(offset, now),
             Body::Settings(view) => view.restore_scroll(offset, now),
+        }
+    }
+
+    /// Reopening shows the newest item on the history page and the top of a settings page.
+    fn scroll_to_start(&mut self, now: Instant) -> Result<()> {
+        match &mut self.body {
+            Body::History(view) => view.restore_scroll(f32::MAX, now),
+            Body::Settings(view) => view.restore_scroll(0.0, now),
         }
     }
 

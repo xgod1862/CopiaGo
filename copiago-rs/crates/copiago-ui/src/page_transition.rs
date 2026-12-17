@@ -14,7 +14,7 @@ const PAGE_SHIFT_DIPS: f32 = 28.0;
 const PAGE_IN: Tween = Tween::new(320).enter();
 const PAGE_FADE_IN: Tween = Tween::delayed(200, 70);
 const PAGE_OUT: Tween = Tween::new(140).exit();
-const INDICATOR_MOTION: Tween = Tween::new(280);
+pub(crate) const INDICATOR_MOTION: Tween = Tween::new(280);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageDirection {
@@ -90,6 +90,6 @@ pub fn crossfade(
     })
 }
 
-const CROSSFADE_IN: Tween = Tween::new(180);
+pub(crate) const CROSSFADE_IN: Tween = Tween::new(180);
 /// Starts once the incoming copy is opaque, so it only shows where the new copy is empty.
-const CROSSFADE_OUT: Tween = Tween::delayed(120, 180);
+pub(crate) const CROSSFADE_OUT: Tween = Tween::delayed(120, 180);

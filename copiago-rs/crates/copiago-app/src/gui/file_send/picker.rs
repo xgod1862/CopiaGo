@@ -49,6 +49,7 @@ impl Host<'_> {
             started,
             invalidated: false,
         });
+        self.popup.hold_open(true);
         diagnostic::event(format_args!("event=file_picker stage=open"));
     }
 
@@ -71,8 +72,10 @@ impl Host<'_> {
         {
             self.history_notice = None;
         }
-        // The shell dismissed the popup on focus loss. Return to the task panel.
+        // The panel stayed open behind the dialog. Take focus back before
+        // focus loss may dismiss it again; reopen it if it was closed meanwhile.
         self.show(crate::gui::Screen::History, now, "file_dialog");
+        self.popup.hold_open(false);
         match answer {
             Ok(paths) if paths.is_empty() => {
                 diagnostic::event(format_args!(

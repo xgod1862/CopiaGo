@@ -1,6 +1,7 @@
 //! Both the tray picker and PC history submit explicit, in-memory send requests.
 mod archive;
 mod batch;
+mod card;
 mod picker;
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,7 @@ use copiago_core::{
     files::human_size,
     i18n::{Message, message},
 };
-use copiago_ui::history::{FileHint, FileResult, FileRetry, HistoryRowId, StatusTone};
+use copiago_ui::history::{FileHint, HistoryRowId, StatusTone};
 use std::{
     collections::HashSet,
     fs,
@@ -156,6 +157,7 @@ pub(super) struct FileSender {
     show_busy: bool,
     paste_result: Option<u64>,
     pub(super) target_epoch: u64,
+    track: card::CardTrack,
 }
 
 impl FileSender {
@@ -169,34 +171,8 @@ impl FileSender {
             show_busy: false,
             paste_result: None,
             target_epoch: 0,
+            track: card::CardTrack::default(),
         }
-    }
-
-    pub(super) fn result(&self) -> Option<FileResult> {
-        let Task::Finished {
-            id,
-            notice: (notice, tone),
-            retry,
-            ..
-        } = &self.task
-        else {
-            return None;
-        };
-        Some(FileResult {
-            id: *id,
-            notice: self.batch_notice(notice, retry.as_ref().map(|r| r.0)),
-            tone: *tone,
-            retry: retry.as_ref().map(|(how, _)| match how {
-                Retry::Zip => FileRetry::Zip,
-                Retry::Same => FileRetry::Same,
-                Retry::Item(i) => FileRetry::Item(
-                    *i,
-                    self.batch
-                        .as_ref()
-                        .is_some_and(|b| b.next_retry(*i, true).is_some()),
-                ),
-            }),
-        })
     }
 
     pub(super) fn result_for_row(&self, row: HistoryRowId) -> Option<u64> {
@@ -443,6 +419,13 @@ impl Host<'_> {
         let wake = self.sender.wake;
         let started = Instant::now();
         let id = self.pushes.allocate();
+        self.sender.track.start(
+            id,
+            &request,
+            batch.as_ref(),
+            previous,
+            self.settings.language(),
+        );
         if let Some(previous) = previous {
             diagnostic::event(format_args!(
                 "event=file_push id={id} stage=retry previous_id={previous} mode={:?}",
@@ -703,6 +686,9 @@ impl Host<'_> {
                     PrepareError::Storage | PrepareError::NoSpace(_) | PrepareError::WorkerExited
                 )
                 .then_some(Retry::Same);
+                if err == PrepareError::InvalidShortcutName && self.sender.batch.is_none() {
+                    self.sender.track.outcome = Some(copiago_ui::stream::batch::RowState::Rejected);
+                }
                 if let Some(row) = self.fail_file(id, err.notice(), retry)
                     && err == PrepareError::NeedsShortcut
                 {
@@ -760,6 +746,7 @@ impl Host<'_> {
                 "event=file_push id={id} stage=finished result=launch_unknown save=unconfirmed"
             ));
             let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
+            self.sender.track.outcome = Some(copiago_ui::stream::batch::RowState::Unconfirmed);
             self.sender
                 .task
                 .finish(id, None, (notice.clone(), StatusTone::Warning));

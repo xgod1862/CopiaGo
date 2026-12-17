@@ -36,13 +36,28 @@ impl Host<'_> {
 
     fn history_action(&mut self, action: HistoryAction, now: Instant) {
         match action {
+            HistoryAction::LoadText(row) => match self.history.get(row.id) {
+                Ok(Some(copiago_core::history::StoredClip::Text(text))) => {
+                    self.history_page.show_text(row, text);
+                }
+                result => {
+                    let (reason, kind, os_code) = match result {
+                        Ok(None) => ("missing", None, None),
+                        Ok(Some(_)) => ("type_mismatch", None, None),
+                        Err(err) => ("io", Some(err.kind()), err.raw_os_error()),
+                    };
+                    diagnostic::event(format_args!(
+                        "event=history_read_failed stage=expand reason={reason} kind={kind:?} os_code={os_code:?}"
+                    ));
+                    self.set_status(message!("无法读取历史"), StatusTone::Warning);
+                }
+            },
             HistoryAction::ChooseFiles => self.choose_files(),
-            HistoryAction::SelectItem(id, forward) => self.select_batch_item(id, forward),
             HistoryAction::RetryItem(id, i) => self.retry_batch_item(id, i),
             HistoryAction::RetryFile(id) => self.retry_file(id),
-            HistoryAction::DismissFile(id) => self.dismiss_file(id),
             HistoryAction::FileHint(action) => {
-                let Some(row) = self.history_page.selected() else {
+                // The hint sits under the row that was sent, wherever the keyboard row is.
+                let Some((row, _)) = self.history_page.file_hint_row() else {
                     return;
                 };
                 diagnostic::event(format_args!("event=file_hint action={action:?}"));

@@ -539,7 +539,7 @@ impl Host<'_> {
             PhoneClip::Ignore => return,
             PhoneClip::Filtered(kind) => {
                 diagnostic::event(format_args!("event=pull_filtered kind={}", kind.as_str()));
-                self.set_status(filtered_to_pc(kind), StatusTone::Muted);
+                self.explain(filtered_to_pc(kind));
                 return;
             }
             PhoneClip::Hold(kind) => {
@@ -720,7 +720,7 @@ impl Host<'_> {
         let reason = match decision {
             OfferDecision::Ignore => {
                 diagnostic::event(format_args!("event=pull_filtered kind=file"));
-                self.set_status(filtered_to_pc(SyncKind::File), StatusTone::Muted);
+                self.explain(filtered_to_pc(SyncKind::File));
                 return;
             }
             OfferDecision::TooLarge => {

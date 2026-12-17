@@ -67,49 +67,11 @@ pub(super) fn prepare(
     Ok(Payload::Batch(files))
 }
 
-impl FileSender {
-    /// The selected filename stays in the panel, never in diagnostics or notifications.
-    pub(super) fn batch_notice(&self, summary: &Message, retry: Option<Retry>) -> Message {
-        if let Some(batch) = &self.batch
-            && let Some(Retry::Item(i)) = retry
-            && let Some((name, result)) = batch.results().nth(i)
-        {
-            let status = match result {
-                ItemResult::Saved => return summary.clone(),
-                ItemResult::Failed => message!("失败"),
-                ItemResult::Pending => message!("未开始"),
-                ItemResult::Unconfirmed => message!("保存未确认，重试可能产生副本"),
-            };
-            return message!(
-                "{summary} · 第 {item} 项（{status}）{name}",
-                summary = summary.clone(),
-                item = i + 1,
-                status = status,
-                name = name
-            );
-        }
-        summary.clone()
-    }
-}
-
 impl Host<'_> {
-    pub(in crate::gui) fn select_batch_item(&mut self, id: u64, forward: bool) {
-        if let Some(batch) = &self.sender.batch
-            && let Task::Finished {
-                id: current,
-                retry: Some((Retry::Item(index), _)),
-                ..
-            } = &mut self.sender.task
-            && *current == id
-            && let Some(i) = batch.next_retry(*index, forward)
-        {
-            *index = i;
-        }
-    }
-
     pub(in crate::gui) fn retry_batch_item(&mut self, id: u64, index: usize) {
         if self.settings.settings().file_shortcut
-            && matches!(&self.sender.task, Task::Finished {retry: Some((Retry::Item(i), _)), ..} if *i == index)
+            // Any unsaved row of the finished batch can be retried, not only the first failure.
+            && matches!(&self.sender.task, Task::Finished {retry: Some((Retry::Item(_), _)), ..})
             && let Some(request) = self.sender.task.retry(id)
             && let Some(batch) = self.sender.batch.as_ref().and_then(|b| b.retry(index))
         {
@@ -183,6 +145,8 @@ impl Host<'_> {
         let rejected = matches!(phase, Phase::Preparing(_))
             .then(|| batch.rejected_source())
             .flatten();
+        self.sender.track.rejected = rejected.zip(reason.clone());
+        self.sender.track.cancelled = cause == "cancelled";
         if let Some(reason) = reason
             && retry.is_some()
             && (unknown == 0 || stage == "prepare" || cause == "no_request" || cause == "failed")
@@ -204,7 +168,6 @@ impl Host<'_> {
             rejected.map(|i| i + 1)
         ));
         let tone = if retry.is_none() {
-            self.sender.batch = None;
             StatusTone::Success
         } else {
             StatusTone::Warning
@@ -225,6 +188,8 @@ impl Host<'_> {
             );
         }
         self.sender.task.finish(id, retry, (notice.clone(), tone));
+        // Seal the card's rows now: callers may drop the batch right after this.
+        self.publish_card();
         if matches!(self.sender.task, Task::Finished { retry: None, .. }) {
             self.sender.batch = None;
         }

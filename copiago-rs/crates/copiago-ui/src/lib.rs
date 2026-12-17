@@ -14,6 +14,8 @@ pub mod history;
 #[cfg(windows)]
 pub mod page_transition;
 #[cfg(windows)]
+pub mod panel;
+#[cfg(windows)]
 pub mod settings_page;
 #[cfg(windows)]
 mod shortcut;

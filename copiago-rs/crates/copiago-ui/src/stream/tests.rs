@@ -469,6 +469,42 @@ fn every_stream_string_is_translated() {
     assert!(missing.is_empty(), "missing English: {missing:?}");
 }
 
+/// The panel looks labels up from tables, so check every Chinese literal in
+/// its code, not only macro arguments. Comments and tests are not scanned.
+#[test]
+fn every_panel_string_is_translated() {
+    let sources = [
+        include_str!("../history.rs"),
+        include_str!("../panel.rs"),
+        include_str!("../panel/card.rs"),
+        include_str!("../panel/chrome.rs"),
+        include_str!("../panel/items.rs"),
+        include_str!("../panel/widgets.rs"),
+        include_str!("../../../copiago-app/src/gui/file_send/card.rs"),
+        include_str!("../settings_page/view/form.rs"),
+    ];
+    // Language names are shown in their own language.
+    let native = ["简体中文"];
+    let mut missing = Vec::new();
+    for source in sources {
+        for line in source.lines() {
+            let code = line.split("//").next().unwrap_or_default();
+            for (i, literal) in code.split('"').enumerate() {
+                if i % 2 == 1
+                    && literal
+                        .chars()
+                        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                    && !native.contains(&literal)
+                    && tr!(Language::En, literal) == literal
+                {
+                    missing.push(literal.to_owned());
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing English: {missing:?}");
+}
+
 #[test]
 fn a_clipboard_paste_is_sent_not_saved() {
     let pasted = card(vec![row("a.pdf", 1, RowState::Delivered)], true);

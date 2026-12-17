@@ -225,7 +225,11 @@ impl Drawing {
         style: TextStyle,
         max_lines: u8,
     ) -> Result<TextSurface> {
-        let text = text_units(text);
+        let text = if max_lines > 1 {
+            text.encode_utf16().collect()
+        } else {
+            text_units(text)
+        };
         self.rasterize(
             compositor,
             scale,

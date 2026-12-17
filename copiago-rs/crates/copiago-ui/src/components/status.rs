@@ -206,7 +206,7 @@ fn configure_dot(animator: &Animator, dot: &Visual, status: Status, pop: bool) -
     if !animator.policy().allows_motion() {
         return Ok(());
     }
-    if status == Status::Connecting {
+    if matches!(status, Status::Connecting | Status::Reconnecting) {
         let compositor = animator.compositor();
         let pulse = compositor.CreateScalarKeyFrameAnimation()?;
         let scale = compositor.CreateVector3KeyFrameAnimation()?;

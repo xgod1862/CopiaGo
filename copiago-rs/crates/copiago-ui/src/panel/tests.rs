@@ -1,0 +1,175 @@
+use std::time::Duration;
+
+use super::*;
+use crate::{composition::CompositionThread, history::HistoryList};
+use copiago_core::history::Entry;
+
+fn pc(id: i64) -> HistoryRowId {
+    HistoryRowId {
+        source: Source::Pc,
+        id,
+    }
+}
+
+fn sample() -> HistoryPage {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut entries: Vec<_> = (1..=16)
+        .rev()
+        .map(|id| Entry {
+            id,
+            created: format!("2026-12-17T12:{id:02}"),
+            kind: "text".into(),
+            preview: b"test".to_vec(),
+            chars: Some(4),
+            ..Default::default()
+        })
+        .collect();
+    entries[1].kind = "pc_files".into();
+    entries[1].preview = b"notes.txt".to_vec();
+    entries[2].preview = "文".repeat(96).into_bytes();
+    entries[2].chars = Some(226);
+    page.set_entries(
+        HistoryList {
+            enabled: true,
+            entries: Vec::new(),
+        },
+        HistoryList {
+            enabled: true,
+            entries,
+        },
+    );
+    page
+}
+
+fn bounds(view: &PanelView, now: Instant, target: HistoryTarget) -> Rect {
+    view.controls(now)
+        .into_iter()
+        .find(|c| c.target == target)
+        .unwrap()
+        .bounds
+        .unwrap()
+}
+
+#[test]
+fn pinned_text_folds_without_jumping_or_displacing_the_next_row() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let mut page = sample();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Full, now)?;
+    let text = HistoryTarget::Row(pc(14));
+    let file = HistoryTarget::Row(pc(15));
+    let next = bounds(&view, now, file);
+    let folded = bounds(&view, now, text);
+    page.show_text(pc(14), "文".repeat(226));
+    view.refresh(&scene, &page, &layout, now)?;
+    let duration = Duration::from_millis(MOVE.duration_ms.into());
+    let expanded = bounds(&view, now + duration, text);
+    assert!(expanded.y < folded.y);
+    let toggle = HistoryTarget::Expand(pc(14));
+    let link = bounds(&view, now + duration, toggle);
+    let check_motion = |view: &PanelView, start: Instant, from: Rect, to: Rect| {
+        assert_eq!(bounds(view, start, text), from);
+        assert_eq!(bounds(view, start + duration, text), to);
+        let mid = bounds(view, start + duration / 2, text);
+        assert!(expanded.y < mid.y && mid.y < folded.y);
+        for step in 0..=15 {
+            let frame = start + duration * step / 15;
+            let row = bounds(view, frame, text);
+            assert!((row.bottom() - folded.bottom()).abs() < 0.01);
+            assert!((bounds(view, frame, file).y - next.y).abs() < 0.01);
+            assert_eq!(
+                view.hit(Vector2::new(300.0, next.y + 10.0), frame),
+                Some(file)
+            );
+            assert_eq!(
+                view.hit(Vector2::new(link.x + 10.0, link.y + 10.0), frame),
+                Some(toggle)
+            );
+        }
+    };
+    check_motion(&view, now, folded, expanded);
+    let collapse = now + duration;
+    page.activate(toggle, collapse);
+    view.refresh(&scene, &page, &layout, collapse)?;
+    check_motion(&view, collapse, expanded, folded);
+    // Reverse a collapse before it completes, without resetting either edge.
+    let reverse = collapse + duration / 4;
+    let before = bounds(&view, reverse, text);
+    page.show_text(pc(14), "文".repeat(226));
+    view.refresh(&scene, &page, &layout, reverse)?;
+    check_motion(&view, reverse, before, expanded);
+    Ok(())
+}
+
+#[test]
+fn folding_respects_manual_scroll_and_reduced_motion() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let mut page = sample();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+    let offset = view.scroll_offset() - 64.0;
+    view.restore_scroll(offset, now)?;
+    let text = HistoryTarget::Row(pc(14));
+    let before = bounds(&view, now, text);
+    page.show_text(pc(14), "文".repeat(226));
+    view.refresh(&scene, &page, &layout, now)?;
+    let expanded = bounds(&view, now, text);
+    assert_eq!(expanded.y, before.y);
+    assert!(expanded.height > before.height);
+    page.activate(HistoryTarget::Expand(pc(14)), now);
+    view.refresh(&scene, &page, &layout, now)?;
+    assert_eq!(bounds(&view, now, text), before);
+    assert_eq!(view.scroll_offset(), offset);
+    Ok(())
+}
+
+#[test]
+fn pc_file_uses_the_same_hover_actions_as_text() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let page = sample();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Full, now)?;
+    for id in [pc(15), pc(16)] {
+        let row = HistoryTarget::Row(id);
+        let send = HistoryTarget::Action(HistoryAction::Send(id));
+        assert_eq!(
+            view.controls(now)
+                .iter()
+                .filter(|c| c.target == send)
+                .count(),
+            1
+        );
+        let actions: Vec<_> = view
+            .controls(now)
+            .into_iter()
+            .filter(|c| c.row == Some(id))
+            .collect();
+        assert_eq!(actions.len(), 3);
+        view.set_interaction(Some(row), None, now)?;
+        let mut right = 0.0;
+        for (control, action) in actions.iter().zip([
+            HistoryAction::Copy(id),
+            HistoryAction::Send(id),
+            HistoryAction::Delete(id),
+        ]) {
+            let rect = control.bounds.unwrap();
+            assert!(rect.x > right);
+            right = rect.right();
+            let point = Vector2::new(rect.x + 14.0, rect.y + 14.0);
+            assert_eq!(view.hit(point, now), Some(HistoryTarget::Action(action)));
+        }
+        view.set_interaction(None, None, now)?;
+        let send = actions[1].bounds.unwrap();
+        assert_eq!(
+            view.hit(Vector2::new(send.x + 14.0, send.y + 14.0), now),
+            Some(row)
+        );
+    }
+    Ok(())
+}

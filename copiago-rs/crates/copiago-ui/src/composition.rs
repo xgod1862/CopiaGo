@@ -470,6 +470,12 @@ pub struct PopupScene {
 }
 
 impl PopupScene {
+    #[cfg(test)]
+    pub(crate) fn offscreen(bounds: PopupBounds) -> Result<Self> {
+        let placement = Placement::new(POINT::default(), bounds, DEFAULT_DPI)?;
+        Self::new(&Compositor::new()?, Rc::default(), placement)
+    }
+
     fn new(
         compositor: &Compositor,
         drawing: Rc<OnceCell<Drawing>>,

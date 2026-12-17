@@ -14,6 +14,8 @@ use copiago_core::{
     settings::{FILE_ASK_MB_CHOICES, PULL_TYPES, PUSH_TYPES, Settings, SettingsChange, SyncKind},
 };
 
+use crate::components::Status;
+
 mod update;
 mod view;
 pub use update::{UpdatePackage, UpdateStage, UpdateState, format_size};
@@ -342,12 +344,26 @@ impl SettingsState {
     pub fn set_connection(&mut self, connection: ConnectionState) {
         if self.connection.device != connection.device {
             self.cancel_confirmation();
+            self.retry_hint = None;
         }
         match connection.phase {
             ConnectionPhase::Waiting if connection.device.is_some() => {
-                self.retry_hint = connection.detail.clone();
+                self.retry_hint = Some(
+                    connection
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| message!("等待 iPhone 连接")),
+                );
             }
-            ConnectionPhase::Connecting if connection.device.is_some() => {}
+            ConnectionPhase::Connecting
+                if connection.device.is_some() && connection.progress.is_none() =>
+            {
+                if matches!(self.connection.phase, ConnectionPhase::Connected { .. })
+                    && self.connection.device == connection.device
+                {
+                    self.retry_hint = Some(message!("iPhone 已断开，正在自动重连"));
+                }
+            }
             _ => self.retry_hint = None,
         }
         if matches!(connection.phase, ConnectionPhase::Connected { .. }) {
@@ -380,6 +396,21 @@ impl SettingsState {
 
     pub fn retry_hint(&self) -> Option<&Message> {
         self.retry_hint.as_ref()
+    }
+
+    /// Waiting for the next attempt and dialing again are one recovery in the UI.
+    pub fn connection_status(&self) -> Status {
+        match self.connection.phase {
+            ConnectionPhase::Connected { .. } => Status::Connected,
+            ConnectionPhase::Waiting | ConnectionPhase::Connecting if self.retry_hint.is_some() => {
+                Status::Reconnecting
+            }
+            ConnectionPhase::Waiting
+            | ConnectionPhase::DeveloperMode
+            | ConnectionPhase::RetryRequired
+            | ConnectionPhase::Error => Status::Disconnected,
+            _ => Status::Connecting,
+        }
     }
 
     pub fn diagnosis(&self) -> Option<&Message> {
@@ -529,7 +560,8 @@ impl SettingsState {
             SettingsAction::Retry => {
                 !self.forgetting
                     && self.connection.driver != DriverState::Installing
-                    && self.connection.can_retry()
+                    && (self.connection.can_retry()
+                        || self.connection_status() == Status::Reconnecting)
             }
             SettingsAction::ForgetDevice => self.connection.device.is_some() && !self.forgetting,
             SettingsAction::InstallDriver => {

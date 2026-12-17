@@ -76,7 +76,7 @@ impl Builder<'_> {
             20.0,
             THEME.ink,
         )?;
-        let status = pill_status(self.state.connection().phase);
+        let status = self.state.connection_status();
         let pill = StatusPill::new(
             scene,
             self.animator,

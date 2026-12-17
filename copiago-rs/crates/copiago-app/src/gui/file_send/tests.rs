@@ -764,6 +764,49 @@ fn batch_reopens_only_selected_source_and_keeps_the_assigned_name() {
 }
 
 #[test]
+fn live_batch_progress_wins_over_the_interruption_result_until_finished() {
+    use copiago_core::i18n::Language;
+    use copiago_ui::stream::batch::RowState;
+    let request = Request::new(None, vec!["a".into(), "b".into()], Mode::Unified);
+    let batch = Batch::new(vec!["a".into(), "b".into()]).unwrap();
+    let mut sender = FileSender::new(WindowWaker::default());
+    sender
+        .track
+        .start(1, &request, Some(&batch), None, Language::ZhCn);
+    // A zero-byte source with the started marker set but no receipt yet.
+    // This is also the snapshot produced by rejecting a source before upload.
+    batch.reject(0);
+    sender.batch = Some(batch.clone());
+    sender.task = Task::Active {
+        id: 1,
+        request,
+        phase: Phase::Upload(ActiveUpload {
+            size: 0,
+            started: Instant::now(),
+            bundle: false,
+            receipt: None,
+            progress: Some(UploadProgress {
+                item: Some(0),
+                acknowledged: 0,
+                bytes_per_second: 0,
+            }),
+            cancel: None,
+        }),
+    };
+    let card = sender.refresh_card(true).unwrap();
+    assert!(matches!(card.rows[0].state, RowState::Sending { .. }));
+    assert_eq!(card.rows[1].state, RowState::Queued);
+    assert!(card.row_action(0).is_none());
+    batch.cancel();
+    sender
+        .task
+        .finish(1, None, (message!("发送失败"), StatusTone::Warning));
+    let finished = sender.refresh_card(true).unwrap();
+    assert_eq!(finished.rows[0].state, RowState::Failed);
+    assert_eq!(finished.rows[1].state, RowState::NotStarted);
+}
+
+#[test]
 fn empty_tunnel_progress_publishes_a_stage_without_a_percentage() {
     let dir = Fixture::new();
     let path = dir.sample("empty.bin", b"");

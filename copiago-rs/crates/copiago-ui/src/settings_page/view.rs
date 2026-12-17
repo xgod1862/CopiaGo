@@ -6,10 +6,13 @@ use copiago_core::{
     settings::SyncKind,
 };
 use windows::{
-    UI::{Color, Composition::ContainerVisual},
-    core::Result,
+    UI::{
+        Color,
+        Composition::{ContainerVisual, Visual},
+    },
+    core::{Interface, Result, h},
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Vector2, Vector3};
 
 use super::{
     ConnectionPhase, DriverState, SettingSwitch, SettingsAction, SettingsState, StartupState,
@@ -96,7 +99,7 @@ impl SettingsView {
     ) -> Result<Self> {
         let visual = holder(scene, Rect::new(0.0, 0.0, WIDTH, geometry.height))?;
         let layout = LayoutKey::new(state, screen, now);
-        let body = Body::new(scene, animator, state, &layout, geometry)?;
+        let body = Body::new(scene, animator, state, &layout, geometry, None)?;
         visual.Children()?.InsertAtTop(&body.visual)?;
         let mut view = Self {
             visual,
@@ -154,7 +157,15 @@ impl SettingsView {
             }
             self.geometry = geometry.clone();
         } else if next_layout != self.layout || geometry != &self.geometry {
-            let mut next = Body::new(scene, animator, state, &next_layout, geometry)?;
+            // The status pill continues from what it showed, so a connection change
+            // animates instead of swapping with the rebuilt page.
+            let pill_from = self
+                .body
+                .pill
+                .as_ref()
+                .filter(|_| next_layout.language == self.layout.language)
+                .map(|pill| (pill.status(), pill.label().to_owned()));
+            let mut next = Body::new(scene, animator, state, &next_layout, geometry, pill_from)?;
             let offset = self.body.scroll.offset_at(now);
             if offset > 0.0
                 && !(geometry.inline
@@ -164,12 +175,19 @@ impl SettingsView {
                 next.scroll.scroll_to(&snap, offset, now)?;
             }
             self.visual.SetSize(Vector2::new(WIDTH, geometry.height))?;
-            // Crossfade only when the status and feedback area changes in place. A click on
-            // a choice (language, synced types, size limit) rebuilds the same page with one
-            // control changed; fading the whole page for that reads as a flicker. A language
-            // change replaces every label at once, so it swaps instantly as well.
+            // Crossfade the whole page only when the status and feedback area changes in
+            // place. A click on a choice, the file mode or the forget button rebuilds the
+            // same page with a few rows changed: those rows morph (see `morph_blocks`), and
+            // fading the whole page instead would read as a flicker. A language change
+            // replaces every label at once, so it swaps instantly.
             let feedback_changed = geometry != &self.geometry;
-            if feedback_changed && next_layout.language == self.layout.language {
+            let same_language = next_layout.language == self.layout.language;
+            let morph = !feedback_changed
+                && same_language
+                && animator.policy().allows_motion()
+                && !self.body.blocks.is_empty()
+                && !next.blocks.is_empty();
+            if feedback_changed && same_language {
                 crate::page_transition::crossfade(
                     animator,
                     &self.visual,
@@ -177,12 +195,17 @@ impl SettingsView {
                     &next.visual,
                 )?;
             } else {
-                let children = self.visual.Children()?;
-                children.InsertAtTop(&next.visual)?;
-                children.Remove(&self.body.visual)?;
+                self.visual.Children()?.InsertAtTop(&next.visual)?;
             }
             self.geometry = geometry.clone();
-            self.body = next;
+            let shift = offset - next.scroll.target_offset();
+            let old = std::mem::replace(&mut self.body, next);
+            if morph {
+                morph_blocks(animator, &old, &self.body, shift)?;
+            }
+            if !(feedback_changed && same_language) {
+                self.visual.Children()?.Remove(&old.visual)?;
+            }
             let opening = matches!(
                 next_layout.content,
                 ContentKey::Settings {
@@ -399,6 +422,22 @@ struct Body {
     live_activity: Option<LiveLabel>,
     update_progress: Option<ProgressBar>,
     update_detail: Option<LiveLabel>,
+    /// Scrolled content in the order it was built, for `morph_blocks`.
+    blocks: Vec<Block>,
+}
+
+/// A run of scrolled content that moves as one when the page is rebuilt:
+/// a section title, a row, a card, or a group's background.
+struct Block {
+    key: String,
+    /// Differs whenever anything drawn in the block differs. A block whose
+    /// signature is unchanged only moves; otherwise it crossfades as it moves.
+    sig: String,
+    visual: Visual,
+    /// Top edge in content coordinates; the visual itself sits at offset zero.
+    top: f32,
+    /// A group background, which resizes instead of fading.
+    card: Option<(RoundedRectangle, Rect)>,
 }
 
 impl Body {
@@ -408,6 +447,7 @@ impl Body {
         state: &SettingsState,
         key: &LayoutKey,
         geometry: &SettingsLayout,
+        pill_from: Option<(Status, String)>,
     ) -> Result<Self> {
         let viewport = geometry.viewport;
         let mut body = Self {
@@ -422,6 +462,7 @@ impl Body {
             live_activity: None,
             update_progress: None,
             update_detail: None,
+            blocks: Vec::new(),
         };
         body.visual.Children()?.InsertAtTop(body.scroll.visual())?;
         let mut build = Builder {
@@ -431,7 +472,13 @@ impl Body {
             state,
             language: key.language,
             body: &mut body,
+            block: None,
+            pill_from,
         };
+        if matches!(key.content, ContentKey::Settings { .. }) {
+            // The pill animates itself, so the header never needs a crossfade.
+            build.begin("head".into(), String::new(), 0.0)?;
+        }
         let start = build.feedback(geometry)?;
         let bottom = match key.content {
             ContentKey::Settings { confirming, .. } => build.settings(confirming, start)?,
@@ -450,15 +497,64 @@ struct Builder<'a> {
     state: &'a SettingsState,
     language: Language,
     body: &'a mut Body,
+    /// The block that scrolled content is drawn into, if any.
+    block: Option<ContainerVisual>,
+    /// What the previous page's status pill showed, to animate from.
+    pill_from: Option<(Status, String)>,
 }
 
 impl Builder<'_> {
     fn target(&self, scrolled: bool) -> &ContainerVisual {
         if scrolled || self.body.scroll_all {
-            self.body.scroll.content()
+            self.block
+                .as_ref()
+                .unwrap_or_else(|| self.body.scroll.content())
         } else {
             &self.body.visual
         }
+    }
+
+    /// Starts a block: scrolled content drawn until the next `begin` or `end`
+    /// goes into it. `top` is where its content starts.
+    fn begin(&mut self, key: String, sig: String, top: f32) -> Result<()> {
+        let visual = holder(self.scene, Rect::new(0.0, 0.0, WIDTH, 1.0))?;
+        self.body
+            .scroll
+            .content()
+            .Children()?
+            .InsertAtTop(&visual)?;
+        self.body.blocks.push(Block {
+            key,
+            sig,
+            visual: visual.cast()?,
+            top,
+            card: None,
+        });
+        self.block = Some(visual);
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        self.block = None;
+    }
+
+    /// A group background behind rows already drawn, as its own block.
+    fn group_card(&mut self, key: String, bounds: Rect) -> Result<()> {
+        self.end();
+        let card = shape(self.scene, bounds, 16.0, THEME.card)?;
+        self.body
+            .scroll
+            .content()
+            .Children()?
+            .InsertAtBottom(&card.visual)?;
+        self.body.blocks.push(Block {
+            key,
+            sig: String::new(),
+            visual: card.visual.cast()?,
+            top: bounds.y,
+            card: Some((card, bounds)),
+        });
+        Ok(())
     }
 
     fn add_button(
@@ -515,6 +611,13 @@ enum Input {
         hovered: bool,
         policy: MotionPolicy,
     },
+    /// A whole row that selects one of several exclusive options.
+    Option {
+        bounds: Rect,
+        hover: RoundedRectangle,
+        hovered: bool,
+        selected: bool,
+    },
 }
 
 impl Control {
@@ -524,6 +627,9 @@ impl Control {
             Input::Toggle { toggle, .. } => ControlRole::Toggle {
                 checked: toggle.checked(),
             },
+            Input::Option { selected, .. } => ControlRole::Choice {
+                selected: *selected,
+            },
         }
     }
 
@@ -531,6 +637,7 @@ impl Control {
         match &self.input {
             Input::Button { button, .. } => button.enabled(),
             Input::Toggle { toggle, .. } => toggle.enabled(),
+            Input::Option { .. } => true,
         }
     }
 
@@ -538,6 +645,7 @@ impl Control {
         match &self.input {
             Input::Button { button, .. } => button.bounds(),
             Input::Toggle { toggle, .. } => toggle.bounds(),
+            Input::Option { bounds, .. } => *bounds,
         }
     }
 
@@ -575,8 +683,115 @@ impl Control {
                 }
                 Ok(())
             }
+            Input::Option {
+                hover,
+                hovered,
+                selected,
+                ..
+            } => {
+                // The chosen option does not invite another click.
+                let active = !*selected && interaction != Interaction::Idle;
+                if active != *hovered {
+                    let color = if active {
+                        THEME.card_hover
+                    } else {
+                        transparent(THEME.card_hover)
+                    };
+                    let timing = Tween::new(if active { 120 } else { 180 });
+                    animator.animate_color(&hover.brush, color, timing)?;
+                    *hovered = active;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// Old and new page share their geometry except for a few rows. Rows that
+/// kept their content glide to their new place; changed rows crossfade while
+/// they move; new rows fade in after the others start moving, removed rows
+/// fade out where they were; group backgrounds grow or shrink. `shift` is how
+/// far the new page scrolled less than the old one, so nothing jumps on screen.
+fn morph_blocks(animator: &Animator, old: &Body, next: &Body, shift: f32) -> Result<()> {
+    const MOVE: Tween = Tween::new(240);
+    const APPEAR: Tween = Tween::delayed(180, 80);
+    const VANISH: Tween = Tween::new(140).exit();
+    let content = next.scroll.content();
+    let children = content.Children()?;
+    let old_children = old.scroll.content().Children()?;
+    // Moves an old visual into the new page at the same place on screen.
+    let adopt = |visual: &Visual| -> Result<Vector3> {
+        old_children.Remove(visual)?;
+        let at = visual.Offset()?;
+        let at = Vector3::new(at.X, at.Y - shift, at.Z);
+        visual.SetOffset(at)?;
+        Ok(at)
+    };
+    for block in &next.blocks {
+        let previous = old.blocks.iter().find(|previous| previous.key == block.key);
+        if let Some((card, to)) = &block.card {
+            if let Some((_, from)) = previous.and_then(|previous| previous.card.as_ref()) {
+                let from = from.translated(Vector2::new(0.0, -shift));
+                if from != *to {
+                    card.geometry.SetSize(from.size())?;
+                    card.visual.SetSize(from.size())?;
+                    card.visual.SetOffset(xy(from.x, from.y))?;
+                    animator.animate_v2(
+                        &card.geometry.cast()?,
+                        h!("Size"),
+                        to.size(),
+                        MOVE,
+                        |size| card.geometry.SetSize(size),
+                    )?;
+                    animator.animate_v2(
+                        &card.visual.cast()?,
+                        h!("Size"),
+                        to.size(),
+                        MOVE,
+                        |size| card.visual.SetSize(size),
+                    )?;
+                    animator.offset(&card.visual, xy(to.x, to.y), MOVE)?;
+                }
+            } else {
+                block.visual.SetOpacity(0.0)?;
+                animator.opacity(&block.visual, 1.0, APPEAR)?;
+            }
+            continue;
+        }
+        let Some(previous) = previous else {
+            block.visual.SetOpacity(0.0)?;
+            animator.opacity(&block.visual, 1.0, APPEAR)?;
+            continue;
+        };
+        let start = previous.top - shift - block.top;
+        if start != 0.0 {
+            block.visual.SetOffset(xy(0.0, start))?;
+            animator.offset(&block.visual, xy(0.0, 0.0), MOVE)?;
+        }
+        if previous.sig != block.sig {
+            // The new copy fades in over the old one while both move together.
+            let at = adopt(&previous.visual)?;
+            children.InsertBelow(&previous.visual, &block.visual)?;
+            block.visual.SetOpacity(0.0)?;
+            animator.opacity(&block.visual, 1.0, crate::page_transition::CROSSFADE_IN)?;
+            let end = Vector3::new(at.X, at.Y - start, at.Z);
+            animator.detach_after(content, &previous.visual, || {
+                animator.offset(&previous.visual, end, MOVE)?;
+                animator.opacity(&previous.visual, 0.0, crate::page_transition::CROSSFADE_OUT)
+            })?;
+        }
+    }
+    for previous in &old.blocks {
+        if next.blocks.iter().any(|block| block.key == previous.key) {
+            continue;
+        }
+        adopt(&previous.visual)?;
+        children.InsertAtTop(&previous.visual)?;
+        animator.detach_after(content, &previous.visual, || {
+            animator.opacity(&previous.visual, 0.0, VANISH)
+        })?;
+    }
+    Ok(())
 }
 
 fn label(

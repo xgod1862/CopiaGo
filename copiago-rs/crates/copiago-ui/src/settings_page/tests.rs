@@ -238,3 +238,29 @@ fn forget_requires_another_click_in_three_seconds_and_waits_for_worker() {
         Some(SettingsEffect::ShowPairingGuide)
     );
 }
+
+#[test]
+fn choosing_a_file_mode_goes_through_the_shortcut_setup() {
+    let fixture = Fixture::new();
+    let now = Instant::now();
+    let mut state = SettingsState::load(fixture.path(), "test");
+    let automatic = SettingsAction::FileMode(true);
+    let manual = SettingsAction::FileMode(false);
+    assert!(!state.settings().file_shortcut);
+    // Manual is already chosen.
+    assert_eq!(state.file_mode_action(false), None);
+    assert_eq!(state.activate(manual, now), None);
+    // Automatic shows the setup but does not switch until confirmed.
+    assert_eq!(state.activate(automatic, now), None);
+    assert!(state.shortcut_setup && !state.settings().file_shortcut);
+    assert_eq!(state.file_mode_action(true), None);
+    // Going back to manual closes the setup.
+    state.activate(manual, now);
+    assert!(!state.shortcut_setup && !state.settings().file_shortcut);
+    state.activate(automatic, now);
+    state.activate(SettingsAction::ConfirmFileShortcut, now);
+    assert!(state.settings().file_shortcut);
+    assert_eq!(state.file_mode_action(true), None);
+    assert!(state.activate(manual, now).is_some());
+    assert!(!state.settings().file_shortcut);
+}

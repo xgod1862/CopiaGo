@@ -64,6 +64,9 @@ pub enum SettingsAction {
     ConfirmFileShortcut,
     ConfirmUnifiedShortcut,
     CancelFileShortcut,
+    /// Choose how files reach the iPhone: `true` saves them with the
+    /// shortcut, `false` places them on the clipboard for a manual paste.
+    FileMode(bool),
     Toggle(SettingSwitch),
     ChooseLanguage(LanguagePreference),
     ToggleType(SyncDirection, SyncKind),
@@ -482,6 +485,19 @@ impl SettingsState {
         (checked, true)
     }
 
+    /// The shortcut action a file-mode choice stands for, if it changes anything.
+    /// Automatic save opens the shortcut setup first; it is enabled only after
+    /// the user confirms the shortcut was added.
+    pub fn file_mode_action(&self, automatic: bool) -> Option<SettingsAction> {
+        match (automatic, self.settings.file_shortcut, self.shortcut_setup) {
+            (true, false, false) | (false, true, _) => {
+                Some(SettingsAction::Toggle(SettingSwitch::FileShortcut))
+            }
+            (false, false, true) => Some(SettingsAction::CancelFileShortcut),
+            _ => None,
+        }
+    }
+
     pub fn confirmation_deadline(&self) -> Option<Instant> {
         self.forget_until
     }
@@ -569,6 +585,11 @@ impl SettingsState {
     /// Apply an action on the UI thread. A failed write leaves the previous
     /// settings effective and sets a localized notice for the next render.
     pub fn activate(&mut self, action: SettingsAction, now: Instant) -> Option<SettingsEffect> {
+        if let SettingsAction::FileMode(automatic) = action {
+            return self
+                .file_mode_action(automatic)
+                .and_then(|action| self.activate(action, now));
+        }
         if !self.can_activate(action) {
             return None;
         }
@@ -585,6 +606,8 @@ impl SettingsState {
                 self.shortcut_setup = false;
                 return None;
             }
+            // Resolved into a shortcut action before this match.
+            SettingsAction::FileMode(_) => return None,
             SettingsAction::ConfirmFileShortcut | SettingsAction::ConfirmUnifiedShortcut => {
                 let unified = action == SettingsAction::ConfirmUnifiedShortcut;
                 // Closing the guide for the current protocol must not retire a

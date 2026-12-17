@@ -90,6 +90,6 @@ pub fn crossfade(
     })
 }
 
-const CROSSFADE_IN: Tween = Tween::new(180);
+pub(crate) const CROSSFADE_IN: Tween = Tween::new(180);
 /// Starts once the incoming copy is opaque, so it only shows where the new copy is empty.
-const CROSSFADE_OUT: Tween = Tween::delayed(120, 180);
+pub(crate) const CROSSFADE_OUT: Tween = Tween::delayed(120, 180);

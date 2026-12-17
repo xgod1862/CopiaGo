@@ -4,7 +4,15 @@
 
 Copy on your iPhone and paste directly into Windows apps. Pair once over USB, then sync wirelessly on the same local network. Your iPhone needs no companion app.
 
-**[Download the Windows x64 installer](https://github.com/xgod1862/CopiaGo/releases/latest)**
+**[Download the Windows x64 installer or portable ZIP](https://github.com/xgod1862/CopiaGo/releases/latest)**
+
+In 1.4.1, both devices share a clipboard timeline. Hover over text, an image or a file to copy or delete it. You can also send items from your PC to your iPhone. Select **Send files** to transfer files even with history turned off. If your iPhone is already paired, CopiaGo reconnects after an upgrade without a cable.
+
+| Clipboard history | Sync settings | First-time pairing |
+| --- | --- | --- |
+| [![Copy, send and delete actions beside a file](docs/images/clipboard-history-en.png)](docs/images/clipboard-history-en.png) | [![Sync settings with an iPhone connected over Wi-Fi](docs/images/tray-popup-en.png)](docs/images/tray-popup-en.png) | [![Four steps to connect an iPhone for the first time](docs/images/first-pairing-en.png)](docs/images/first-pairing-en.png) |
+
+Select a screenshot to see the full-size Windows interface in 1.4.1. The first two views were captured with a real iPhone connected over Wi-Fi. The device name is anonymized. The history entries and hover state are examples.
 
 ## Requirements
 
@@ -14,21 +22,18 @@ Copy on your iPhone and paste directly into Windows apps. Pair once over USB, th
 | Windows | **Windows 10 21H2 (build 19044) or later, including Windows 11**, x64. Apple's device connection components (Apple Mobile Device Support) are required. If they are missing, select **Install Apple support** in CopiaGo to install them with the Windows Package Manager (winget). On PCs without winget or Microsoft Store (such as LTSC or trimmed editions), select **Download manually** to get [Apple Devices](https://support.apple.com/en-us/118290) from Microsoft Store, or iTunes from apple.com. |
 | Network | First-time pairing needs a USB cable. Wireless sync then needs the PC and iPhone on the same local network, able to discover each other; a VPN or a proxy "TUN mode" on the PC can block local connections. The first developer-service setup downloads about 18 MB and requests a signature from Apple. |
 
-## Size and resource use
+## Size and memory use
 
-1.3.0 is a Rust rewrite. Compared with the Python-based 1.2.0:
+The [1.4.1 Windows x64 build](https://github.com/xgod1862/CopiaGo/actions/runs/50088083958) is about **3.9 MB** for the installer or **2.2 MB** for the portable ZIP. The extracted `copiago.exe` is about 4.1 MB. Developer components download separately to the data folder on first connection.
 
-| | 1.3.0 | 1.2.0 (Python) |
-| --- | ---: | ---: |
-| Installer | 3.7 MB | 25 MB |
-| Portable ZIP | 1.9 MB | — |
-| Installed size | 7.9 MB (3.4 MB app; the rest is the uninstaller) | 74 MB |
-| Memory in the tray | about 3.5 MB | about 71 MB |
-| Memory with the panel open | about 10–12 MB | — |
-| CPU when idle | about 0.1% of one logical core | — |
-| Launch to connected over Wi-Fi | about 2 seconds | — |
+| State with iPhone connected over Wi-Fi | Process private bytes |
+| --- | ---: |
+| Started in the background, before opening the panel | 3.8 MB |
+| Clipboard history open | 9.0 MB |
+| Settings open | 13.3 MB |
+| After closing the panel | 5.9 MB |
 
-Memory is process private memory (private commit), measured on Windows 11 x64 with a real iPhone connected over Wi-Fi. After the panel closes, CopiaGo returns that memory, and Task Manager shows about 3 MB. The developer components (about 18 MB) are downloaded to the data folder on first connection and are not counted in the installed size.
+Measured with a real iPhone connected over Wi-Fi on an isolated Windows 11 x64 desktop without the Explorer tray. Automatic sync in both directions and history recording were off. No file transfer was in progress. Each value is the median of 41 private commit samples taken 250 ms apart after the view settled. One MB is 1,000,000 bytes. Usage varies with history, images and active transfers.
 
 ## Quick start
 
@@ -55,15 +60,7 @@ If it still does not connect, select **Copy diagnostics** in the guide or Settin
 
 **Already paired? No cable or manual reconnect is needed.** Run the new installer under the same Windows account. For a portable upgrade, extract the ZIP over your existing folder and keep the data folder. CopiaGo keeps your pairing, history and settings and reconnects on the same Wi-Fi network. Installations in the old default folder `%LOCALAPPDATA%\Programs\iPhoneClipboard` move to `%LOCALAPPDATA%\Programs\CopiaGo`. Custom install paths stay unchanged.
 
-In 1.4.1, **All** shows both devices’ history in time order. Hover over text, images or files for actions. Expand long text and check results for each file in a batch. The panel shows **Reconnecting** when Wi-Fi drops and offers a retry if needed.
-
-## Screenshots
-
-| First-time pairing | System tray popup | Clipboard history |
-| --- | --- | --- |
-| [![CopiaGo first-time pairing guide](docs/images/first-pairing-en.png)](docs/images/first-pairing-en.png) | [![CopiaGo system tray popup with clipboard history turned off](docs/images/tray-popup-en.png)](docs/images/tray-popup-en.png) | [![CopiaGo clipboard history with text, image, and file entries](docs/images/clipboard-history-en.png)](docs/images/clipboard-history-en.png) |
-
-Screenshots are from CopiaGo 1.3.0 with sample connection status and history.
+If Wi-Fi drops, the panel shows **Reconnecting**. CopiaGo retries automatically. You can also select **Continue** to try again immediately.
 
 ## What syncs
 
@@ -73,7 +70,7 @@ Screenshots are from CopiaGo 1.3.0 with sample connection status and history.
 | Windows → iPhone | Text and images | Turn on automatic sync in Settings, or send items from PC history |
 | Windows → iPhone | Local files | Click Send files in the tray panel with history off or on. You can also enable PC history, copy files and click Send on the PC tab. |
 
-- **Paste manually**. Keep your iPhone unlocked. Touch and hold an empty area in Files, tap Paste, then tap the ZIP to extract it. Turn off “Zip single files too” in Settings to send a single file directly. iOS may rename it. If Paste is missing, click “Send as ZIP” on the PC to retry once without changing your settings. Manual paste always uses one ZIP for multiple files, limited to 32 MiB after packing.
+- **Paste manually**. Keep your iPhone unlocked. Touch and hold an empty area in Files, tap Paste, then tap the ZIP to extract it. Turn off “Zip single files too” in Settings to send a single file directly. iOS may rename it. If Paste is missing, select **Send as ZIP** on the file card or history entry to retry once without changing your settings. Manual paste always uses one ZIP for multiple files, limited to 32 MiB after packing.
 - **Auto-save**. In Settings, under **How files are saved on iPhone**, select **Save automatically (recommended)**. Scan the QR code with the iPhone Camera or add [CopiaGo传文件 V2](https://www.icloud.com/shortcuts/774e8d2061d14a9197c4d320588b9b17). Rename any older copy first to keep it as a backup. Keep the new shortcut’s original name and click Added on the PC. Keep your iPhone unlocked and allow connection and saving when you recognize the transfer.
 - **Batches and large files**. V2 saves 1 to 128 local files individually over the paired tunnel. It leaves the iPhone clipboard intact and opens no separate LAN listener. Use the tray panel to check progress and results or cancel the transfer. Use auto-save for transfers over the 32 MiB manual paste limit.
 - **Check the result**. Windows marks each file saved only after a valid save receipt. After a disconnect or an unconfirmed result, check Files → Browse → On My iPhone → Downloads → CopiaGo before retrying only the missing files. If the folder is unavailable, reselect the local Downloads folder in the shortcut’s Create Folder action.

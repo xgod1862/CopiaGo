@@ -21,6 +21,7 @@ const DOWNLOAD: Failure = Failure::setup(DdiStage::Download);
 enum Session {
     Failure(Failure),
     Connected,
+    DropWifi,
     SlowPull,
     SlowSet,
 }
@@ -177,12 +178,15 @@ impl Backend for FakePhone {
             .expect("extra connection");
         match session {
             Session::Failure(error) => Err(error),
-            Session::Connected | Session::SlowPull | Session::SlowSet => {
+            Session::Connected | Session::DropWifi | Session::SlowPull | Session::SlowSet => {
                 let connected = ConnState::Connected {
                     wireless: transport == Transport::Wifi,
                 };
                 if emit(DeviceEvent::Status(connected, message!(""))).is_break() {
                     return Ok(());
+                }
+                if matches!(session, Session::DropWifi) {
+                    return Err(Failure::Session);
                 }
                 if matches!(session, Session::Connected) {
                     return pending().await;
@@ -290,6 +294,60 @@ async fn queued_cancellation_is_observed_before_rejecting_the_next_upload_as_bus
         })
         .await;
     assert!(result.is_ok());
+}
+
+#[test]
+fn device_future_does_not_inline_large_session_buffers() {
+    let (_tx, mut rx) = mpsc::channel(1);
+    let worker = run_device(
+        Path::new("."),
+        DeviceRunOptions::default(),
+        &mut rx,
+        (),
+        |_| ControlFlow::Continue(()),
+    );
+    let bytes = std::mem::size_of_val(&worker);
+    assert!(bytes < 64 * 1024, "inlined device future: {bytes} bytes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn wifi_drop_retries_early_once_then_backs_off_until_reconnected() {
+    let phone = FakePhone::new(
+        None,
+        [
+            Session::DropWifi,
+            Session::Failure(Failure::Wifi(WifiProbeError::CreateListener)),
+            Session::Failure(OFFLINE),
+            Session::Connected,
+        ],
+    );
+    let (_tx, mut commands) = mpsc::channel(1);
+    let mut inputs = rig(&mut commands, (), None);
+    let start = Instant::now();
+    let ready = Cell::new(0);
+    run(&phone, &mut inputs, &|event| {
+        if matches!(
+            event,
+            DeviceEvent::Status(ConnState::Connected { wireless: true }, _)
+        ) {
+            ready.set(ready.get() + 1);
+            if ready.get() == 2 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    })
+    .await;
+    let times: Vec<_> = phone
+        .calls
+        .borrow()
+        .iter()
+        .filter_map(|(time, call)| {
+            (*call == Call::Attempt(Transport::Wifi)).then_some((*time - start).as_millis())
+        })
+        .collect();
+    assert_eq!(times, [0, 1000, 5000, 9000]);
+    assert!(phone.pushed.borrow().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

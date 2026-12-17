@@ -205,9 +205,15 @@ impl Backend for NativeDevice<'_> {
             )
             .await
             .map(|_| ())
-            .map_err(|error| match error {
-                PasteboardError::ServiceMissing => Failure::setup(DdiStage::Install),
-                _ => Failure::Session,
+            .map_err(|error| {
+                copiago_core::diagnostic::event(format_args!(
+                    "event=session_ended transport={} error={error:?}",
+                    if wireless { "wifi" } else { "usb" }
+                ));
+                match error {
+                    PasteboardError::ServiceMissing => Failure::setup(DdiStage::Install),
+                    _ => Failure::Session,
+                }
             })
         };
         tunnel.close().await;

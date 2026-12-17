@@ -490,6 +490,9 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                 height += LINK_HEIGHT;
             }
             item.name = text.chars().take(80).collect();
+            if item.name.trim().is_empty() {
+                item.name = ctx.tr("文字");
+            }
             (width.max(48.0), height)
         }
         Body::Image => {

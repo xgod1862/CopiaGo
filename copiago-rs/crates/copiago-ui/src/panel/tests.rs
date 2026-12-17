@@ -181,6 +181,49 @@ fn folding_respects_manual_scroll_and_reduced_motion() -> Result<()> {
 }
 
 #[test]
+fn compact_layout_keeps_the_composer_inside_the_work_area() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let page = sample();
+    for h in [250.75, 190.0, 150.0] {
+        let layout = PanelLayout::new(&page, h);
+        assert!(layout.bounds().height <= h);
+        let scene = PopupScene::offscreen(layout.bounds())?;
+        let now = Instant::now();
+        let view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+        let button = bounds(
+            &view,
+            now,
+            HistoryTarget::Action(HistoryAction::ChooseFiles),
+        );
+        assert!(button.y >= layout.viewport().bottom() && button.bottom() <= h);
+    }
+    Ok(())
+}
+
+#[test]
+fn whitespace_only_text_pages_always_have_an_accessible_name() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    for (language, fallback) in [(Language::ZhCn, "文字"), (Language::En, "Text")] {
+        let mut page = sample();
+        page.set_language(language);
+        for prefix in ["\n".repeat(20), " ".repeat(100)] {
+            page.show_text(pc(14), prefix + "actual text");
+            let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+            let scene = PopupScene::offscreen(layout.bounds())?;
+            let now = Instant::now();
+            let view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+            let row = view
+                .controls(now)
+                .into_iter()
+                .find(|c| c.target == HistoryTarget::Row(pc(14)))
+                .unwrap();
+            assert_eq!(row.label, fallback);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn keyboard_actions_remain_visible_during_refresh_until_focus_moves() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let page = sample();

@@ -41,7 +41,6 @@ const BANNER: f32 = 48.0;
 const COMPOSER: f32 = 60.0;
 /// The panel uses this height when the work area allows it.
 pub(crate) const PREFERRED_HEIGHT: f32 = 700.0;
-const MIN_HEIGHT: f32 = 320.0;
 const GAP: f32 = 10.0;
 const EDGE: f32 = 12.0;
 const MAX_VISIBLE_THUMBNAILS: usize = 6;
@@ -49,10 +48,7 @@ const MAX_VISIBLE_THUMBNAILS: usize = 6;
 /// The popup's height for a work area, shared by the panel and the settings
 /// page so that moving between them never resizes the popup.
 pub(crate) fn popup_height(available_height: f32) -> f32 {
-    PREFERRED_HEIGHT
-        .min(available_height)
-        .max(MIN_HEIGHT)
-        .round()
+    available_height.floor().clamp(1.0, PREFERRED_HEIGHT)
 }
 
 /// Item moves share one duration, so the stream reflows as one piece.
@@ -85,7 +81,7 @@ impl PanelLayout {
     /// The stream's viewport. The banner pushes it down while it is shown.
     pub fn viewport(&self) -> Rect {
         let top = HEADER + if self.banner { BANNER } else { 0.0 };
-        Rect::new(0.0, top, WIDTH, self.height - top - COMPOSER)
+        Rect::new(0.0, top, WIDTH, (self.height - top - COMPOSER).max(1.0))
     }
 }
 

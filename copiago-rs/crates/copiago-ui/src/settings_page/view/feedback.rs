@@ -63,16 +63,12 @@ impl SettingsLayout {
         if let Some(driver) = driver {
             add(tr!(language, guide::driver_help(driver)).into_owned(), true);
         }
-        let activity = if phase == ConnectionPhase::Waiting {
+        let activity = if state.connection_status() == Status::Reconnecting {
+            Some(tr!(language, "正在重连").into_owned())
+        } else if phase == ConnectionPhase::Waiting {
             Some(tr!(language, "等待下一次自动重试").into_owned())
         } else if phase.busy() {
-            Some(
-                if state.retry_hint().is_some() && connection.progress.is_none() {
-                    tr!(language, "正在重新连接…").into_owned()
-                } else {
-                    default.render(language).into_owned()
-                },
-            )
+            Some(default.render(language).into_owned())
         } else {
             None
         };
@@ -94,7 +90,9 @@ impl SettingsLayout {
             + if driver.is_some() { 40.0 } else { 0.0 }
             + if help { 40.0 } else { 0.0 };
         let header = if header > 0.0 { header + 8.0 } else { 0.0 };
-        let height = (HEIGHT + header).min(available_height).max(1.0);
+        // Same height as the panel. Status lines take room from the scrolled
+        // settings below them rather than making the popup taller.
+        let height = crate::panel::popup_height(available_height);
         let footer = if guide { 75.0 } else { 62.0 };
         // In a very small work area a single scroll surface starts with the errors.
         // There is never a second scroll area inside the pairing steps.

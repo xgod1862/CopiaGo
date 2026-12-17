@@ -206,7 +206,7 @@ pub(crate) fn center(surface: &TextSurface, bounds: Rect) -> Result<()> {
 }
 
 /// Sample an Offset animation for hit testing while the compositor renders it.
-struct OffsetTransition {
+pub(crate) struct OffsetTransition {
     from: Vector2,
     target: Vector2,
     started: Instant,
@@ -214,7 +214,7 @@ struct OffsetTransition {
 }
 
 impl OffsetTransition {
-    fn new(from: Vector2, target: Vector2, started: Instant, duration_ms: u32) -> Self {
+    pub(crate) fn new(from: Vector2, target: Vector2, started: Instant, duration_ms: u32) -> Self {
         Self {
             from,
             target,
@@ -223,15 +223,15 @@ impl OffsetTransition {
         }
     }
 
-    fn stationary(offset: Vector2, now: Instant) -> Self {
+    pub(crate) fn stationary(offset: Vector2, now: Instant) -> Self {
         Self::new(offset, offset, now, 0)
     }
 
-    fn target(&self) -> Vector2 {
+    pub(crate) fn target(&self) -> Vector2 {
         self.target
     }
 
-    fn at(&self, now: Instant) -> Vector2 {
+    pub(crate) fn at(&self, now: Instant) -> Vector2 {
         if self.duration_ms == 0 {
             return self.target;
         }

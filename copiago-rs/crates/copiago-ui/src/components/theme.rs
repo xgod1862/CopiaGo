@@ -69,6 +69,7 @@ pub const LIGHT_THEME: Theme = Theme {
 pub enum Status {
     Connected,
     Connecting,
+    Reconnecting,
     Disconnected,
 }
 
@@ -76,7 +77,7 @@ impl Status {
     pub const fn colors(self, theme: &Theme) -> StatusColors {
         match self {
             Self::Connected => theme.connected,
-            Self::Connecting => theme.connecting,
+            Self::Connecting | Self::Reconnecting => theme.connecting,
             Self::Disconnected => theme.disconnected,
         }
     }

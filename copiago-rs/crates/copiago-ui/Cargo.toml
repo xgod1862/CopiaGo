@@ -6,9 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 copiago-core = { path = "../copiago-core" }
+
+[target.'cfg(windows)'.dependencies]
 qrcodegen = "1.8"
 windows = { version = "0.61", default-features = false, features = [
     "Foundation_Numerics",

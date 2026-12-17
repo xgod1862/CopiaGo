@@ -14,7 +14,7 @@ const PAGE_SHIFT_DIPS: f32 = 28.0;
 const PAGE_IN: Tween = Tween::new(320).enter();
 const PAGE_FADE_IN: Tween = Tween::delayed(200, 70);
 const PAGE_OUT: Tween = Tween::new(140).exit();
-const INDICATOR_MOTION: Tween = Tween::new(280);
+pub(crate) const INDICATOR_MOTION: Tween = Tween::new(280);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageDirection {

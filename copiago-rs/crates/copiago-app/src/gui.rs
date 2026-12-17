@@ -428,6 +428,11 @@ impl Host<'_> {
                 .then(|| Instant::now() + std::time::Duration::from_millis(250)),
             self.settings.confirmation_deadline(),
             self.history_page.clear_deadline(),
+            // The disconnect banner appears after a grace period, without another event.
+            self.popup
+                .visible()
+                .then(|| self.history_page.banner_deadline(Instant::now()))
+                .flatten(),
             self.copy_hide_at,
             self.connection.deadline(self.settings.connection().phase),
             self.driver_install.as_ref().map(DriverInstall::deadline),
@@ -444,6 +449,7 @@ impl Host<'_> {
         }
         let mut changed = self.settings.expire_confirmation(now)
             | self.history_page.expire_confirmation(now)
+            | (self.popup.visible() && self.history_page.banner_changed(now))
             | self.connection_tick(now);
         if let Some((state, notice)) = self.driver_install.as_mut().and_then(|job| job.poll(now)) {
             if state == copiago_ui::settings_page::DriverState::Installing {
@@ -490,8 +496,22 @@ impl Host<'_> {
         }
     }
 
+    /// Records the latest notice for the tray tooltip. Warnings also appear
+    /// as tips in the panel's stream; other notices are already visible there
+    /// as connection tips, new entries or file cards.
     fn set_status(&mut self, message: Message, tone: StatusTone) {
+        if tone == StatusTone::Warning {
+            self.history_page
+                .notice(message.clone(), copiago_ui::stream::Tone::Warning);
+        }
         self.history_notice = Some((message, tone));
+    }
+
+    /// Explains in the stream why something the user copied was not synced.
+    fn explain(&mut self, message: Message) {
+        self.history_page
+            .notice(message.clone(), copiago_ui::stream::Tone::Info);
+        self.history_notice = Some((message, StatusTone::Muted));
     }
 
     fn notify(&mut self, message: &Message, alert: bool, kind: NotificationKind) {

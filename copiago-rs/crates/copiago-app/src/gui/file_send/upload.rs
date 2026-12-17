@@ -1,5 +1,5 @@
 use super::*;
-use copiago_ui::history::SendMark;
+use copiago_ui::{history::SendMark, stream::batch::RowState};
 
 impl FileSender {
     pub(in crate::gui) fn update_upload(&mut self, id: u64, progress: UploadProgress) {
@@ -14,12 +14,27 @@ impl FileSender {
         }
     }
 
-    pub(in crate::gui) fn awaiting_receipt(&self) -> bool {
-        matches!(&self.task, Task::Active { phase: Phase::Upload(task), .. } if task.receipt.as_ref().is_some_and(|r| r.requested() && r.sent()))
-    }
-
     pub(in crate::gui) fn delivery_possible(&self) -> bool {
         matches!(&self.task, Task::Active { phase: Phase::Upload(task), .. } if task.receipt.as_ref().is_some_and(SaveReceipt::may_have_arrived))
+    }
+
+    pub(in crate::gui) fn awaiting_receipt(&self) -> bool {
+        let Task::Active {
+            phase: Phase::Upload(task),
+            ..
+        } = &self.task
+        else {
+            return false;
+        };
+        // While more files are queued the same action cancels those files too.
+        if let Some(batch) = &self.batch {
+            return batch
+                .current()
+                .is_some_and(|(index, _, sent)| sent && index + 1 == batch.indices().end);
+        }
+        task.receipt
+            .as_ref()
+            .is_some_and(|r| r.requested() && r.sent())
     }
 
     pub(in crate::gui) fn upload_status(&self) -> Option<(Option<u64>, Message, Option<f32>)> {
@@ -277,12 +292,13 @@ impl Host<'_> {
         if uncertain {
             let row = request.row;
             let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
+            self.sender.track.outcome = Some(RowState::Unconfirmed);
             self.sender
                 .task
                 .finish(id, None, (notice.clone(), StatusTone::Warning));
             if let Some(row) = row {
                 self.history_page
-                    .mark_send(row, SendMark::DeliveryUnconfirmed);
+                    .file_warning(row, SendMark::DeliveryUnconfirmed, notice.clone());
             }
             if !self.popup.visible() {
                 self.notify(
@@ -320,9 +336,18 @@ impl Host<'_> {
             let row = request.row;
             let retry = (request.mode == Mode::Unified && save == SaveResult::Failed)
                 .then_some(Retry::Same);
+            let bundle = task.bundle;
+            self.sender.track.received(save, bundle);
             self.sender.task.finish(id, retry, (notice.clone(), tone));
             if let Some(row) = row {
-                self.history_page.mark_send(row, mark);
+                if tone == StatusTone::Warning {
+                    self.history_page.file_warning(row, mark, notice.clone());
+                } else {
+                    self.history_page.mark_send(row, mark);
+                    if bundle {
+                        self.explain(notice.clone());
+                    }
+                }
             }
             if !self.popup.visible() {
                 self.notify(

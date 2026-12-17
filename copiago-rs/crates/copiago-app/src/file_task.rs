@@ -70,6 +70,14 @@ impl<R> Request<R> {
     }
 
     /// An individual retry may only reopen the item pinned at that index.
+    /// File sizes recorded when the selection was first opened, in path order.
+    #[cfg(windows)]
+    pub fn source_sizes(&self) -> Option<Vec<u64>> {
+        self.sources
+            .get()
+            .map(|stamps| stamps.iter().map(|stamp| stamp.size).collect())
+    }
+
     pub fn verify_batch(&self, indices: std::ops::Range<usize>, stamps: Vec<SourceStamp>) -> bool {
         if let Some(expected) = self.sources.get() {
             expected.get(indices) == Some(stamps.as_slice())

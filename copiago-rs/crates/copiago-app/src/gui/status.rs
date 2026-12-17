@@ -6,9 +6,8 @@ use copiago_core::{
 };
 use copiago_device::{ConnState, DeviceEvent};
 use copiago_ui::{
-    components::{ProgressState, Status},
     history::{HistoryStatus, StatusTone},
-    settings_page::{ConnectionPhase, DriverState},
+    settings_page::{ConnectionPhase, DriverState, SettingsAction},
 };
 use copiago_win::tray::{NotificationKind, TrayIconState};
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
@@ -116,24 +115,18 @@ impl Host<'_> {
             DeviceEvent::Unsupported { kind } => {
                 self.invalidate_paste();
                 self.clear_waiting_offer();
-                self.set_status(
-                    message!(
-                        "iPhone 上复制了{kind}，目前只同步文字、图片和「文件」App 里的文件",
-                        kind = kind
-                    ),
-                    StatusTone::Muted,
-                );
+                self.explain(message!(
+                    "iPhone 上复制了{kind}，目前只同步文字、图片和「文件」App 里的文件",
+                    kind = kind
+                ));
             }
             DeviceEvent::RemoteClipboard => {
                 self.invalidate_paste();
                 self.clear_waiting_offer();
                 diagnostic::event(format_args!("event=pull_remote_clipboard"));
-                self.set_status(
-                    message!(
-                        "iPhone 剪贴板里是从 Mac 等设备通过「通用剪贴板」接力来的内容，苹果不允许再转给电脑，未同步。如需同步，请在 iPhone 上粘贴后重新复制"
-                    ),
-                    StatusTone::Muted,
-                );
+                self.explain(message!(
+                    "iPhone 剪贴板里是从 Mac 等设备通过「通用剪贴板」接力来的内容，苹果不允许再转给电脑，未同步。如需同步，请在 iPhone 上粘贴后重新复制"
+                ));
             }
             DeviceEvent::ReadFailed {
                 kind,
@@ -354,7 +347,8 @@ impl Host<'_> {
                 .or_else(|| connection.detail.clone())
                 .unwrap_or(detail)
         };
-        self.set_status(message, tone);
+        // The panel shows connection changes as its own tips and banner.
+        self.history_notice = Some((message, tone));
         self.settings.set_connection(connection);
         if show_guide {
             self.show(Screen::Guide, now, "connection");
@@ -434,54 +428,37 @@ impl Host<'_> {
         }
         self.tray.set_tooltip(&title);
         self.tray.set_has_latest(self.clipboard_sync.has_pending());
-        let progress = if let Some((_, _, fraction)) = &upload {
-            fraction.map_or(ProgressState::Indeterminate, ProgressState::Determinate)
-        } else if self.connection.complete_until.is_some() {
-            ProgressState::Complete
-        } else if phase.busy() {
-            connection
-                .progress
-                .and_then(|(_, progress)| {
-                    let total = progress.total_bytes.filter(|&size| size != 0)?;
-                    let fraction = progress.received_bytes.min(total) as f32 / total as f32;
-                    Some(ProgressState::Determinate(fraction))
-                })
-                .unwrap_or(ProgressState::Indeterminate)
-        } else if phase == ConnectionPhase::Waiting {
-            ProgressState::Waiting
-        } else {
-            ProgressState::Hidden
-        };
         self.history_page.set_status(HistoryStatus {
-            connection: match phase {
-                ConnectionPhase::Connected { .. } => Status::Connected,
-                ConnectionPhase::Pairing | ConnectionPhase::Connecting | ConnectionPhase::Setup => {
-                    Status::Connecting
-                }
-                _ => Status::Disconnected,
-            },
+            connection: self.settings.connection_status(),
             device_name: name.to_owned(),
-            retry_hint: self.settings.retry_hint().cloned(),
-            detail,
-            awaiting_receipt: self.sender.awaiting_receipt(),
+            // The disconnect banner explains the connection, never a file or sync notice.
+            detail: self
+                .settings
+                .retry_hint()
+                .cloned()
+                .or_else(|| connection.detail.clone()),
             upload_id: upload.as_ref().and_then(|(id, _, _)| *id),
-            file_result: self.sender.result().filter(|result| {
-                result.tone != StatusTone::Success
-                    || self.history_page.current_file_hint().is_none()
-            }),
-            tone: if upload.is_some() {
-                StatusTone::Muted
-            } else {
-                self.history_notice
-                    .as_ref()
-                    .map_or(StatusTone::Muted, |(_, tone)| *tone)
-            },
-            progress,
-            can_retry: connection.can_retry(),
-            copied: self.copy_hide_at.is_some(),
+            upload_detail: upload.map(|(_, msg, _)| msg),
+            awaiting_receipt: self.sender.awaiting_receipt(),
+            can_retry: self.settings.can_activate(SettingsAction::Retry),
         });
         self.history_page
             .set_offer(self.offer.presentation(language));
+        self.publish_card();
+    }
+
+    /// Updates the stream card of the current panel or picker send.
+    pub(super) fn publish_card(&mut self) {
+        let connected = matches!(
+            self.settings.connection().phase,
+            ConnectionPhase::Connected { .. }
+        );
+        // Per-item retry relaunches the batch shortcut, so it needs that setting.
+        let can_retry = connected
+            && (self.sender.batch_open().is_none() || self.settings.settings().file_shortcut);
+        if let Some(card) = self.sender.refresh_card(can_retry) {
+            self.history_page.upsert_card(card);
+        }
     }
 
     /// While a paired phone is unreachable, names an active VPN or proxy adapter, the most

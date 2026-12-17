@@ -764,6 +764,126 @@ fn batch_reopens_only_selected_source_and_keeps_the_assigned_name() {
 }
 
 #[test]
+fn manual_delivery_offers_zip_even_after_the_clipboard_changes() {
+    use copiago_core::i18n::Language;
+    use copiago_ui::stream::batch::RowState;
+    let mut sender = FileSender::new(WindowWaker::default());
+    let request = Request::new(None, vec!["report.txt".into()], Mode::Manual);
+    sender.track.start(1, &request, None, None, Language::ZhCn);
+    sender.task = Task::Finished {
+        id: 1,
+        row: None,
+        retry: Some((Retry::Zip, request)),
+        notice: (
+            message!("已写入 iPhone 剪贴板，请在「文件」中粘贴"),
+            StatusTone::Success,
+        ),
+    };
+    let first = sender.refresh_card(true).unwrap();
+    assert_eq!(first.rows[0].state, RowState::Delivered);
+    if let Task::Finished { notice, .. } = &mut sender.task {
+        *notice = (message!("iPhone 剪贴板内容已变化"), StatusTone::Muted);
+    }
+    let updated = sender.refresh_card(true).unwrap();
+    assert_eq!(updated.rows[0].state, RowState::Delivered);
+    for card in [first, updated] {
+        let action = card.row_action(0).expect("Send as ZIP");
+        assert!(card.action_enabled(action));
+        assert_eq!(action.label().render(Language::ZhCn), "改发 ZIP");
+    }
+    assert_eq!(sender.task.retry(1).unwrap().mode, Mode::Zip);
+}
+
+#[test]
+fn saved_zip_keeps_the_instructions_but_a_regular_file_needs_no_note() {
+    use copiago_core::i18n::Language;
+    use copiago_ui::stream::batch::RowState;
+    let mut sender = FileSender::new(WindowWaker::default());
+    for bundle in [true, false] {
+        let request = Request::new(None, vec!["report.txt".into()], Mode::Shortcut);
+        sender.track.start(1, &request, None, None, Language::ZhCn);
+        sender.track.received(SaveResult::Saved, bundle);
+        let unzip = message!("ZIP 已保存，请在 iPhone 上轻点解压");
+        let notice = if bundle {
+            unzip.clone()
+        } else {
+            message!("已保存到 iPhone")
+        };
+        sender.task = Task::Finished {
+            id: 1,
+            row: None,
+            retry: None,
+            notice: (notice, StatusTone::Success),
+        };
+        let card = sender.refresh_card(true).unwrap();
+        assert_eq!(card.rows[0].state, RowState::Saved);
+        assert_eq!(card.note, bundle.then_some(unzip));
+    }
+}
+
+#[test]
+fn live_batch_progress_wins_over_the_interruption_result_until_finished() {
+    use copiago_core::i18n::Language;
+    use copiago_ui::stream::batch::RowState;
+    let dir = Fixture::new();
+    let request = Request::new(
+        None,
+        vec![dir.sample("a", b""), dir.sample("b", b"test")],
+        Mode::Unified,
+    );
+    let batch = Batch::new(vec!["a".into(), "b".into()]).unwrap();
+    batch::prepare(&request, &batch, || false).unwrap();
+    let mut sender = FileSender::new(WindowWaker::default());
+    sender
+        .track
+        .start(1, &request, Some(&batch), None, Language::ZhCn);
+    // A zero-byte source with the started marker set but no receipt yet.
+    // This is also the snapshot produced by rejecting a source before upload.
+    batch.reject(0);
+    sender.batch = Some(batch.clone());
+    sender.task = Task::Active {
+        id: 1,
+        request,
+        phase: Phase::Upload(ActiveUpload {
+            size: 0,
+            started: Instant::now(),
+            bundle: false,
+            receipt: None,
+            progress: Some(UploadProgress {
+                item: Some(0),
+                acknowledged: 0,
+                bytes_per_second: 0,
+            }),
+            cancel: None,
+        }),
+    };
+    let card = sender.refresh_card(true).unwrap();
+    assert!(matches!(card.rows[0].state, RowState::Sending { .. }));
+    assert_eq!(card.rows[1].state, RowState::Queued);
+    assert!(card.row_action(0).is_none());
+    batch.cancel();
+    let reason = message!("请更新「CopiaGo传文件」，或在设置中选择旧版");
+    sender.track.finish_batch(None, Some(reason.clone()), false);
+    sender.task.finish(
+        1,
+        Some(Retry::Item(0)),
+        (message!("发送失败"), StatusTone::Warning),
+    );
+    let finished = sender.refresh_card(true).unwrap();
+    assert_eq!(finished.rows[0].state, RowState::Failed);
+    assert_eq!(finished.rows[1].state, RowState::NotStarted);
+    assert_eq!(finished.note, Some(reason));
+    assert!(finished.can_act);
+    sender.batch = None;
+    assert_eq!(sender.refresh_card(false).unwrap().note, finished.note);
+    let retry = sender.task.retry(1).unwrap();
+    sender
+        .track
+        .start(2, &retry, Some(&batch), Some(1), Language::ZhCn);
+    assert_eq!(sender.track.batch_reason, None);
+}
+
+#[test]
 fn empty_tunnel_progress_publishes_a_stage_without_a_percentage() {
     let dir = Fixture::new();
     let path = dir.sample("empty.bin", b"");

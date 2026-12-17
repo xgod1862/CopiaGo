@@ -9,13 +9,12 @@ use super::{ItemAction, ItemLayout, ListItem, OffsetTransition, Rect, Theme, hol
 use windows::{
     UI::Composition::ContainerVisual,
     Win32::Foundation::E_INVALIDARG,
-    core::{Error, Result},
+    core::{Error, Interface, Result, h},
 };
 use windows_numerics::Vector2;
 
 const WHEEL_DIPS: f32 = 56.0;
 const WHEEL_DELTA: f32 = 120.0;
-const SETTLE_MS: u32 = 240;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ItemHit {
@@ -76,11 +75,13 @@ impl ScrollLayout {
         Some(Rect::new(self.viewport.right() - 8.0, top, 4.0, height))
     }
 
+    /// Map the displayed offset, which can still exceed the new limit while
+    /// content shrinks. Only scroll destinations should be clamped.
     pub fn content_point(self, point: Vector2, offset: f32) -> Option<Vector2> {
         self.viewport.contains(point).then(|| {
             Vector2::new(
                 point.X - self.viewport.x,
-                point.Y - self.viewport.y + self.clamp(offset),
+                point.Y - self.viewport.y + offset,
             )
         })
     }
@@ -116,10 +117,7 @@ impl ScrollLayout {
     }
 
     fn place_child(self, child: Rect, offset: f32) -> Rect {
-        child.translated(Vector2::new(
-            self.viewport.x,
-            self.viewport.y - self.clamp(offset),
-        ))
+        child.translated(Vector2::new(self.viewport.x, self.viewport.y - offset))
     }
 
     /// Offset that brings an item into view for keyboard or accessibility navigation.
@@ -146,6 +144,8 @@ pub struct ScrollView {
 }
 
 impl ScrollView {
+    pub(crate) const SETTLE: Tween = Tween::new(240);
+
     pub fn new(scene: &PopupScene, layout: ScrollLayout, theme: &Theme) -> Result<Self> {
         let visual = holder(scene, layout.viewport)?;
         let clip = scene.compositor().CreateInsetClip()?;
@@ -213,6 +213,60 @@ impl ScrollView {
         self.jump_to(self.target_offset(), now)
     }
 
+    /// Change the scroll range and destination together. Jumping to the new
+    /// limit first would skip the return animation when a pinned row shrinks.
+    pub(crate) fn reflow(
+        &mut self,
+        animator: &Animator,
+        content_height: f32,
+        offset: f32,
+        now: Instant,
+    ) -> Result<()> {
+        let resized = content_height != self.layout.content_height;
+        let had_thumb = self.layout.limit() > 0.0;
+        if resized {
+            self.layout = ScrollLayout::new(self.layout.viewport, content_height)?;
+        }
+        let target = self.layout.clamp(offset);
+        let duration = animator.policy().duration_ms(Self::SETTLE.duration_ms);
+        if target != self.target_offset() || duration == 0 {
+            let current = self.offset_at(now);
+            self.content.SetOffset(xy(0.0, -current))?;
+            animator.offset(&self.content, xy(0.0, -target), Self::SETTLE)?;
+            self.position = OffsetTransition::new(
+                Vector2::new(0.0, current),
+                Vector2::new(0.0, target),
+                now,
+                duration,
+            );
+        } else if !resized {
+            return Ok(());
+        }
+
+        // Animate both ends of an existing thumb so it stays pinned too.
+        let Some(bounds) = self.layout.thumb(target).filter(|_| had_thumb) else {
+            return self.place_thumb(target);
+        };
+        let thumb = &self.thumb;
+        if resized {
+            animator.animate_v2(
+                &thumb.visual.cast()?,
+                h!("Size"),
+                bounds.size(),
+                Self::SETTLE,
+                |size| thumb.visual.SetSize(size),
+            )?;
+            animator.animate_v2(
+                &thumb.geometry.cast()?,
+                h!("Size"),
+                bounds.size(),
+                Self::SETTLE,
+                |size| thumb.geometry.SetSize(size),
+            )?;
+        }
+        animator.offset(&thumb.visual, self.thumb_origin(bounds), Self::SETTLE)
+    }
+
     /// Moves or resizes the viewport in place. The clip resizes at once and the
     /// viewport slides to its new origin, so the content inside does not jump.
     pub fn set_viewport(
@@ -240,26 +294,7 @@ impl ScrollView {
     }
 
     pub fn scroll_to(&mut self, animator: &Animator, offset: f32, now: Instant) -> Result<()> {
-        let target = self.layout.clamp(offset);
-        let duration = animator.policy().duration_ms(SETTLE_MS);
-        if target == self.target_offset() && duration != 0 {
-            return Ok(());
-        }
-        let current = self.offset_at(now);
-        self.content.SetOffset(xy(0.0, -current))?;
-        self.place_thumb(current)?;
-        let timing = Tween::new(duration);
-        animator.offset(&self.content, xy(0.0, -target), timing)?;
-        if let Some(bounds) = self.layout.thumb(target) {
-            animator.offset(&self.thumb.visual, self.thumb_origin(bounds), timing)?;
-        }
-        self.position = OffsetTransition::new(
-            Vector2::new(0.0, current),
-            Vector2::new(0.0, target),
-            now,
-            duration,
-        );
-        Ok(())
+        self.reflow(animator, self.layout.content_height, offset, now)
     }
 
     pub fn reveal(&mut self, animator: &Animator, child: Rect, now: Instant) -> Result<()> {
@@ -271,8 +306,6 @@ impl ScrollView {
     }
 
     pub(crate) fn jump_to(&mut self, offset: f32, now: Instant) -> Result<()> {
-        use windows::core::h;
-
         let offset = self.layout.clamp(offset);
         self.content.StopAnimation(h!("Offset"))?;
         self.thumb.visual.StopAnimation(h!("Offset"))?;

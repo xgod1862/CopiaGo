@@ -33,8 +33,11 @@ mod form;
 mod guide;
 mod update_card;
 
-const WIDTH: f32 = 392.0;
-const HEIGHT: f32 = 478.0;
+/// Same width as the history panel: switching pages only animates the
+/// popup's height, so a different width would jump in one frame.
+const WIDTH: f32 = crate::panel::WIDTH;
+/// The settings page has the panel's height; see `crate::panel::popup_height`.
+const HEIGHT: f32 = crate::panel::PREFERRED_HEIGHT;
 const PAD: f32 = 18.0;
 const INNER: f32 = WIDTH - 2.0 * PAD;
 
@@ -238,7 +241,7 @@ impl SettingsView {
         self.policy = animator.policy();
 
         let connection = state.connection();
-        let status = pill_status(connection.phase);
+        let status = state.connection_status();
         let language = self.layout.language;
         if let Some(pill) = self.body.pill.as_mut() {
             pill.set_status(scene, animator, status, &pill_label(language, status))?;
@@ -359,7 +362,7 @@ struct LayoutKey {
 enum ContentKey {
     Settings {
         device: Option<DeviceInfo>,
-        retry: Option<ConnectionPhase>,
+        retry: Option<&'static str>,
         confirming: bool,
         forget_enabled: bool,
         startup_available: bool,
@@ -384,7 +387,9 @@ impl LayoutKey {
         let content = match screen {
             SettingsScreen::Settings => ContentKey::Settings {
                 device: connection.device.clone(),
-                retry: connection.can_retry().then_some(connection.phase),
+                retry: state
+                    .can_activate(SettingsAction::Retry)
+                    .then_some(form::continue_label(connection.phase)),
                 confirming: state.confirming_forget(now),
                 forget_enabled: state.can_activate(SettingsAction::ForgetDevice),
                 startup_available: state.startup() != StartupState::Unavailable,
@@ -854,23 +859,13 @@ fn transparent(color: Color) -> Color {
     Color { A: 0, ..color }
 }
 
-fn pill_status(phase: ConnectionPhase) -> Status {
-    match phase {
-        ConnectionPhase::Connected { .. } => Status::Connected,
-        ConnectionPhase::Waiting
-        | ConnectionPhase::DeveloperMode
-        | ConnectionPhase::RetryRequired
-        | ConnectionPhase::Error => Status::Disconnected,
-        _ => Status::Connecting,
-    }
-}
-
 fn pill_label(language: Language, status: Status) -> std::borrow::Cow<'static, str> {
     tr!(
         language,
         match status {
             Status::Connected => "已连接",
             Status::Connecting => "连接中",
+            Status::Reconnecting => "正在重连",
             Status::Disconnected => "未连接",
         }
     )
@@ -891,7 +886,7 @@ fn guide_detail_visible(state: &SettingsState) -> bool {
 
 fn progress_state(state: &SettingsState, complete: bool) -> ProgressState {
     let connection = state.connection();
-    if connection.phase.busy() {
+    if connection.phase.busy() || state.connection_status() == Status::Reconnecting {
         let fraction = connection.progress.and_then(|(_, progress)| {
             let total = progress.total_bytes.filter(|total| *total > 0)?;
             Some(progress.received_bytes.min(total) as f32 / total as f32)

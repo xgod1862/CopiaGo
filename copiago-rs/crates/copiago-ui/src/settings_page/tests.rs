@@ -39,6 +39,46 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn paired_retry_survives_background_attempts_but_not_setup_or_success() {
+    let fixture = Fixture::new();
+    let mut state = SettingsState::load(fixture.path(), "test");
+    let mut connection = ConnectionState {
+        device: Some(DeviceInfo::default()),
+        phase: ConnectionPhase::Connecting,
+        ..Default::default()
+    };
+    state.set_connection(connection.clone());
+    assert!(!state.can_activate(SettingsAction::Retry));
+    assert_eq!(state.connection_status(), Status::Connecting);
+    connection.phase = ConnectionPhase::Waiting;
+    connection.detail = Some(message!("等待 iPhone 连接"));
+    state.set_connection(connection.clone());
+    assert!(state.can_activate(SettingsAction::Retry));
+    assert_eq!(state.connection_status(), Status::Reconnecting);
+    connection.phase = ConnectionPhase::Connecting;
+    connection.detail = None;
+    state.set_connection(connection.clone());
+    assert!(state.can_activate(SettingsAction::Retry));
+    assert_eq!(state.retry_hint(), Some(&message!("等待 iPhone 连接")));
+    assert_eq!(state.connection_status(), Status::Reconnecting);
+    connection.phase = ConnectionPhase::Connected { wireless: true };
+    state.set_connection(connection.clone());
+    assert!(!state.can_activate(SettingsAction::Retry));
+    assert!(state.retry_hint().is_none());
+    assert_eq!(state.connection_status(), Status::Connected);
+
+    // Resuming the PC can jump directly from connected to dialing again.
+    connection.phase = ConnectionPhase::Connecting;
+    state.set_connection(connection.clone());
+    assert_eq!(state.connection_status(), Status::Reconnecting);
+    connection.device = None;
+    state.set_connection(connection);
+    assert_eq!(state.connection_status(), Status::Connecting);
+    assert!(state.retry_hint().is_none());
+    assert!(!state.can_activate(SettingsAction::Retry));
+}
+
+#[test]
 fn file_shortcut_requires_confirmation_and_can_be_reinstalled() {
     let fixture = Fixture::new();
     let now = Instant::now();

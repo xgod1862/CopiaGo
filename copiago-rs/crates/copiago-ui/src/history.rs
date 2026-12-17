@@ -1,50 +1,40 @@
 //! History data and actions for the popup. The application owns persistence,
 //! clipboard writes, and device commands.
 
-mod text;
-mod view;
-
-pub use view::{HistoryControl, HistoryLayout, HistoryView, ThumbnailPixels, ThumbnailRequest};
-
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDateTime;
 use copiago_core::{
     history::{Entry, Source},
-    i18n::{Language, Message},
+    i18n::{Language, Message, message},
 };
 
-use crate::components::{ProgressState, Status};
+use crate::components::Status;
 use crate::settings_page::{UpdateStage, UpdateState};
+use crate::stream::{
+    self, Banner, EntryRef, EventRef, Filter, Key, Tip, TipAction, Tone,
+    batch::{Card, RowAction},
+};
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The footer link for the current update step.
-fn update_note(language: Language, update: &UpdateState) -> std::borrow::Cow<'static, str> {
+/// The update tip's sentence for the current step. Clicking it opens settings.
+fn update_note(update: &UpdateState) -> Message {
     let version = update.version.as_str();
     match update.stage {
-        UpdateStage::Downloading { .. } => copiago_core::i18n::tr!(
-            language,
-            "正在下载新版本 {version}，点击查看",
-            version = version
-        ),
-        UpdateStage::Ready | UpdateStage::Confirming => copiago_core::i18n::tr!(
-            language,
-            "新版本 {version} 已下载，点击安装",
-            version = version
-        ),
-        UpdateStage::Saved { .. } => copiago_core::i18n::tr!(
-            language,
-            "新版本 {version} 已保存，点击查看",
-            version = version
-        ),
-        UpdateStage::Installing => copiago_core::i18n::tr!(language, "正在启动安装程序…"),
         UpdateStage::Available | UpdateStage::Choosing | UpdateStage::Failed(_) => {
-            copiago_core::i18n::tr!(
-                language,
-                "发现新版本 {version}，点击查看",
-                version = version
-            )
+            message!("发现新版本 {version}，点击查看", version = version)
         }
+        UpdateStage::Downloading { .. } => {
+            message!("正在下载新版本 {version}，点击查看", version = version)
+        }
+        UpdateStage::Ready | UpdateStage::Confirming => {
+            message!("新版本 {version} 已下载，点击安装", version = version)
+        }
+        UpdateStage::Saved { .. } => {
+            message!("新版本 {version} 已保存，点击查看", version = version)
+        }
+        UpdateStage::Installing => message!("正在启动安装程序…"),
     }
 }
 
@@ -63,11 +53,10 @@ pub struct HistoryRowId {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    LoadText(HistoryRowId),
     ChooseFiles,
     RetryFile(u64),
-    SelectItem(u64, bool),
     RetryItem(u64, usize),
-    DismissFile(u64),
     FileHint(FileHintAction),
     Copy(HistoryRowId),
     Send(HistoryRowId),
@@ -81,6 +70,19 @@ pub enum HistoryAction {
     OpenUpdate,
 }
 
+impl FileHintAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Setup => "设置自动保存",
+            Self::RetryZip => "改发 ZIP",
+            Self::Enable => "已添加",
+            Self::Help => "重新添加快捷指令",
+            Self::Manual => "改用手动粘贴",
+            Self::Dismiss => "关闭",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileHintAction {
     Setup,
@@ -92,6 +94,7 @@ pub enum FileHintAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum FileHint {
     BundleSent,
     Paste,
@@ -105,11 +108,62 @@ pub enum FileHint {
 }
 
 impl FileHint {
-    pub(crate) fn height(self) -> f32 {
+    /// Title, note and an optional third line, all Chinese sources.
+    pub(crate) fn lines(self) -> [&'static str; 3] {
+        use crate::shortcut::ADD_STEPS;
         match self {
-            Self::Setup | Self::Help => 136.0,
-            Self::FirstSave | Self::Sent | Self::Failed => 92.0,
-            Self::BundleSent | Self::Enabled | Self::Unzip | Self::Paste => 78.0,
+            Self::BundleSent => [
+                "多个文件已打包发送",
+                "在 iPhone「文件」中打开 下载 › CopiaGo",
+                "轻点 CopiaGo 开头的 ZIP 解压",
+            ],
+            Self::Paste => [
+                "在 iPhone 的「文件」里长按空白处粘贴",
+                "文件名可能会变",
+                "没有「粘贴」？改发 ZIP",
+            ],
+            Self::Unzip => [
+                "已把文件打包成 ZIP",
+                "在 iPhone 的「文件」里长按空白处粘贴",
+                "再轻点 ZIP 压缩包解压",
+            ],
+            Self::Setup => ADD_STEPS,
+            Self::Enabled => [
+                "下次发送时，iPhone 会自动保存文件",
+                "如果 iPhone 询问能否保存文件，",
+                "点「允许一次」或「始终允许」",
+            ],
+            Self::FirstSave => [
+                "iPhone 提示保存文件时，点「允许一次」或「始终允许」",
+                "打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo",
+                "还没添加「CopiaGo传文件」？",
+            ],
+            Self::Sent => [
+                "请在 iPhone 上确认文件是否已保存",
+                "打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo",
+                "还没添加「CopiaGo传文件」？",
+            ],
+            Self::Help => [ADD_STEPS[0], ADD_STEPS[1], "添加后，回电脑重新发送文件"],
+            Self::Failed => [
+                "无法启动 iPhone 上的「CopiaGo传文件」",
+                "请解锁 iPhone 后重新发送",
+                "还没添加「CopiaGo传文件」？",
+            ],
+        }
+    }
+
+    /// Setup steps come with the QR code that adds the shortcut.
+    pub(crate) fn shows_qr(self) -> bool {
+        matches!(self, Self::Setup | Self::Help)
+    }
+
+    /// The optional second button beside the main action.
+    pub(crate) fn secondary(self) -> Option<FileHintAction> {
+        match self {
+            Self::Paste => Some(FileHintAction::RetryZip),
+            Self::Help => Some(FileHintAction::Manual),
+            Self::Setup => Some(FileHintAction::Dismiss),
+            _ => None,
         }
     }
 
@@ -123,11 +177,25 @@ impl FileHint {
     }
 }
 
-/// A target can change the selection or tab locally, or produce an application action.
+/// A target can change the filter, selection or folding locally, or
+/// produce an application action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryTarget {
     Row(HistoryRowId),
-    Tab(Source),
+    /// Fold or unfold a long text.
+    Expand(HistoryRowId),
+    /// Change pages without re-reading or copying a large clipboard entry.
+    TextPage {
+        row: HistoryRowId,
+        forward: bool,
+    },
+    Filter(Filter),
+    /// The single action of a centered tip.
+    Tip(u64),
+    /// A row action inside a file card: card id and row index.
+    CardRow(u64, usize),
+    /// Pinned duplicate of the card action for a batch taller than the panel.
+    CancelBatch(u64),
     Action(HistoryAction),
 }
 
@@ -139,35 +207,15 @@ pub enum StatusTone {
     Warning,
 }
 
-/// A completed file task can still offer actions without a selected history row.
-#[derive(Clone, PartialEq)]
-pub struct FileResult {
-    pub id: u64,
-    pub notice: Message,
-    pub tone: StatusTone,
-    pub retry: Option<FileRetry>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum FileRetry {
-    Item(usize, bool),
-    Same,
-    Zip,
-}
-
 #[derive(Clone, PartialEq)]
 pub struct HistoryStatus {
     pub connection: Status,
     pub device_name: String,
     pub detail: Option<Message>,
-    pub retry_hint: Option<Message>,
-    pub tone: StatusTone,
-    pub progress: ProgressState,
     pub upload_id: Option<u64>,
+    pub upload_detail: Option<Message>,
     pub awaiting_receipt: bool,
-    pub file_result: Option<FileResult>,
     pub can_retry: bool,
-    pub copied: bool,
 }
 
 impl Default for HistoryStatus {
@@ -176,14 +224,10 @@ impl Default for HistoryStatus {
             connection: Status::Connecting,
             device_name: String::new(),
             detail: None,
-            retry_hint: None,
-            tone: StatusTone::Muted,
-            progress: ProgressState::Hidden,
             upload_id: None,
+            upload_detail: None,
             awaiting_receipt: false,
-            file_result: None,
             can_retry: false,
-            copied: false,
         }
     }
 }
@@ -209,10 +253,40 @@ struct List {
 struct Record {
     entry: Entry,
     revision: u64,
+    expanded: Option<ExpandedText>,
+}
+
+/// Limit the work and texture size of a single paint, not the readable text.
+/// Keep UTF-8 offsets only for pages already visited.
+struct ExpandedText {
+    text: String,
+    offsets: Vec<usize>,
+}
+
+impl ExpandedText {
+    fn offset(&self) -> usize {
+        self.offsets.last().copied().unwrap_or_default()
+    }
+
+    fn end(&self) -> usize {
+        let start = self.offset();
+        let mut breaks = 0;
+        for (n, (i, ch)) in self.text[start..].char_indices().enumerate() {
+            if (n >= 320 || breaks >= 16) && !(ch == '\n' && self.text[..start + i].ends_with('\r'))
+            {
+                return start + i;
+            }
+            if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                breaks += 1;
+            }
+        }
+        self.text.len()
+    }
 }
 
 /// Progress of a PC row's manual send, shown on that row until it changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SendMark {
     /// Queued or waiting for the phone to confirm; the send button is disabled.
     Sending,
@@ -226,23 +300,49 @@ pub enum SendMark {
     Failed,
 }
 
+/// How many finished file cards and tips stay in the stream for this session.
+const SESSION_EVENTS: usize = 24;
+
+/// A file card with the time it was first shown and a revision for repaints.
+struct CardEntry {
+    card: Card,
+    at: NaiveDateTime,
+    revision: u64,
+}
+
+struct TipEntry {
+    tip: Tip,
+    at: NaiveDateTime,
+    revision: u64,
+}
+
 /// History state independent of a Composition scene, held only by the UI thread.
 pub struct HistoryPage {
     language: Language,
     phone: List,
     pc: List,
-    tab: Source,
-    selected: usize,
+    filter: Filter,
+    /// The keyboard row. Pointer hover never moves it.
+    selected: Option<HistoryRowId>,
     hovered: Option<HistoryRowId>,
-    user_selected: bool,
     revision: u64,
     clear_until: Option<Instant>,
     copied: Option<(HistoryRowId, u64)>,
     sent: Option<(HistoryRowId, u64, SendMark)>,
     status: HistoryStatus,
+    /// When the phone dropped, for the banner's grace period and minute count.
+    disconnected_at: Option<Instant>,
+    // A saved pairing may fail before the first connection. It has no disconnect tip.
+    initial_wait: Option<Instant>,
     file_hint: Option<(HistoryRowId, u64, FileHint)>,
     offer: Option<HistoryOffer>,
+    offer_at: Option<NaiveDateTime>,
     update: Option<UpdateState>,
+    update_tip: Option<u64>,
+    last_banner: Option<Banner>,
+    cards: Vec<CardEntry>,
+    tips: Vec<TipEntry>,
+    next_event: u64,
 }
 
 impl HistoryPage {
@@ -251,74 +351,280 @@ impl HistoryPage {
             language,
             phone: List::default(),
             pc: List::default(),
-            tab: Source::Phone,
-            selected: 0,
+            filter: Filter::All,
+            selected: None,
             hovered: None,
-            user_selected: false,
             revision: 0,
             clear_until: None,
             copied: None,
             sent: None,
             status: HistoryStatus::default(),
+            disconnected_at: None,
+            initial_wait: None,
             file_hint: None,
             offer: None,
+            offer_at: None,
             update: None,
+            update_tip: None,
+            last_banner: None,
+            cards: Vec::new(),
+            tips: Vec::new(),
+            next_event: 0,
         }
     }
 
-    /// Reset when opening from the tray. Retain the last tab like the Python popup.
+    /// Reset when opening from the tray. The filter is kept between openings.
     pub fn reset_for_show(&mut self) {
-        self.selected = 0;
+        self.selected = None;
         self.hovered = None;
-        self.user_selected = false;
         self.clear_until = None;
         self.copied = None;
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
     }
 
     pub fn set_language(&mut self, language: Language) {
         self.language = language;
     }
 
+    /// Records a centered tip when the connection is lost or comes back, so a
+    /// short drop leaves a trace in the stream without raising the banner.
     pub fn set_status(&mut self, status: HistoryStatus) {
+        self.set_status_at(status, Instant::now(), local_now());
+    }
+
+    fn set_status_at(&mut self, status: HistoryStatus, now: Instant, at: NaiveDateTime) {
+        let was = self.status.connection;
+        let is = status.connection;
+        if was == Status::Connected && is != Status::Connected {
+            self.disconnected_at = Some(now);
+            let id = self.event_id();
+            self.push_tip(Tip::disconnected(id), at);
+        } else if is == Status::Connected && self.disconnected_at.take().is_some() {
+            let id = self.event_id();
+            self.push_tip(Tip::reconnected(id), at);
+        }
+        // A saved device can also stop at a prompt that needs a manual retry.
+        if self.disconnected_at.is_none()
+            && (is == Status::Reconnecting || (is == Status::Disconnected && status.can_retry))
+        {
+            self.initial_wait.get_or_insert(now);
+        } else {
+            self.initial_wait = None;
+        }
         self.status = status;
     }
 
+    pub fn status(&self) -> &HistoryStatus {
+        &self.status
+    }
+
+    /// The blocking strip under the header, if any.
+    pub fn banner(&self, now: Instant) -> Option<Banner> {
+        if let Some(since) = self.initial_wait {
+            return (now.saturating_duration_since(since).as_secs()
+                >= stream::BANNER_GRACE_SECONDS)
+                .then(|| Banner {
+                    text: self
+                        .status
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| message!("等待 iPhone 连接")),
+                    tone: Tone::Warning,
+                });
+        }
+        let since = self.disconnected_at?;
+        Banner::with_detail(
+            now.saturating_duration_since(since).as_secs(),
+            self.status.detail.as_ref(),
+        )
+    }
+
+    /// True once when the banner's text changes with time alone, so the
+    /// host redraws on its timer. Status changes redraw anyway.
+    pub fn banner_changed(&mut self, now: Instant) -> bool {
+        let banner = self.banner(now);
+        if banner == self.last_banner {
+            return false;
+        }
+        self.last_banner = banner;
+        true
+    }
+
+    /// When the banner first appears or its minute count changes.
+    pub fn banner_deadline(&self, now: Instant) -> Option<Instant> {
+        if let Some(since) = self.initial_wait {
+            let due = since + Duration::from_secs(stream::BANNER_GRACE_SECONDS);
+            return (now < due).then_some(due);
+        }
+        let since = self.disconnected_at?;
+        let elapsed = now.saturating_duration_since(since).as_secs();
+        let next = if elapsed < stream::BANNER_GRACE_SECONDS {
+            stream::BANNER_GRACE_SECONDS
+        } else {
+            (elapsed / 60 + 1) * 60
+        };
+        Some(since + Duration::from_secs(next))
+    }
+
     pub fn set_offer(&mut self, offer: Option<HistoryOffer>) {
-        if let Some(offer) = &offer
-            && !offer.busy
-            && self.offer.as_ref().is_none_or(|prior| prior.id != offer.id)
-        {
-            self.switch_tab(Source::Phone);
+        if offer.as_ref().map(|o| o.id) != self.offer.as_ref().map(|o| o.id) {
+            self.offer_at = offer.as_ref().map(|_| local_now());
         }
         self.offer = offer;
     }
 
+    pub fn offer(&self) -> Option<&HistoryOffer> {
+        self.offer.as_ref()
+    }
+
     /// The footer names the update step; clicking it opens the update card in Settings.
     pub fn set_update(&mut self, update: Option<&UpdateState>) {
-        // The footer does not show byte counts, so progress must not rebuild the page.
-        self.update = update.map(UpdateState::layout_key);
+        // Byte counts are not shown here, so download progress must not repaint.
+        let next = update.map(UpdateState::layout_key);
+        if next == self.update {
+            return;
+        }
+        match &next {
+            // One tip follows the update through its steps, changing in place.
+            Some(update) => {
+                let text = update_note(update);
+                let existing = self
+                    .update_tip
+                    .and_then(|id| self.tips.iter_mut().find(|entry| entry.tip.id == id));
+                if let Some(entry) = existing {
+                    self.revision += 1;
+                    entry.revision = self.revision;
+                    entry.tip.text = text;
+                } else {
+                    let id = self.event_id();
+                    self.update_tip = Some(id);
+                    self.push_tip(
+                        Tip {
+                            id,
+                            text,
+                            tone: Tone::Info,
+                            action: Some(TipAction::ViewUpdate),
+                        },
+                        local_now(),
+                    );
+                }
+            }
+            None => {
+                if let Some(id) = self.update_tip.take() {
+                    self.tips.retain(|entry| entry.tip.id != id);
+                }
+            }
+        }
+        self.update = next;
+    }
+
+    /// Adds or replaces the card with the same id. A finished card stays in
+    /// the stream with its final rows; older cards drop out after a while.
+    pub fn upsert_card(&mut self, card: Card) {
+        // The sender retains retry data for just one task. Preserve results
+        // on superseded cards but retire their buttons and accessibility actions.
+        for entry in &mut self.cards {
+            if entry.card.id != card.id && entry.card.can_act {
+                entry.card.can_act = false;
+                self.revision += 1;
+                entry.revision = self.revision;
+            }
+        }
+        if let Some(entry) = self.cards.iter_mut().find(|entry| entry.card.id == card.id) {
+            if entry.card != card {
+                self.revision += 1;
+                entry.revision = self.revision;
+                entry.card = card;
+            }
+            return;
+        }
+        self.revision += 1;
+        self.cards.push(CardEntry {
+            card,
+            at: local_now(),
+            revision: self.revision,
+        });
+        if self.cards.len() > SESSION_EVENTS {
+            self.cards.remove(0);
+        }
+    }
+
+    pub fn remove_card(&mut self, id: u64) {
+        self.cards.retain(|entry| entry.card.id != id);
+    }
+
+    /// A send from PC history reports on its row and has no card of its own.
+    pub(crate) fn upload_without_card(&self) -> Option<u64> {
+        let id = self.status.upload_id?;
+        (!self.cards.iter().any(|entry| entry.card.task == id)).then_some(id)
+    }
+
+    pub(crate) fn active_batch(&self) -> Option<&Card> {
+        self.cards
+            .iter()
+            .rev()
+            .map(|e| &e.card)
+            .find(|card| card.per_item && !card.finished)
+    }
+
+    pub fn card(&self, id: u64) -> Option<&Card> {
+        self.cards
+            .iter()
+            .map(|entry| &entry.card)
+            .find(|card| card.id == id)
+    }
+
+    pub fn tip(&self, id: u64) -> Option<&Tip> {
+        self.tips.iter().map(|e| &e.tip).find(|tip| tip.id == id)
+    }
+
+    /// Shows a notice from the app as a tip in the stream. A notice equal to
+    /// the newest tip is not repeated.
+    pub fn notice(&mut self, text: Message, tone: Tone) {
+        if self
+            .tips
+            .last()
+            .is_some_and(|entry| entry.tip.text == text && entry.tip.tone == tone)
+        {
+            return;
+        }
+        let id = self.event_id();
+        self.push_tip(
+            Tip {
+                id,
+                text,
+                tone,
+                action: None,
+            },
+            local_now(),
+        );
+    }
+
+    fn push_tip(&mut self, tip: Tip, at: NaiveDateTime) {
+        self.tips.push(TipEntry {
+            tip,
+            at,
+            revision: 0,
+        });
+        if self.tips.len() > SESSION_EVENTS {
+            self.tips.remove(0);
+        }
+    }
+
+    fn event_id(&mut self) -> u64 {
+        self.next_event += 1;
+        self.next_event
     }
 
     pub fn set_entries(&mut self, phone: HistoryList, pc: HistoryList) {
-        let selected = self
-            .list(self.tab)
-            .records
-            .get(self.selected)
-            .map(|record| record.revision);
         replace(&mut self.phone, phone, &mut self.revision);
         replace(&mut self.pc, pc, &mut self.revision);
         self.hovered = self.hovered.filter(|id| self.record(*id).is_some());
-        let active = &self.list(self.tab).records;
-        let count = active.len();
-        self.selected = if self.user_selected {
-            active
-                .iter()
-                .position(|record| Some(record.revision) == selected)
-                .unwrap_or_else(|| self.selected.min(count.saturating_sub(1)))
-        } else {
-            0
-        };
-        if count == 0 {
+        self.selected = self.selected.filter(|id| self.record(*id).is_some());
+        if self.list(Source::Phone).records.is_empty() && self.list(Source::Pc).records.is_empty() {
             self.clear_until = None;
         }
         self.copied = self.copied.filter(|&(id, revision)| {
@@ -331,44 +637,183 @@ impl HistoryPage {
         });
     }
 
-    pub fn tab(&self) -> Source {
-        self.tab
+    pub fn filter(&self) -> Filter {
+        self.filter
+    }
+
+    /// The visible stream, oldest first, with time labels.
+    pub fn stream(&self) -> Vec<stream::Item> {
+        let entries = [Source::Phone, Source::Pc].into_iter().flat_map(|source| {
+            self.list(source)
+                .records
+                .iter()
+                .map(move |record| EntryRef {
+                    source: source.into(),
+                    id: record.entry.id,
+                    created: &record.entry.created,
+                    revision: self.row_revision(HistoryRowId {
+                        source,
+                        id: record.entry.id,
+                    }),
+                })
+        });
+        let mut events: Vec<EventRef> = self
+            .cards
+            .iter()
+            .map(|entry| EventRef {
+                key: Key::Batch(entry.card.id),
+                at: entry.at,
+                revision: entry.revision,
+            })
+            .chain(self.tips.iter().map(|entry| EventRef {
+                key: Key::Tip(entry.tip.id),
+                at: entry.at,
+                revision: entry.revision,
+            }))
+            .collect();
+        if let (Some(offer), Some(at)) = (&self.offer, self.offer_at) {
+            events.push(EventRef {
+                key: Key::Offer(offer.id),
+                at,
+                revision: offer_revision(offer),
+            });
+        }
+        stream::build(entries, &events, self.filter)
+    }
+
+    /// Repaint a row when its content or any per-row mark changes.
+    fn row_revision(&self, id: HistoryRowId) -> u64 {
+        let Some(record) = self.record(id) else {
+            return 0;
+        };
+        let mut hash = record.revision.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if let Some(text) = &record.expanded {
+            hash ^= 1 | (text.offset() as u64) << 32;
+        }
+        if self.copied.is_some_and(|(copied, _)| copied == id) {
+            hash ^= 2;
+        }
+        if let Some((_, _, mark)) = self.sent.filter(|(sent, _, _)| *sent == id) {
+            hash ^= 4 + mark as u64 * 8;
+        }
+        if let Some((_, _, hint)) = self.file_hint.filter(|(row, _, _)| *row == id) {
+            hash ^= 1024 + hint as u64 * 2048;
+        }
+        hash
+    }
+
+    pub fn entry(&self, id: HistoryRowId) -> Option<&Entry> {
+        self.record(id).map(|record| &record.entry)
+    }
+
+    pub fn show_text(&mut self, id: HistoryRowId, text: String) {
+        if let Some(record) = self.record_mut(id)
+            && record.entry.kind == "text"
+        {
+            record.expanded = Some(ExpandedText {
+                text,
+                offsets: Vec::new(),
+            });
+        }
+    }
+
+    pub(crate) fn text_page(&self, id: HistoryRowId) -> Option<(&str, bool, bool)> {
+        let text = self.record(id)?.expanded.as_ref()?;
+        let end = text.end();
+        Some((
+            &text.text[text.offset()..end],
+            text.offset() > 0,
+            end < text.text.len(),
+        ))
+    }
+
+    pub fn is_copied(&self, id: HistoryRowId) -> bool {
+        self.copied.is_some_and(|(copied, _)| copied == id)
+    }
+
+    pub fn send_mark_for(&self, id: HistoryRowId) -> Option<SendMark> {
+        let record = self.record(id)?;
+        self.send_mark(id, record.revision)
+    }
+
+    /// Whether `source` records new items. Its old entries stay visible when off.
+    pub fn enabled(&self, source: Source) -> bool {
+        self.list(source).enabled
+    }
+
+    pub fn is_empty(&self, source: Source) -> bool {
+        self.list(source).records.is_empty()
+    }
+
+    pub fn update(&self) -> Option<&UpdateState> {
+        self.update.as_ref()
+    }
+
+    pub fn clear_pending(&self) -> bool {
+        self.clear_until.is_some()
     }
 
     pub fn selected(&self) -> Option<HistoryRowId> {
-        self.list(self.tab)
-            .records
-            .get(self.selected)
-            .map(|record| self.row_id(record))
+        self.selected.filter(|id| self.visible(*id))
     }
 
-    /// Hover exposes actions only. A keyboard selection, expanded preview or
-    /// file prompt must not move when the pointer crosses an adjacent row.
+    pub fn hovered(&self) -> Option<HistoryRowId> {
+        self.hovered
+    }
+
+    fn visible(&self, id: HistoryRowId) -> bool {
+        self.record(id).is_some() && self.filter.admits(Some(id.source.into()))
+    }
+
+    fn visible_rows(&self) -> Vec<HistoryRowId> {
+        self.stream()
+            .into_iter()
+            .filter_map(|item| match item.key {
+                Key::Entry { source, id } => Some(HistoryRowId {
+                    source: match source {
+                        stream::Source::Phone => Source::Phone,
+                        stream::Source::Pc => Source::Pc,
+                    },
+                    id,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Hover reveals a row's actions only; it never moves the keyboard row.
     pub fn hover(&mut self, target: Option<HistoryTarget>) -> bool {
         let next = match target {
             Some(
                 HistoryTarget::Row(id)
+                | HistoryTarget::Expand(id)
+                | HistoryTarget::TextPage { row: id, .. }
                 | HistoryTarget::Action(
                     HistoryAction::Copy(id) | HistoryAction::Send(id) | HistoryAction::Delete(id),
                 ),
-            ) if id.source == self.tab => Some(id),
+            ) if self.visible(id) => Some(id),
             _ => None,
         };
         if self.hovered == next {
             return false;
         }
-        let changed = self.hovered.or_else(|| self.selected()) != next.or_else(|| self.selected());
         self.hovered = next;
-        changed
+        true
     }
 
+    /// Moves the keyboard row through the visible stream. The stream reads
+    /// oldest first, so a negative step moves to older items.
     pub fn move_selection(&mut self, step: isize) {
         self.hovered = None;
-        let count = self.list(self.tab).records.len();
-        if count != 0 {
-            self.selected = self.selected.saturating_add_signed(step).min(count - 1);
-            self.user_selected = true;
-        }
+        let rows = self.visible_rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let index = self
+            .selected()
+            .and_then(|id| rows.iter().position(|row| *row == id))
+            .map_or(last, |index| index.saturating_add_signed(step).min(last));
+        self.selected = Some(rows[index]);
     }
 
     pub fn clear_deadline(&self) -> Option<Instant> {
@@ -411,6 +856,12 @@ impl HistoryPage {
         self.mark_send(id, SendMark::Failed);
     }
 
+    /// History sends have no separate transfer card for the recovery steps.
+    pub fn file_warning(&mut self, id: HistoryRowId, mark: SendMark, reason: Message) {
+        self.mark_send(id, mark);
+        self.notice(reason, Tone::Warning);
+    }
+
     /// Ends a send whose result will never arrive, such as one interrupted by
     /// forgetting the phone, so its row can be sent again.
     pub fn cancel_sending(&mut self) {
@@ -441,37 +892,64 @@ impl HistoryPage {
             .map(|(_, _, mark)| mark)
     }
 
-    /// A row click selects it. A double click or its copy button copies it.
+    /// Local targets change the filter, selection or folding. Action targets
+    /// produce an application action when they are currently available.
     pub fn activate(&mut self, target: HistoryTarget, now: Instant) -> Option<HistoryAction> {
         match target {
-            HistoryTarget::Tab(source) => self.switch_tab(source),
-            HistoryTarget::Row(id) if id.source == self.tab => {
-                if let Some(index) = self.index(id) {
-                    self.selected = index;
-                    self.user_selected = true;
+            HistoryTarget::Filter(filter) => self.set_filter(filter),
+            HistoryTarget::Row(id) if self.visible(id) => self.selected = Some(id),
+            HistoryTarget::Expand(id) if self.visible(id) => {
+                let record = self.record_mut(id)?;
+                if record.entry.kind == "text" && record.expanded.take().is_none() {
+                    return Some(HistoryAction::LoadText(id));
                 }
             }
-            HistoryTarget::Action(HistoryAction::Clear(source))
-                if source == self.tab && self.selected().is_some() =>
-            {
+            HistoryTarget::TextPage { row, forward } if self.visible(row) => {
+                let text = self.record_mut(row)?.expanded.as_mut()?;
+                if forward {
+                    let end = text.end();
+                    if end < text.text.len() {
+                        text.offsets.push(end);
+                    }
+                } else {
+                    text.offsets.pop();
+                }
+            }
+            HistoryTarget::Action(HistoryAction::Clear(source)) if self.can_clear(source) => {
                 if self.clear_until.take().is_some_and(|limit| now < limit) {
                     return Some(HistoryAction::Clear(source));
                 }
                 self.clear_until = Some(now + CONFIRM_TIMEOUT);
             }
-            HistoryTarget::Action(action) if self.can_activate(action) => {
-                // Clicking a send button on a hovered row anchors feedback to it.
-                if let HistoryAction::Send(id) = action
-                    && let Some(index) = self.index(id)
-                {
-                    self.selected = index;
-                    self.user_selected = true;
-                }
-                return Some(action);
+            HistoryTarget::Tip(id) => {
+                let action = match self.tip(id)?.action? {
+                    TipAction::Reconnect => HistoryAction::Retry,
+                    TipAction::ViewUpdate => HistoryAction::OpenUpdate,
+                };
+                return self.can_activate(action).then_some(action);
             }
+            HistoryTarget::CancelBatch(task) => {
+                let action = HistoryAction::CancelUpload(task);
+                return self.can_activate(action).then_some(action);
+            }
+            HistoryTarget::CardRow(card, index) => {
+                let card = self.card(card)?;
+                let action = match card.row_action(index)? {
+                    RowAction::Reselect => HistoryAction::ChooseFiles,
+                    _ if card.per_item => HistoryAction::RetryItem(card.task, index),
+                    _ => HistoryAction::RetryFile(card.task),
+                };
+                return self.can_activate(action).then_some(action);
+            }
+            HistoryTarget::Action(action) if self.can_activate(action) => return Some(action),
             _ => {}
         }
         None
+    }
+
+    /// Clearing is offered only while the filter shows exactly that source.
+    pub fn can_clear(&self, source: Source) -> bool {
+        self.filter == source_filter(source) && !self.list(source).records.is_empty()
     }
 
     pub fn show_file_hint(&mut self, id: HistoryRowId, hint: FileHint) {
@@ -480,6 +958,7 @@ impl HistoryPage {
             .filter(|record| id.source == Source::Pc && record.entry.kind == "pc_files")
             .map(|rec| (id, rec.revision, hint));
     }
+
     /// Retire only the superseded paste. Keep any other row's live status.
     pub fn invalidate_paste(&mut self, row: Option<HistoryRowId>) {
         let Some(row) = row else {
@@ -496,29 +975,34 @@ impl HistoryPage {
     pub fn clear_file_hint(&mut self) {
         self.file_hint = None;
     }
+
+    /// The hint shown under its row, while that row still has the same content.
     pub fn current_file_hint(&self) -> Option<FileHint> {
+        self.file_hint_row().map(|(_, hint)| hint)
+    }
+
+    pub fn file_hint_row(&self) -> Option<(HistoryRowId, FileHint)> {
         let (id, revision, hint) = self.file_hint?;
-        (self.selected() == Some(id) && self.record(id)?.revision == revision).then_some(hint)
+        (self.record(id)?.revision == revision).then_some((id, hint))
     }
 
     fn can_activate(&self, action: HistoryAction) -> bool {
+        let card = |id: u64| self.cards.iter().map(|e| &e.card).find(|c| c.task == id);
         match action {
-            HistoryAction::Copy(id) | HistoryAction::Delete(id) => {
-                id.source == self.tab && self.record(id).is_some()
+            HistoryAction::LoadText(id) => {
+                self.visible(id) && self.entry(id).is_some_and(|e| e.kind == "text")
             }
+            HistoryAction::Copy(id) | HistoryAction::Delete(id) => self.visible(id),
             // A second click while the phone has not answered would queue a duplicate.
             HistoryAction::Send(id) => {
                 id.source == Source::Pc
-                    && self.tab == Source::Pc
-                    && self.record(id).is_some()
+                    && self.visible(id)
                     && !matches!(self.sent, Some((sent, _, SendMark::Sending)) if sent == id)
             }
-            HistoryAction::Enable(source) => {
-                let list = self.list(source);
-                source == self.tab && !list.enabled && list.records.is_empty()
-            }
+            HistoryAction::Enable(source) => !self.list(source).enabled,
             HistoryAction::RespondToOffer { id, .. } => self
-                .current_offer()
+                .offer
+                .as_ref()
                 .is_some_and(|offer| offer.id == id && !offer.busy),
             HistoryAction::FileHint(a) => self.current_file_hint().is_some_and(|hint| {
                 hint.action() == a
@@ -527,21 +1011,19 @@ impl HistoryPage {
                     || (a == FileHintAction::Manual && hint == FileHint::Help)
             }),
             HistoryAction::ChooseFiles => true,
-            HistoryAction::RetryFile(id) => self.status.file_result.as_ref().is_some_and(|r| {
-                r.id == id && matches!(r.retry, Some(FileRetry::Same | FileRetry::Zip))
+            HistoryAction::RetryFile(id) => card(id).is_some_and(|card| {
+                !card.per_item && card.row_action(0).is_some_and(|a| card.action_enabled(a))
             }),
-            HistoryAction::SelectItem(id, _) => {
-                self.status.file_result.as_ref().is_some_and(|r| {
-                    r.id == id && matches!(r.retry, Some(FileRetry::Item(_, true)))
-                })
-            }
-            HistoryAction::RetryItem(id, i) => self.status.file_result.as_ref().is_some_and(|r| {
-                r.id == id && matches!(r.retry, Some(FileRetry::Item(item, _)) if item == i)
+            HistoryAction::RetryItem(id, i) => card(id).is_some_and(|card| {
+                card.per_item
+                    && card
+                        .row_action(i)
+                        .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
-            HistoryAction::DismissFile(id) => {
-                self.status.file_result.as_ref().is_some_and(|r| r.id == id)
+            HistoryAction::CancelUpload(id) => {
+                self.status.upload_id == Some(id)
+                    && card(id).is_none_or(|card| card.action().is_some())
             }
-            HistoryAction::CancelUpload(id) => self.status.upload_id == Some(id),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
@@ -549,12 +1031,11 @@ impl HistoryPage {
         }
     }
 
-    fn switch_tab(&mut self, tab: Source) {
-        if self.tab != tab {
-            self.tab = tab;
+    fn set_filter(&mut self, filter: Filter) {
+        if self.filter != filter {
+            self.filter = filter;
             self.hovered = None;
-            self.selected = 0;
-            self.user_selected = false;
+            self.selected = self.selected.filter(|id| self.visible(*id));
             self.clear_until = None;
         }
     }
@@ -566,53 +1047,70 @@ impl HistoryPage {
         }
     }
 
-    fn row_id(&self, record: &Record) -> HistoryRowId {
-        HistoryRowId {
-            source: self.tab,
-            id: record.entry.id,
-        }
-    }
-
-    fn index(&self, id: HistoryRowId) -> Option<usize> {
-        self.list(id.source)
-            .records
-            .iter()
-            .position(|record| record.entry.id == id.id)
+    fn record_mut(&mut self, id: HistoryRowId) -> Option<&mut Record> {
+        let list = match id.source {
+            Source::Phone => &mut self.phone,
+            Source::Pc => &mut self.pc,
+        };
+        list.records
+            .iter_mut()
+            .find(|record| record.entry.id == id.id)
     }
 
     fn record(&self, id: HistoryRowId) -> Option<&Record> {
-        self.index(id)
-            .map(|index| &self.list(id.source).records[index])
-    }
-
-    fn current_offer(&self) -> Option<&HistoryOffer> {
-        self.offer.as_ref().filter(|_| self.tab == Source::Phone)
+        self.list(id.source)
+            .records
+            .iter()
+            .find(|record| record.entry.id == id.id)
     }
 }
 
+fn source_filter(source: Source) -> Filter {
+    match source {
+        Source::Phone => Filter::Phone,
+        Source::Pc => Filter::Pc,
+    }
+}
+
+/// Offers rebuild only when they switch to receiving. The percentage moves
+/// the existing bar in place, so it is not part of the revision.
+fn offer_revision(offer: &HistoryOffer) -> u64 {
+    u64::from(offer.busy)
+}
+
+fn local_now() -> NaiveDateTime {
+    chrono::Local::now().naive_local()
+}
+
 fn replace(list: &mut List, snapshot: HistoryList, revision: &mut u64) {
-    let previous = std::mem::take(&mut list.records);
+    let mut previous = std::mem::take(&mut list.records);
     list.enabled = snapshot.enabled;
     list.records = snapshot
         .entries
         .into_iter()
         .map(|entry| {
-            let revision = previous
-                .iter()
+            let (revision, expanded) = previous
+                .iter_mut()
                 .find(|old| {
                     old.entry.id == entry.id
                         && old.entry.created == entry.created
                         && old.entry.kind == entry.kind
+                        && old.entry.chars == entry.chars
+                        && old.entry.size == entry.size
                         && old.entry.preview == entry.preview
                 })
                 .map_or_else(
                     || {
                         *revision += 1;
-                        *revision
+                        (*revision, None)
                     },
-                    |old| old.revision,
+                    |old| (old.revision, old.expanded.take()),
                 );
-            Record { entry, revision }
+            Record {
+                entry,
+                revision,
+                expanded,
+            }
         })
         .collect();
 }

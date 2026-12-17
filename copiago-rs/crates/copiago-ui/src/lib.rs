@@ -1,4 +1,5 @@
-//! Composition popup, animation, and settings views.
+//! Composition popup, animation, and settings views. The `stream` model is
+//! platform-independent so its rules can be tested on any system.
 
 #[cfg(windows)]
 pub mod animation;
@@ -13,6 +14,9 @@ pub mod history;
 #[cfg(windows)]
 pub mod page_transition;
 #[cfg(windows)]
+pub mod panel;
+#[cfg(windows)]
 pub mod settings_page;
 #[cfg(windows)]
 mod shortcut;
+pub mod stream;

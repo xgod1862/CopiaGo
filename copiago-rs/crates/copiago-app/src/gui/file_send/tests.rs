@@ -767,8 +767,14 @@ fn batch_reopens_only_selected_source_and_keeps_the_assigned_name() {
 fn live_batch_progress_wins_over_the_interruption_result_until_finished() {
     use copiago_core::i18n::Language;
     use copiago_ui::stream::batch::RowState;
-    let request = Request::new(None, vec!["a".into(), "b".into()], Mode::Unified);
+    let dir = Fixture::new();
+    let request = Request::new(
+        None,
+        vec![dir.sample("a", b""), dir.sample("b", b"test")],
+        Mode::Unified,
+    );
     let batch = Batch::new(vec!["a".into(), "b".into()]).unwrap();
+    batch::prepare(&request, &batch, || false).unwrap();
     let mut sender = FileSender::new(WindowWaker::default());
     sender
         .track
@@ -798,12 +804,25 @@ fn live_batch_progress_wins_over_the_interruption_result_until_finished() {
     assert_eq!(card.rows[1].state, RowState::Queued);
     assert!(card.row_action(0).is_none());
     batch.cancel();
-    sender
-        .task
-        .finish(1, None, (message!("发送失败"), StatusTone::Warning));
+    let reason = message!("请更新「CopiaGo传文件」，或在设置中选择旧版");
+    sender.track.finish_batch(None, Some(reason.clone()), false);
+    sender.task.finish(
+        1,
+        Some(Retry::Item(0)),
+        (message!("发送失败"), StatusTone::Warning),
+    );
     let finished = sender.refresh_card(true).unwrap();
     assert_eq!(finished.rows[0].state, RowState::Failed);
     assert_eq!(finished.rows[1].state, RowState::NotStarted);
+    assert_eq!(finished.note, Some(reason));
+    assert!(finished.can_act);
+    sender.batch = None;
+    assert_eq!(sender.refresh_card(false).unwrap().note, finished.note);
+    let retry = sender.task.retry(1).unwrap();
+    sender
+        .track
+        .start(2, &retry, Some(&batch), Some(1), Language::ZhCn);
+    assert_eq!(sender.track.batch_reason, None);
 }
 
 #[test]

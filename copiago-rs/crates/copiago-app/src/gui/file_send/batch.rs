@@ -145,8 +145,11 @@ impl Host<'_> {
         let rejected = matches!(phase, Phase::Preparing(_))
             .then(|| batch.rejected_source())
             .flatten();
-        self.sender.track.rejected = rejected.zip(reason.clone());
-        self.sender.track.cancelled = cause == "cancelled";
+        self.sender.track.finish_batch(
+            rejected,
+            reason.clone().filter(|_| retry.is_some()),
+            cause == "cancelled",
+        );
         if let Some(reason) = reason
             && retry.is_some()
             && (unknown == 0 || stage == "prepare" || cause == "no_request" || cause == "failed")

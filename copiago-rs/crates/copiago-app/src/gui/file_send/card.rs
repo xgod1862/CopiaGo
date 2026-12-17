@@ -13,12 +13,25 @@ pub(in crate::gui) struct CardTrack {
     next_id: u64,
     /// Terminal row state of a single-file send, when the result says more than the tone.
     pub(super) outcome: Option<RowState>,
-    /// The batch source rejected during preparation, with the reason.
-    pub(super) rejected: Option<(usize, Message)>,
+    /// A batch can fail before any particular file is requested.
+    pub(super) batch_reason: Option<Message>,
+    /// Only a source rejected during preparation has a known failing index.
+    pub(super) rejected: Option<usize>,
     pub(super) cancelled: bool,
 }
 
 impl CardTrack {
+    pub(super) fn finish_batch(
+        &mut self,
+        rejected: Option<usize>,
+        reason: Option<Message>,
+        cancelled: bool,
+    ) {
+        self.rejected = rejected;
+        self.cancelled = cancelled;
+        self.batch_reason = reason.filter(|_| !cancelled);
+    }
+
     /// Follows a new task. A retry of the card's task keeps the card and its rows.
     pub(super) fn start(
         &mut self,
@@ -29,6 +42,7 @@ impl CardTrack {
         language: Language,
     ) {
         self.outcome = None;
+        self.batch_reason = None;
         self.rejected = None;
         self.cancelled = false;
         if request.row.is_some() {
@@ -133,7 +147,8 @@ impl FileSender {
                 card.cancelled = self.track.cancelled;
                 match &self.batch {
                     Some(batch) => {
-                        card.note = None;
+                        // The footer already summarizes the per-file results.
+                        card.note = self.track.batch_reason.clone();
                         self.batch_rows(&mut card, batch, None);
                         card.can_act = can_retry && retry.is_some();
                     }
@@ -240,14 +255,11 @@ impl FileSender {
             }
             row.state = match result {
                 ItemResult::Saved => RowState::Saved,
-                ItemResult::Failed => match &self.track.rejected {
-                    Some((index, reason)) if *index == i => {
-                        card.note = Some(reason.clone());
-                        row.reason = Some(message!("文件未发送"));
-                        RowState::Rejected
-                    }
-                    _ => RowState::Failed,
-                },
+                ItemResult::Failed if self.track.rejected == Some(i) => {
+                    row.reason = Some(message!("文件未发送"));
+                    RowState::Rejected
+                }
+                ItemResult::Failed => RowState::Failed,
                 ItemResult::Unconfirmed => RowState::Unconfirmed,
                 ItemResult::Pending if phase.is_some() && attempted.contains(&i) => {
                     RowState::Queued

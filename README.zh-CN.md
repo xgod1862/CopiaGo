@@ -4,7 +4,15 @@
 
 在 iPhone 上复制，在 Windows 上直接粘贴。首次用 USB 配对，之后在同一局域网内无线同步。iPhone 无需安装 App。
 
-**[下载安装包（Windows x64）](https://github.com/xgod1862/CopiaGo/releases/latest)**
+**[下载 Windows x64 安装包或便携版](https://github.com/xgod1862/CopiaGo/releases/latest)**
+
+1.4.1 把两端的剪贴板记录放在同一条时间线上。鼠标移到文字、图片或文件上，就能复制或删除，电脑端的内容还可以直接发到 iPhone。只想传文件时，点「发送文件」即可，无需开启历史记录。已配对的用户升级后无需重新插线或手动连接。
+
+| 剪贴板历史 | 同步设置 | 首次配对 |
+| --- | --- | --- |
+| [![文件旁的复制、发送和删除按钮](docs/images/clipboard-history.png)](docs/images/clipboard-history.png) | [![通过 Wi-Fi 连接 iPhone 后的同步设置](docs/images/tray-popup.png)](docs/images/tray-popup.png) | [![首次连接 iPhone 的四步引导](docs/images/first-pairing.png)](docs/images/first-pairing.png) |
+
+截图来自 1.4.1 的 Windows 原生界面，点击可查看原图。前两张拍摄时已通过 Wi-Fi 连接真实 iPhone。设备名已隐藏，剪贴板内容和悬停状态为演示样例。
 
 ## 系统要求
 
@@ -14,21 +22,18 @@
 | Windows | **Windows 10 21H2（版本 19044）或更高版本，含 Windows 11**，x64。需要 Apple 的设备连接组件（Apple Mobile Device Support）。缺少时可在 CopiaGo 中点「安装连接组件」，通过 Windows 包管理器（winget）安装；没有 winget 或 Microsoft Store 的电脑（如 LTSC、精简版系统）可点「手动下载安装」，从 Microsoft Store 获取 [Apple Devices](https://support.apple.com/zh-cn/118290)，或从 apple.com 下载 iTunes。 |
 | 网络 | 首次配对需要数据线。之后无线同步要求电脑和 iPhone 在可互相发现的同一局域网内；电脑上的 VPN 或代理「TUN 模式」可能拦截局域网连接。首次准备开发者服务时需联网下载约 18 MB 的组件并请求 Apple 签名。 |
 
-## 体积与占用
+## 体积与内存
 
-1.3.0 用 Rust 重写，与 Python 版 1.2.0 对比：
+[1.4.1 Windows x64 构建](https://github.com/xgod1862/CopiaGo/actions/runs/50088083958)的安装包约 **3.9 MB**，便携版 ZIP 约 **2.2 MB**。解压后主程序 `copiago.exe` 约 4.1 MB。首次连接时下载的开发者组件单独存放在数据目录。
 
-| 项目 | 1.3.0 | 1.2.0（Python） |
-| --- | ---: | ---: |
-| 安装包 | 3.7 MB | 25 MB |
-| 便携版 ZIP | 1.9 MB | — |
-| 安装后占用 | 7.9 MB（程序本身 3.4 MB，其余为卸载程序） | 74 MB |
-| 托盘待机内存 | 约 3.5 MB | 约 71 MB |
-| 打开面板时内存 | 约 10–12 MB | — |
-| 待机 CPU | 约 0.1%（单个逻辑核心） | — |
-| 启动到无线连上 | 约 2 秒 | — |
+| 无线连接 iPhone 时的状态 | 进程专用内存 |
+| --- | ---: |
+| 后台启动，尚未打开面板 | 3.8 MB |
+| 打开剪贴板历史 | 9.0 MB |
+| 打开设置 | 13.3 MB |
+| 关闭面板后 | 5.9 MB |
 
-内存为进程专用内存（私有提交），在 Windows 11 x64、真实 iPhone 无线连接下测得；面板关闭后会归还内存，任务管理器中约 3 MB。开发者组件约 18 MB，首次连接时下载到数据目录，不计入安装后占用。
+在 Windows 11 x64 独立测试桌面上通过 Wi-Fi 连接 iPhone。该桌面没有资源管理器托盘，测试时已关闭双向自动同步和历史采集，未传输文件。每个状态稳定后，每 250 毫秒读取一次进程私有提交量，取 41 次采样的中位数。1 MB 按 1,000,000 字节计算。实际占用会随历史条数、图片和传输任务变化。
 
 ## 快速开始
 
@@ -55,15 +60,7 @@
 
 **已配对的用户无需再插线或手动重连。** 在原 Windows 账户中运行新安装包，或将便携版解压覆盖到原目录并保留 data 文件夹。CopiaGo 会沿用配对、历史和设置，在同一 Wi-Fi 下自动连接。原来装在默认目录 `%LOCALAPPDATA%\Programs\iPhoneClipboard` 的，会自动移到 `%LOCALAPPDATA%\Programs\CopiaGo`；自选的安装目录保持不变。
 
-在 1.4.1 的托盘面板中，「全部」按时间显示两端记录。移到文字、图片或文件上即可操作。长文本可展开和收起，文件批次可逐项查看结果。无线连接中断时，面板显示「正在重连」，需要时可点「继续连接」。
-
-## 界面截图
-
-| 首次配对 | 托盘弹窗 | 剪贴板历史 |
-| --- | --- | --- |
-| [![CopiaGo 首次配对引导](docs/images/first-pairing.png)](docs/images/first-pairing.png) | [![CopiaGo 的托盘弹窗，历史记录处于关闭状态](docs/images/tray-popup.png)](docs/images/tray-popup.png) | [![CopiaGo 剪贴板中的文字、图片和文件记录](docs/images/clipboard-history.png)](docs/images/clipboard-history.png) |
-
-截图来自 CopiaGo 1.3.0，连接状态和历史记录使用示例数据。
+Wi-Fi 中断时，面板会显示「正在重连」。网络恢复后 CopiaGo 会自动重试，也可以点「继续连接」。
 
 ## 同步范围
 
@@ -73,7 +70,7 @@
 | Windows → iPhone | 文字、图片 | 在设置里开启自动同步，或从电脑历史手动发送 |
 | Windows → iPhone | 本机文件 | 直接在托盘面板点「发送文件」，无需开启历史。也可开启电脑历史，复制文件后在「电脑」列表点发送。 |
 
-- **手动粘贴**。请保持 iPhone 解锁。在「文件」里长按空白处粘贴，轻点 ZIP 解压。可在设置里关闭「单个文件也打包成 ZIP」。直接粘贴时 iOS 可能改名。若没有「粘贴」选项，在电脑上点该条记录下的「改发 ZIP」即可单次重发，不改变设置。手动粘贴多选文件时始终使用 ZIP，打包后上限为 32 MiB。
+- **手动粘贴**。请保持 iPhone 解锁。在「文件」里长按空白处粘贴，轻点 ZIP 解压。可在设置里关闭「单个文件也打包成 ZIP」。直接粘贴时 iOS 可能改名。若没有「粘贴」选项，在电脑的文件卡片或对应历史记录上点「改发 ZIP」，即可单次重发，不改变设置。手动粘贴多选文件时始终使用 ZIP，打包后上限为 32 MiB。
 - **自动保存**。在设置的「文件怎么存到 iPhone」中选「自动存好（推荐）」，用 iPhone「相机」扫码或添加[新版 CopiaGo传文件](https://www.icloud.com/shortcuts/774e8d2061d14a9197c4d320588b9b17)。已有同名旧版时，先给旧版改名备份。新版保留原名，安装后在电脑点「已添加」。请保持手机解锁，确认是本次传输后再允许连接和保存。
 - **批量和大文件**。新版每次可选 1 至 128 个本机文件，通过配对隧道逐个保存，不覆盖手机剪贴板，也不另开局域网监听端口。在托盘面板中查看进度和结果，或取消发送。超过手动粘贴的 32 MiB 限额时，请使用自动保存。
 - **核对结果**。电脑收到有效保存回执后才显示该项已保存。若断线或结果未确认，先到「文件 → 浏览 → 我的 iPhone → 下载 → CopiaGo」核对，只重试缺少的文件。若目录不可用，在快捷指令的「创建文件夹」中重选本机「下载」。详见[测试说明](copiago-rs/docs/qa/windows-to-iphone.md)。

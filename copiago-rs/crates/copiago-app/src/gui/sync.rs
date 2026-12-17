@@ -260,13 +260,10 @@ impl Host<'_> {
         }
         if let Some(kind) = self.clipboard_sync.push_filtered(&read) {
             diagnostic::event(format_args!("event=push_filtered kind={}", kind.as_str()));
-            self.set_status(
-                message!(
-                    "电脑上复制了{kind}，但设置中未开启「{kind}」同步到 iPhone。如需同步，请在设置的「自动同步到 iPhone」中勾选「{kind}」",
-                    kind = kind_name(kind)
-                ),
-                StatusTone::Muted,
-            );
+            self.explain(message!(
+                "电脑上复制了{kind}，但设置中未开启「{kind}」同步到 iPhone。如需同步，请在设置的「自动同步到 iPhone」中勾选「{kind}」",
+                kind = kind_name(kind)
+            ));
         }
         let Some(action) = self.clipboard_sync.classify_windows(read, record) else {
             return;
@@ -798,10 +795,7 @@ impl Host<'_> {
             return;
         }
         if accept && self.offer.active.is_some() {
-            self.set_status(
-                message!("还有一个文件正在同步，请等它完成后再试"),
-                StatusTone::Muted,
-            );
+            self.explain(message!("还有一个文件正在同步，请等它完成后再试"));
             return;
         }
         let waiting = self.offer.waiting.take().unwrap();
@@ -924,7 +918,7 @@ impl Host<'_> {
                 if !self.popup.visible() {
                     self.notify(&notice, false, NotificationKind::Standard);
                 }
-                self.set_status(notice, StatusTone::Muted);
+                self.explain(notice);
                 Ok(())
             }
             Ok(received) => {

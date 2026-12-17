@@ -275,6 +275,7 @@ fn card(rows: Vec<Row>, finished: bool) -> Card {
         rows,
         note: None,
         per_item: true,
+        retry_zip: false,
         finished,
         cancelled: false,
         can_act: true,

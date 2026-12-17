@@ -64,6 +64,7 @@ impl CardTrack {
         {
             card.task = task;
             card.finished = false;
+            card.retry_zip = false;
             card.cancelled = false;
             card.note = None;
             return;
@@ -90,6 +91,7 @@ impl CardTrack {
             id: self.next_id,
             task,
             per_item: rows.len() > 1,
+            retry_zip: false,
             rows,
             note: None,
             finished: false,
@@ -172,10 +174,16 @@ impl FileSender {
                     }
                     None => {
                         let (message, tone) = notice;
-                        let state = self.track.outcome.unwrap_or(match tone {
-                            StatusTone::Success => RowState::Delivered,
-                            _ => RowState::Failed,
-                        });
+                        // A ZIP fallback only exists after a successful clipboard write.
+                        // Replacing the clipboard changes the note, not that delivery.
+                        card.retry_zip = matches!(retry, Some((Retry::Zip, _)));
+                        let state = self.track.outcome.unwrap_or(
+                            if card.retry_zip || *tone == StatusTone::Success {
+                                RowState::Delivered
+                            } else {
+                                RowState::Failed
+                            },
+                        );
                         let row = &mut card.rows[0];
                         row.state = state;
                         row.reason = match state {

@@ -58,6 +58,8 @@ pub struct Row {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RowAction {
     Retry,
+    /// The original was delivered, but iOS may not offer Paste for this file type.
+    RetryZip,
     /// Retry a row whose save is unconfirmed. It may create a duplicate.
     RetryAnyway,
     Reselect,
@@ -67,6 +69,7 @@ impl RowAction {
     pub fn label(self) -> Message {
         match self {
             Self::Retry => message!("重试"),
+            Self::RetryZip => message!("改发 ZIP"),
             Self::RetryAnyway => message!("仍要重试"),
             Self::Reselect => message!("重新选择"),
         }
@@ -112,6 +115,8 @@ pub struct Card {
     pub note: Option<Message>,
     /// Rows can be retried one by one. Otherwise the whole send is retried.
     pub per_item: bool,
+    /// The original single file can still be repacked within the clipboard limit.
+    pub retry_zip: bool,
     pub finished: bool,
     /// The user cancelled this send.
     pub cancelled: bool,
@@ -262,6 +267,7 @@ impl Card {
             }
             RowState::Waiting => Slot::Busy(message!("确认中")),
             RowState::Saved => Slot::Saved,
+            RowState::Delivered if self.retry_zip => Slot::Action(RowAction::RetryZip),
             RowState::Delivered => Slot::Text(message!("已发送")),
             RowState::Failed | RowState::NotStarted => Slot::Action(RowAction::Retry),
             RowState::Unconfirmed => Slot::Action(RowAction::RetryAnyway),

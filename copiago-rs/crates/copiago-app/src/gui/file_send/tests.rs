@@ -764,6 +764,37 @@ fn batch_reopens_only_selected_source_and_keeps_the_assigned_name() {
 }
 
 #[test]
+fn manual_delivery_offers_zip_even_after_the_clipboard_changes() {
+    use copiago_core::i18n::Language;
+    use copiago_ui::stream::batch::RowState;
+    let mut sender = FileSender::new(WindowWaker::default());
+    let request = Request::new(None, vec!["report.txt".into()], Mode::Manual);
+    sender.track.start(1, &request, None, None, Language::ZhCn);
+    sender.task = Task::Finished {
+        id: 1,
+        row: None,
+        retry: Some((Retry::Zip, request)),
+        notice: (
+            message!("已写入 iPhone 剪贴板，请在「文件」中粘贴"),
+            StatusTone::Success,
+        ),
+    };
+    let first = sender.refresh_card(true).unwrap();
+    assert_eq!(first.rows[0].state, RowState::Delivered);
+    if let Task::Finished { notice, .. } = &mut sender.task {
+        *notice = (message!("iPhone 剪贴板内容已变化"), StatusTone::Muted);
+    }
+    let updated = sender.refresh_card(true).unwrap();
+    assert_eq!(updated.rows[0].state, RowState::Delivered);
+    for card in [first, updated] {
+        let action = card.row_action(0).expect("Send as ZIP");
+        assert!(card.action_enabled(action));
+        assert_eq!(action.label().render(Language::ZhCn), "改发 ZIP");
+    }
+    assert_eq!(sender.task.retry(1).unwrap().mode, Mode::Zip);
+}
+
+#[test]
 fn saved_zip_keeps_the_instructions_but_a_regular_file_needs_no_note() {
     use copiago_core::i18n::Language;
     use copiago_ui::stream::batch::RowState;

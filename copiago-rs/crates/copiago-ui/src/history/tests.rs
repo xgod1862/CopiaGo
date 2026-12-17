@@ -33,6 +33,7 @@ fn card(task: u64, per_item: bool, finished: bool, rows: Vec<Row>) -> Card {
         rows,
         note: None,
         per_item,
+        retry_zip: false,
         finished,
         cancelled: false,
         can_act: true,
@@ -185,6 +186,24 @@ fn new_send_retires_older_retry_actions_and_repaints_their_rows() {
             .unwrap()
             .revision
     );
+}
+
+#[test]
+fn delivered_file_can_only_be_resent_as_zip_for_its_live_retry() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut delivered = card(73, false, true, vec![row(RowState::Delivered)]);
+    let button = HistoryTarget::CardRow(delivered.id, 0);
+    page.upsert_card(delivered.clone());
+    assert_eq!(page.activate(button, Instant::now()), None);
+    delivered.retry_zip = true;
+    page.upsert_card(delivered.clone());
+    assert_eq!(
+        page.activate(button, Instant::now()),
+        Some(HistoryAction::RetryFile(73))
+    );
+    delivered.can_act = false;
+    page.upsert_card(delivered);
+    assert_eq!(page.activate(button, Instant::now()), None);
 }
 
 #[test]

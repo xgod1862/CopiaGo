@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use copiago_core::diagnostic;
 use idevice::{
+    IdeviceError,
     remote_pairing::{
         RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native,
     },
@@ -299,6 +300,25 @@ fn rsd_failed(step: &str) -> WifiProbeError {
     WifiProbeError::Rsd
 }
 
+// Library error strings can embed the full phone response. Only expose
+// fixed categories, library codes and OS error numbers to diagnostics.
+fn tunnel_error(step: &'static str, error: IdeviceError) {
+    let (reason, os_code) = match &error {
+        IdeviceError::Socket(e) => ("socket", e.raw_os_error()),
+        IdeviceError::Timeout => ("timeout", None),
+        IdeviceError::DeviceLocked | IdeviceError::PasswordProtected => ("locked", None),
+        IdeviceError::UnexpectedResponse(_) => ("unexpected_response", None),
+        IdeviceError::RemotePairing(_) => ("remote_pairing", None),
+        IdeviceError::CdTunnel(_) => ("tunnel", None),
+        _ => ("device", None),
+    };
+    diagnostic::event(format_args!(
+        "event=wifi_tunnel_error step={step} reason={reason} code={} sub_code={} os_code={os_code:?}",
+        error.code(),
+        error.sub_code()
+    ));
+}
+
 async fn open_at(
     endpoint: SocketAddr,
     mut control: TcpStream,
@@ -319,20 +339,24 @@ async fn open_at(
             .await
             .map_err(|_| WifiProbeError::PairVerify)?;
         progress.enter("create_listener");
-        let port = client
-            .create_tcp_listener()
-            .await
-            .map_err(|_| WifiProbeError::CreateListener)?;
+        let port = client.create_tcp_listener().await.map_err(|error| {
+            tunnel_error("create_listener", error);
+            WifiProbeError::CreateListener
+        })?;
         let mut listener = endpoint;
         listener.set_port(port);
         progress.enter("data_tcp");
-        let data = TcpStream::connect(listener)
-            .await
-            .map_err(|_| WifiProbeError::Tunnel)?;
+        let data = TcpStream::connect(listener).await.map_err(|error| {
+            tunnel_error("data_tcp", IdeviceError::Socket(error));
+            WifiProbeError::Tunnel
+        })?;
         progress.enter("tls");
         connect_tls_psk_tunnel_native(data, client.encryption_key())
             .await
-            .map_err(|_| WifiProbeError::Tunnel)?
+            .map_err(|error| {
+                tunnel_error("tls", error);
+                WifiProbeError::Tunnel
+            })?
     };
 
     progress.enter("tunnel_info");

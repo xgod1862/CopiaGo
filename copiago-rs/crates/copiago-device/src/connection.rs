@@ -45,6 +45,9 @@ pub const WIFI_UNREACHABLE: &str = "已在 Wi-Fi 中发现 iPhone，但电脑连
 /// to add hints such as an active VPN adapter.
 pub const NETWORK_WAIT_HINTS: [&str; 2] = [WAITING_FOR_IPHONE, WIFI_UNREACHABLE];
 const RETRY_DELAY: Duration = Duration::from_secs(4);
+// Give a recently working wireless path one early try. A failed handshake
+// or an absent phone still uses the normal retry and idle schedules.
+const WIFI_RECOVERY_DELAY: Duration = Duration::from_secs(1);
 // After this many consecutive misses the phone is probably away. Stop blind polling and
 // wait for its network announcement, with a slow timer as a safety net.
 const FAST_RETRIES: u32 = 6;
@@ -205,6 +208,7 @@ enum Failure {
     Wifi(WifiProbeError),
     Usb(UsbProbeError),
     Session,
+    WifiSessionLost,
     Trust(PairingError),
     DeveloperModeRequired,
     /// Developer Mode is off and the phone is not on USB, so the switch could not be
@@ -358,7 +362,9 @@ impl Failure {
                 | WifiProbeError::NoPairingRecord
                 | WifiProbeError::MultiplePairingRecords,
             ) => "无法读取电脑上保存的配对信息。请在设置中点「忘记此 iPhone」后重新配对。",
-            Self::Wifi(WifiProbeError::HostName | WifiProbeError::CloseTimeout) | Self::Session => {
+            Self::Wifi(WifiProbeError::HostName | WifiProbeError::CloseTimeout)
+            | Self::Session
+            | Self::WifiSessionLost => {
                 "与 iPhone 的连接已断开，正在自动重新连接。若长时间未恢复，请解锁手机并确认与电脑在同一 Wi-Fi，或插上数据线。"
             }
             Self::Usb(UsbProbeError::Usbmuxd) => crate::usb::APPLE_SERVICE_UNAVAILABLE,
@@ -630,7 +636,9 @@ async fn connect_or_wait(
             // After a failed TCP dial the scan keeps collecting late addresses.
             // Count that time toward the fast retry interval instead of adding
             // another four seconds. Leave the long idle backoff unchanged.
-            if matches!(
+            if error == Failure::WifiSessionLost {
+                retry_delay = WIFI_RECOVERY_DELAY;
+            } else if matches!(
                 error,
                 Failure::Wifi(WifiProbeError::Connect | WifiProbeError::Unreachable)
             ) {
@@ -905,7 +913,9 @@ async fn attempt(
         outstanding_upload: Cell::new(None),
         commands: ClipboardQueue::new(MAX_QUEUED_PUSH_BYTES),
     };
-    let session = backend.session(
+    // Keep the native session's large I/O futures out of each enclosing
+    // select/drive frame, especially on the Windows debug worker stack.
+    let session = Box::pin(backend.session(
         device,
         transport,
         &mut state.clipboard,
@@ -929,7 +939,7 @@ async fn attempt(
             }
             emit(event)
         },
-    );
+    ));
     let result = inputs.drive(session, Phase::Session(&active), emit).await;
     if active.ready.get() {
         state.first_setup = false;
@@ -937,6 +947,9 @@ async fn attempt(
         state.misses = 0;
     }
     let ended = match result {
+        Ok(Err(Failure::Session)) if transport == Transport::Wifi && active.ready.get() => {
+            Ok(Failure::WifiSessionLost)
+        }
         Ok(Err(error)) => Ok(error),
         Err(Interrupted::UsbDetached) => Ok(Failure::Session),
         Ok(Ok(())) | Err(Interrupted::Stop) => return Err(Interrupted::Stop),

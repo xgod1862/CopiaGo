@@ -181,6 +181,35 @@ fn folding_respects_manual_scroll_and_reduced_motion() -> Result<()> {
 }
 
 #[test]
+fn keyboard_actions_remain_visible_during_refresh_until_focus_moves() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let page = sample();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+    let id = pc(15);
+    for action in [
+        HistoryAction::Copy(id),
+        HistoryAction::Send(id),
+        HistoryAction::Delete(id),
+    ] {
+        let target = HistoryTarget::Action(action);
+        let button = bounds(&view, now, target);
+        let point = Vector2::new(button.x + 12.0, button.y + 12.0);
+        view.reveal_control(target, now)?;
+        assert_eq!(view.hit(point, now), Some(target));
+        view.refresh(&scene, &page, &layout, now)?;
+        view.set_interaction(Some(HistoryTarget::Row(pc(16))), None, now)?;
+        assert_eq!(view.hit(point, now), Some(target));
+        view.reveal_control(HistoryTarget::Row(pc(16)), now)?;
+        assert_eq!(view.hit(point, now), Some(HistoryTarget::Row(id)));
+        view.set_interaction(None, None, now)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn pc_file_uses_the_same_hover_actions_as_text() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let page = sample();

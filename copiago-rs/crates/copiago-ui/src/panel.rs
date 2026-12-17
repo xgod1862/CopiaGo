@@ -150,6 +150,7 @@ pub struct PanelView {
     language: Language,
     layout: PanelLayout,
     hovered: Option<HistoryTarget>,
+    focused_action: Option<HistoryRowId>,
     selected: Option<HistoryRowId>,
     /// Where an oversized running batch opens. Manual scrolling opts out.
     batch_offset: Option<f32>,
@@ -200,6 +201,7 @@ impl PanelView {
             language: page.language(),
             layout: *layout,
             hovered: None,
+            focused_action: None,
             selected: None,
             batch_offset: None,
             following: false,
@@ -480,6 +482,9 @@ impl PanelView {
                     })?;
             }
         }
+        self.focused_action = self
+            .focused_action
+            .filter(|id| self.slots.iter().any(|slot| slot.item.row == Some(*id)));
         self.show_actions(page.hovered().or(self.selected))?;
         Ok(())
     }
@@ -536,7 +541,10 @@ impl PanelView {
 
     fn show_actions(&mut self, row: Option<HistoryRowId>) -> Result<()> {
         for slot in self.slots.iter_mut() {
-            let shown = row.is_some() && slot.item.row == row;
+            let shown = slot
+                .item
+                .row
+                .is_some_and(|id| Some(id) == row || Some(id) == self.focused_action);
             if let Some(layer) = &slot.item.actions
                 && shown != slot.item.actions_shown
             {
@@ -590,6 +598,9 @@ impl PanelView {
         now: Instant,
     ) -> Result<()> {
         self.hovered = hovered;
+        if pressed.is_some() {
+            self.focused_action = None;
+        }
         self.chrome
             .set_interaction(&self.animator, hovered, pressed)?;
         let row = hovered.and_then(row_of);
@@ -730,8 +741,19 @@ impl PanelView {
         controls
     }
 
-    /// Scrolls a focused control into view.
+    pub fn clear_action_focus(&mut self) -> Result<()> {
+        self.focused_action = None;
+        self.show_actions(self.hovered.and_then(row_of).or(self.selected))
+    }
+
+    /// Scrolls a focused control into view and keeps its action layer visible
+    /// independently of the pointer during subsequent layout updates.
     pub fn reveal_control(&mut self, target: HistoryTarget, now: Instant) -> Result<()> {
+        self.focused_action = match target {
+            HistoryTarget::Action(_) => row_of(target),
+            _ => None,
+        };
+        self.show_actions(self.hovered.and_then(row_of).or(self.selected))?;
         // Reveal the actual button, not the entire (possibly 128-row) card.
         let found = self.slots.iter().find_map(|slot| {
             let item = &slot.item;

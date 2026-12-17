@@ -431,6 +431,12 @@ impl<'a> Popup<'a> {
                     }
                     Ok(Input::Handled)
                 }
+                FocusEvent::Changed(None) => {
+                    if let Body::History(panel) = &mut view.body {
+                        panel.clear_action_focus()?;
+                    }
+                    Ok(Input::Handled)
+                }
                 FocusEvent::Activated(id) => {
                     let action = self.target(id);
                     host.notify_invoked(id);

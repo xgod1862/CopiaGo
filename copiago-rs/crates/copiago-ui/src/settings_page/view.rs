@@ -515,6 +515,13 @@ enum Input {
         hovered: bool,
         policy: MotionPolicy,
     },
+    /// A whole row that selects one of several exclusive options.
+    Option {
+        bounds: Rect,
+        hover: RoundedRectangle,
+        hovered: bool,
+        selected: bool,
+    },
 }
 
 impl Control {
@@ -524,6 +531,9 @@ impl Control {
             Input::Toggle { toggle, .. } => ControlRole::Toggle {
                 checked: toggle.checked(),
             },
+            Input::Option { selected, .. } => ControlRole::Choice {
+                selected: *selected,
+            },
         }
     }
 
@@ -531,6 +541,7 @@ impl Control {
         match &self.input {
             Input::Button { button, .. } => button.enabled(),
             Input::Toggle { toggle, .. } => toggle.enabled(),
+            Input::Option { .. } => true,
         }
     }
 
@@ -538,6 +549,7 @@ impl Control {
         match &self.input {
             Input::Button { button, .. } => button.bounds(),
             Input::Toggle { toggle, .. } => toggle.bounds(),
+            Input::Option { bounds, .. } => *bounds,
         }
     }
 
@@ -572,6 +584,26 @@ impl Control {
                     animator.animate_color(&hover.brush, color, timing)?;
                     *hovered = active;
                     *policy = animator.policy();
+                }
+                Ok(())
+            }
+            Input::Option {
+                hover,
+                hovered,
+                selected,
+                ..
+            } => {
+                // The chosen option does not invite another click.
+                let active = !*selected && interaction != Interaction::Idle;
+                if active != *hovered {
+                    let color = if active {
+                        THEME.card_hover
+                    } else {
+                        transparent(THEME.card_hover)
+                    };
+                    let timing = Tween::new(if active { 120 } else { 180 });
+                    animator.animate_color(&hover.brush, color, timing)?;
+                    *hovered = active;
                 }
                 Ok(())
             }

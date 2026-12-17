@@ -1,13 +1,28 @@
+//! The settings page: the connected iPhone, then five groups named after what
+//! the user wants to do. Every row says in one line what it changes.
+
 use copiago_core::settings::FILE_ASK_MB_CHOICES;
 
 use super::{super::SyncDirection, *};
 use crate::{components::ButtonStyle, composition::rgb};
 
-const ROW_HEIGHT: f32 = 44.0;
+const ROW_HEIGHT: f32 = 48.0;
+const TEXT_X: f32 = PAD + 16.0;
+/// Radio rows indent their title past the dot.
+const RADIO_INDENT: f32 = 28.0;
+const TITLE_SIZE: f32 = 13.5;
+const NOTE_SIZE: f32 = 12.0;
 
 enum Row {
-    Switch(SettingSwitch, &'static str),
-    Choices(ChoiceRow, &'static str),
+    /// A switch with its title and one-line effect.
+    Switch(SettingSwitch, &'static str, &'static str),
+    Choices(ChoiceRow, &'static str, &'static str),
+    /// How files reach the iPhone: automatic save or manual paste.
+    FileModes,
+    /// A one-off action with its title, effect and button caption.
+    Command(SettingsAction, &'static str, &'static str, &'static str),
+    /// Shown only with a paired iPhone.
+    Forget,
 }
 
 #[derive(Clone, Copy)]
@@ -17,34 +32,83 @@ enum ChoiceRow {
     FileSize,
 }
 
-const FORM: [(&str, &[Row]); 4] = [
-    ("", &[Row::Choices(ChoiceRow::Language, "语言")]),
+const FORM: [(&str, &[Row]); 5] = [
     (
-        "iPhone → 电脑",
+        "从 iPhone 到电脑",
         &[
-            Row::Switch(SettingSwitch::Pull, "自动同步到电脑"),
-            Row::Choices(ChoiceRow::Content(SyncDirection::ToPc), "同步内容"),
-            Row::Choices(ChoiceRow::FileSize, "大文件先询问"),
-            Row::Switch(SettingSwitch::History, "保留 iPhone 剪贴板历史"),
+            Row::Switch(
+                SettingSwitch::Pull,
+                "自动同步到电脑",
+                "在 iPhone 上复制，电脑上直接粘贴",
+            ),
+            Row::Choices(ChoiceRow::Content(SyncDirection::ToPc), "同步哪些内容", ""),
+            Row::Choices(
+                ChoiceRow::FileSize,
+                "大文件先问我",
+                "超过这个大小，先问要不要同步",
+            ),
+            Row::Switch(
+                SettingSwitch::History,
+                "记住 iPhone 复制过的内容",
+                "加密保存在本机，可随时清空",
+            ),
         ],
     ),
     (
-        "电脑 → iPhone",
+        "从电脑到 iPhone",
         &[
-            Row::Switch(SettingSwitch::Push, "自动同步到 iPhone"),
-            Row::Choices(ChoiceRow::Content(SyncDirection::ToPhone), "同步内容"),
-            Row::Switch(SettingSwitch::PushMarked, "同步密码管理器复制的内容"),
-            Row::Switch(SettingSwitch::ZipSingleFile, "手动粘贴时，单文件打包为 ZIP"),
-            Row::Switch(SettingSwitch::FileShortcut, "通过快捷指令自动保存文件"),
-            Row::Switch(SettingSwitch::PcHistory, "保留电脑剪贴板历史"),
+            Row::Switch(
+                SettingSwitch::Push,
+                "自动同步到 iPhone",
+                "在电脑上复制，iPhone 上直接粘贴。文件要手动发送",
+            ),
+            Row::Choices(
+                ChoiceRow::Content(SyncDirection::ToPhone),
+                "同步哪些内容",
+                "",
+            ),
+            Row::Switch(
+                SettingSwitch::PushMarked,
+                "包括密码管理器复制的内容",
+                "这类内容不会记在电脑历史里",
+            ),
+            Row::Switch(
+                SettingSwitch::PcHistory,
+                "记住电脑复制过的内容",
+                "之后可以一键发到 iPhone",
+            ),
         ],
     ),
+    ("文件怎么存到 iPhone", &[Row::FileModes]),
     (
         "通用",
         &[
-            Row::Switch(SettingSwitch::Startup, "登录 Windows 时启动"),
-            Row::Switch(SettingSwitch::Notifications, "显示同步、断开和错误通知"),
-            Row::Switch(SettingSwitch::UpdateCheck, "启动时检查新版本"),
+            Row::Switch(SettingSwitch::Startup, "开机自动启动", ""),
+            Row::Switch(
+                SettingSwitch::Notifications,
+                "弹出通知",
+                "同步、断开和出错时提醒",
+            ),
+            Row::Switch(SettingSwitch::UpdateCheck, "启动时检查新版本", ""),
+            Row::Choices(ChoiceRow::Language, "语言", ""),
+        ],
+    ),
+    (
+        "遇到问题",
+        &[
+            Row::Command(
+                SettingsAction::CopyDiagnostics,
+                "复制诊断信息",
+                "发给开发者，帮助定位问题",
+                "复制",
+            ),
+            Row::Command(
+                SettingsAction::ReportIssue,
+                "反馈问题",
+                "复制诊断信息并打开 GitHub",
+                "反馈",
+            ),
+            Row::Forget,
         ],
     ),
 ];
@@ -95,79 +159,48 @@ impl Builder<'_> {
             y = self.update_card(update, y)? + 14.0;
         }
         if let Some(device) = &self.state.connection().device {
-            y = self.device_card(device, y, confirming)? + 14.0;
+            y = self.device_card(device, y)? + 14.0;
         }
+        let paired = self.state.connection().device.is_some();
         for (section, rows) in FORM {
-            if !section.is_empty() {
-                label(
-                    scene,
-                    self.target(true),
-                    &tr!(language, section),
-                    Rect::new(PAD + 6.0, y, INNER - 12.0, 18.0),
-                    Font::Semibold,
-                    12.0,
-                    THEME.muted,
-                )?;
-                y += 24.0;
-            }
-            let heights = rows
-                .iter()
-                .map(|row| self.row_height(row))
-                .collect::<Result<Vec<_>>>()?;
-            let height = heights.iter().sum();
-            background(
+            label(
                 scene,
                 self.target(true),
-                Rect::new(PAD, y, INNER, height),
-                16.0,
-                THEME.card,
+                &tr!(language, section),
+                Rect::new(PAD + 6.0, y, INNER - 12.0, 18.0),
+                Font::Semibold,
+                12.0,
+                THEME.muted,
             )?;
-            let mut top = y;
-            for (index, (row, row_height)) in rows.iter().zip(heights).enumerate() {
+            y += 24.0;
+            let top = y;
+            for (index, row) in rows
+                .iter()
+                .filter(|row| paired || !matches!(row, Row::Forget))
+                .enumerate()
+            {
                 if index > 0 {
-                    background(
-                        scene,
-                        self.target(true),
-                        Rect::new(PAD + 16.0, top, INNER - 32.0, 1.0),
-                        0.0,
-                        rgb(226, 231, 236),
-                    )?;
+                    self.divider(y, 0.0)?;
                 }
-                match *row {
-                    Row::Switch(setting, title) => {
-                        self.switch_row(setting, title, top)?;
-                        if setting == SettingSwitch::ZipSingleFile {
-                            label(
-                                scene,
-                                self.target(true),
-                                &tr!(language, "关闭后，iPhone 可能更改文件名"),
-                                Rect::new(PAD + 16., top + 36., INNER - 32., 20.),
-                                Font::Regular,
-                                12.,
-                                THEME.muted,
-                            )?;
-                        } else if setting == SettingSwitch::FileShortcut {
-                            self.file_shortcut(top + ROW_HEIGHT)?;
-                        }
+                y += match *row {
+                    Row::Switch(setting, title, note) => {
+                        self.switch_row(setting, title, note, y, 0.0)?
                     }
-                    Row::Choices(kind, title) => {
-                        self.choice_row(kind, section, title, top, row_height)?
+                    Row::Choices(kind, title, note) => {
+                        self.choice_row(kind, section, title, note, y)?
                     }
-                }
-                top += row_height;
+                    Row::FileModes => self.file_modes(y)?,
+                    Row::Command(action, title, note, caption) => {
+                        self.command_row(action, title, note, caption, y)?
+                    }
+                    Row::Forget => self.forget_row(confirming, y)?,
+                };
             }
-            y += height + 14.0;
+            // Behind every row of the group, drawn once its height is known.
+            let card = shape(scene, Rect::new(PAD, top, INNER, y - top), 16.0, THEME.card)?;
+            self.target(true).Children()?.InsertAtBottom(&card.visual)?;
+            y += 14.0;
         }
-        label(
-            scene,
-            self.target(true),
-            &tr!(language, "遇到问题"),
-            Rect::new(PAD + 6.0, y, INNER - 12.0, 18.0),
-            Font::Semibold,
-            12.0,
-            THEME.muted,
-        )?;
-        y = self.help_row(y + 24.0, true)? + 14.0;
         let bottom = y - 14.0;
         let footer_bottom = if self.body.scroll_all {
             bottom + 62.0
@@ -182,27 +215,83 @@ impl Builder<'_> {
         })
     }
 
-    fn device_card(&mut self, device: &DeviceInfo, y: f32, confirming: bool) -> Result<f32> {
+    fn divider(&self, y: f32, indent: f32) -> Result<()> {
+        background(
+            self.scene,
+            self.target(true),
+            Rect::new(PAD + 16.0 + indent, y, INNER - 32.0 - indent, 1.0),
+            0.0,
+            rgb(226, 231, 236),
+        )
+    }
+
+    /// Draws a title and its optional note starting at `x`, and returns the
+    /// row height. A title without a note is centered in a standard row.
+    fn texts(
+        &self,
+        title: &str,
+        note: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        enabled: bool,
+    ) -> Result<f32> {
+        let target = self.target(true);
+        let title = self.scene.wrapped_text(
+            &tr!(self.language, title),
+            TextStyle {
+                font: Font::Regular,
+                size: TITLE_SIZE,
+                max_width: width,
+                color: if enabled { THEME.ink } else { THEME.muted },
+            },
+            2,
+        )?;
+        let note = if note.is_empty() {
+            None
+        } else {
+            Some(self.scene.wrapped_text(
+                &tr!(self.language, note),
+                TextStyle {
+                    font: Font::Regular,
+                    size: NOTE_SIZE,
+                    max_width: width,
+                    color: THEME.muted,
+                },
+                2,
+            )?)
+        };
+        let content = title.size.Y + note.as_ref().map_or(0.0, |note| note.size.Y + 2.0);
+        let height = (content + 22.0).max(ROW_HEIGHT).ceil();
+        let top = y + ((height - content) / 2.0).round();
+        title.visual.SetOffset(xy(x, top))?;
+        target.Children()?.InsertAtTop(&title.visual)?;
+        if let Some(note) = note {
+            note.visual.SetOffset(xy(x, top + title.size.Y + 2.0))?;
+            target.Children()?.InsertAtTop(&note.visual)?;
+        }
+        Ok(height)
+    }
+
+    fn device_card(&mut self, device: &DeviceInfo, y: f32) -> Result<f32> {
         let (scene, language) = (self.scene, self.language);
         let (title, summary) = device_strings(device);
         let phase = self.state.connection().phase;
         let retry = self.state.connection().can_retry() || self.state.retry_hint().is_some();
-        let button = Rect::new(WIDTH - PAD - 12.0 - 126.0, y + 16.0, 126.0, 32.0);
         let text_x = PAD + 60.0;
-        let title_width = button.x - text_x - 9.0;
+        let text_width = WIDTH - PAD - 14.0 - text_x;
         let title_lines = self
             .measure
-            .lines(&title, title_width - 4.0, Font::Semibold, 13.5)?;
-        let summary_width = WIDTH - PAD - 14.0 - text_x;
+            .lines(&title, text_width - 4.0, Font::Semibold, 13.5)?;
         let summary_lines = if summary.is_empty() {
             Vec::new()
         } else {
             self.measure
-                .lines(&summary, summary_width - 4.0, Font::Regular, 12.0)?
+                .lines(&summary, text_width - 4.0, Font::Regular, 12.0)?
         };
-        let summary_y = y + 54.0_f32.max(16.0 + title_lines.len() as f32 * 21.0);
-        let actions_y = summary_y + summary_lines.len() as f32 * 18.0;
-        let height = actions_y - y + if retry { 50.0 } else { 18.0 };
+        let summary_y = y + 14.0 + title_lines.len() as f32 * 21.0;
+        let actions_y = (summary_y + summary_lines.len() as f32 * 18.0).max(y + 50.0);
+        let height = actions_y - y + if retry { 50.0 } else { 14.0 };
         let phone = Rect::new(PAD + 12.0, y + 14.0, 36.0, 36.0);
         background(
             scene,
@@ -220,41 +309,23 @@ impl Builder<'_> {
             18.0,
             THEME.accent,
         )?;
-
         for (i, line) in title_lines.iter().enumerate() {
             label(
                 scene,
                 self.target(true),
                 line,
-                Rect::new(text_x, y + 12.0 + i as f32 * 21.0, title_width, 21.0),
+                Rect::new(text_x, y + 12.0 + i as f32 * 21.0, text_width, 21.0),
                 Font::Semibold,
                 13.5,
                 THEME.ink,
             )?;
         }
-        let label_text = tr!(
-            language,
-            if confirming {
-                "确认忘记"
-            } else {
-                "忘记此 iPhone"
-            }
-        );
-        let forget = Button::forget(scene, button, &label_text, confirming, &THEME)?;
-        self.add_button(
-            forget,
-            label_text.into_owned(),
-            SettingsAction::ForgetDevice,
-            true,
-            ControlRole::Button,
-        )?;
-
         for (i, line) in summary_lines.iter().enumerate() {
             label(
                 scene,
                 self.target(true),
                 line,
-                Rect::new(text_x, summary_y + i as f32 * 18.0, summary_width, 18.0),
+                Rect::new(text_x, summary_y + i as f32 * 18.0, text_width, 18.0),
                 Font::Regular,
                 12.0,
                 THEME.muted,
@@ -280,39 +351,46 @@ impl Builder<'_> {
         Ok(y + height)
     }
 
-    fn switch_row(&mut self, setting: SettingSwitch, title: &str, y: f32) -> Result<()> {
-        let row = Rect::new(PAD, y, INNER, ROW_HEIGHT);
+    fn switch_row(
+        &mut self,
+        setting: SettingSwitch,
+        title: &str,
+        note: &str,
+        y: f32,
+        indent: f32,
+    ) -> Result<f32> {
         let (checked, enabled) = self.state.switch(setting);
+        let x = PAD + INNER - 16.0 - Toggle::WIDTH;
+        let height = self.texts(
+            title,
+            note,
+            TEXT_X + indent,
+            y,
+            x - TEXT_X - indent - 12.0,
+            enabled,
+        )?;
+        let row = Rect::new(PAD + indent, y, INNER - indent, height);
         let hover = shape(
             self.scene,
-            Rect::new(PAD + 4.0, y + 4.0, INNER - 8.0, ROW_HEIGHT - 8.0),
+            Rect::new(row.x + 4.0, y + 4.0, row.width - 8.0, height - 8.0),
             12.0,
             transparent(THEME.card_hover),
         )?;
-        self.target(true).Children()?.InsertAtTop(&hover.visual)?;
-        let x = row.right() - 16.0 - Toggle::WIDTH;
+        self.target(true)
+            .Children()?
+            .InsertAtBottom(&hover.visual)?;
         let toggle = Toggle::new(
             self.scene,
-            Vector2::new(x, y + (ROW_HEIGHT - Toggle::HEIGHT) / 2.0),
+            Vector2::new(x, y + ((height - Toggle::HEIGHT) / 2.0).round()),
             row,
             checked,
             enabled,
             &THEME,
         )?;
-        let title = tr!(self.language, title).into_owned();
-        label(
-            self.scene,
-            self.target(true),
-            &title,
-            Rect::new(PAD + 16.0, y, x - PAD - 24.0, ROW_HEIGHT),
-            Font::Regular,
-            13.5,
-            if enabled { THEME.ink } else { THEME.muted },
-        )?;
         self.target(true).Children()?.InsertAtTop(toggle.visual())?;
         self.body.controls.push(Control {
             action: SettingsAction::Toggle(setting),
-            label: title,
+            label: tr!(self.language, title).into_owned(),
             scrolled: true,
             input: Input::Toggle {
                 toggle,
@@ -321,21 +399,186 @@ impl Builder<'_> {
                 policy: self.animator.policy(),
             },
         });
+        Ok(height)
+    }
+
+    /// Choices sit beside the title when they fit, otherwise on their own line.
+    fn choice_row(
+        &mut self,
+        kind: ChoiceRow,
+        section: &str,
+        title: &str,
+        note: &str,
+        y: f32,
+    ) -> Result<f32> {
+        let language = self.language;
+        let single = !matches!(kind, ChoiceRow::Content(_));
+        let options = kind.options(self.state);
+        let mut choices_width = 0.0;
+        for (_, option, selected) in &options {
+            choices_width += self
+                .measure
+                .width(
+                    &tr!(language, option.as_str()),
+                    if *selected {
+                        Font::Semibold
+                    } else {
+                        Font::Regular
+                    },
+                    if single { 12.0 } else { 12.5 },
+                )?
+                .ceil()
+                + if single { 23.0 } else { 39.0 };
+        }
+        let mut text_width =
+            self.measure
+                .width(&tr!(language, title), Font::Regular, TITLE_SIZE)?;
+        if !note.is_empty() {
+            text_width = text_width.max(self.measure.width(
+                &tr!(language, note),
+                Font::Regular,
+                NOTE_SIZE,
+            )?);
+        }
+        let inline = text_width + 16.0 + choices_width <= INNER - 32.0;
+        let (height, center) = if inline {
+            let height = self.texts(title, note, TEXT_X, y, INNER - 48.0 - choices_width, true)?;
+            (height, y + height / 2.0)
+        } else {
+            let text = self.texts(title, note, TEXT_X, y, INNER - 32.0, true)? - 6.0;
+            (text + 38.0, y + text + 16.0)
+        };
+        let group = tr!(language, section);
+        let title = tr!(language, title);
+        let mut right = WIDTH - PAD - 14.0;
+        let first_control = self.body.controls.len();
+        for (action, choice, selected) in options.into_iter().rev() {
+            let choice = tr!(language, choice.as_str());
+            let button = Button::choice(
+                self.scene,
+                Vector2::new(right, center),
+                &choice,
+                selected,
+                single,
+                &THEME,
+            )?;
+            right = button.bounds().x - if single { 4.0 } else { 6.0 };
+            let name = format!("{group} · {title} · {choice}");
+            self.add_button(button, name, action, true, ControlRole::Choice { selected })?;
+        }
+        self.body.controls[first_control..].reverse();
+        Ok(height)
+    }
+
+    /// Two exclusive options. The chosen one shows its own settings below it.
+    fn file_modes(&mut self, y: f32) -> Result<f32> {
+        let settings = self.state.settings();
+        // Choosing automatic save first shows the shortcut setup; the mode
+        // changes only when the user confirms the shortcut was added.
+        let automatic = settings.file_shortcut || self.state.shortcut_setup;
+        let mut top = y;
+        for (value, title, note) in [
+            (
+                true,
+                "自动存好（推荐）",
+                "由快捷指令存进 iPhone 的「文件」，保留原名，不动剪贴板",
+            ),
+            (
+                false,
+                "手动粘贴",
+                "放进 iPhone 剪贴板，在「文件」里长按粘贴",
+            ),
+        ] {
+            if !value {
+                self.divider(top, 0.0)?;
+            }
+            let selected = value == automatic;
+            let height = self.texts(
+                title,
+                note,
+                TEXT_X + RADIO_INDENT,
+                top,
+                INNER - 32.0 - RADIO_INDENT,
+                true,
+            )?;
+            self.radio(Rect::new(TEXT_X, top + 14.0, 18.0, 18.0), selected)?;
+            let bounds = Rect::new(PAD, top, INNER, height);
+            let hover = shape(
+                self.scene,
+                Rect::new(PAD + 4.0, top + 4.0, INNER - 8.0, height - 8.0),
+                12.0,
+                transparent(THEME.card_hover),
+            )?;
+            self.target(true)
+                .Children()?
+                .InsertAtBottom(&hover.visual)?;
+            self.body.controls.push(Control {
+                action: SettingsAction::FileMode(value),
+                label: tr!(self.language, title).into_owned(),
+                scrolled: true,
+                input: Input::Option {
+                    bounds,
+                    hover,
+                    hovered: false,
+                    selected,
+                },
+            });
+            top += height;
+            if selected {
+                top += if value {
+                    self.file_shortcut(top)?
+                } else {
+                    self.switch_row(
+                        SettingSwitch::ZipSingleFile,
+                        "单个文件也打包成 ZIP",
+                        "关掉后，iPhone 可能改文件名",
+                        top - 8.0,
+                        RADIO_INDENT,
+                    )? - 8.0
+                };
+            }
+        }
+        Ok(top - y)
+    }
+
+    fn radio(&self, bounds: Rect, selected: bool) -> Result<()> {
+        let target = self.target(true);
+        let ring = if selected {
+            THEME.accent
+        } else {
+            THEME.switch_off
+        };
+        background(self.scene, target, bounds, bounds.width / 2.0, ring)?;
+        let inset = if selected { 2.0 } else { 1.5 };
+        let inner = Rect::new(
+            bounds.x + inset,
+            bounds.y + inset,
+            bounds.width - 2.0 * inset,
+            bounds.height - 2.0 * inset,
+        );
+        background(self.scene, target, inner, inner.width / 2.0, THEME.white)?;
+        if selected {
+            let dot = Rect::new(bounds.x + 5.0, bounds.y + 5.0, 8.0, 8.0);
+            background(self.scene, target, dot, 4.0, THEME.accent)?;
+        }
         Ok(())
     }
 
-    fn file_shortcut(&mut self, y: f32) -> Result<()> {
+    /// The shortcut's state under automatic save, or its setup steps.
+    fn file_shortcut(&mut self, y: f32) -> Result<f32> {
         let scene = self.scene;
         let language = self.language;
+        let x = TEXT_X + RADIO_INDENT;
         if self.state.shortcut_setup {
-            crate::shortcut::draw_qr(scene, self.target(true), PAD + 10., y)?;
-            let x = PAD + 140.;
+            crate::shortcut::draw_qr(scene, self.target(true), x - 6.0, y)?;
+            let text_x = x + 128.0;
+            let width = WIDTH - PAD - 14.0 - text_x;
             for (line, source) in crate::shortcut::ADD_STEPS.into_iter().enumerate() {
                 label(
                     scene,
                     self.target(true),
                     &tr!(language, source),
-                    Rect::new(x, y + 10. + line as f32 * 21., INNER - 150., 20.),
+                    Rect::new(text_x, y + 4. + line as f32 * 21., width, 20.),
                     if line == 0 {
                         Font::Semibold
                     } else {
@@ -355,6 +598,7 @@ impl Builder<'_> {
                     "已安装新版（逐项保存和回执）",
                 )
             };
+            let half = (width - 8.0) / 2.0;
             for (i, (action, source, style)) in [
                 (primary, "已添加", ButtonStyle::Primary),
                 (
@@ -371,9 +615,9 @@ impl Builder<'_> {
                 let button = Button::text(
                     scene,
                     if i == 2 {
-                        Rect::new(x, y + 117., INNER - 150., 32.)
+                        Rect::new(text_x, y + 108., width, 30.)
                     } else {
-                        Rect::new(x + i as f32 * 94., y + 79., 86., 32.)
+                        Rect::new(text_x + i as f32 * (half + 8.0), y + 70., half, 30.)
                     },
                     style,
                     &text,
@@ -381,128 +625,118 @@ impl Builder<'_> {
                 )?;
                 self.add_button(button, text.into_owned(), action, true, ControlRole::Button)?;
             }
-        } else {
-            label(
-                scene,
-                self.target(true),
-                &tr!(
-                    language,
-                    if self.state.settings().unified_file_shortcut {
-                        "新版 · 逐项保存和回执"
-                    } else if self.state.settings().file_shortcut {
-                        "旧版 · 兼容模式"
-                    } else {
-                        "请在 iPhone 上添加「CopiaGo传文件」"
-                    }
-                ),
-                Rect::new(PAD + 16., y, INNER - 146., 27.),
-                Font::Regular,
-                12.,
-                THEME.muted,
-            )?;
-            let text = tr!(language, "重新添加快捷指令");
-            let button = Button::text(
-                scene,
-                Rect::new(PAD + INNER - 128., y, 112., 28.),
-                ButtonStyle::Tinted,
-                &text,
-                &THEME,
-            )?;
-            self.add_button(
-                button,
-                text.into_owned(),
-                SettingsAction::ShowFileShortcut,
-                true,
-                ControlRole::Button,
-            )?;
+            return Ok(150.0);
         }
-        Ok(())
-    }
-
-    fn row_height(&self, row: &Row) -> Result<f32> {
-        if let Row::Switch(setting, _) = row {
-            return Ok(ROW_HEIGHT
-                + match setting {
-                    SettingSwitch::ZipSingleFile => 21.,
-                    SettingSwitch::FileShortcut if self.state.shortcut_setup => 160.,
-                    SettingSwitch::FileShortcut => 38.,
-                    _ => 0.,
-                });
-        }
-        let Row::Choices(kind, title) = row else {
-            return Ok(ROW_HEIGHT);
-        };
-        let single = !matches!(kind, ChoiceRow::Content(_));
-        let mut width = self
-            .measure
-            .width(&tr!(self.language, *title), Font::Regular, 13.5)?
-            + 40.0;
-        for (_, option, selected) in kind.options(self.state) {
-            width += self
-                .measure
-                .width(
-                    &tr!(self.language, option.as_str()),
-                    if selected {
-                        Font::Semibold
-                    } else {
-                        Font::Regular
-                    },
-                    if single { 12.0 } else { 12.5 },
-                )?
-                .ceil()
-                + if single { 23.0 } else { 39.0 };
-        }
-        Ok(if width > INNER { 68.0 } else { ROW_HEIGHT })
-    }
-
-    fn choice_row(
-        &mut self,
-        kind: ChoiceRow,
-        section: &str,
-        title: &str,
-        y: f32,
-        height: f32,
-    ) -> Result<()> {
-        let title = tr!(self.language, title);
-        let group = tr!(self.language, section);
-        let mut right = WIDTH - PAD - 14.0;
-        let single = !matches!(kind, ChoiceRow::Content(_));
-        let first_control = self.body.controls.len();
-        for (action, choice, selected) in kind.options(self.state).into_iter().rev() {
-            let choice = tr!(self.language, choice.as_str());
-            let button = Button::choice(
-                self.scene,
-                Vector2::new(right, y + height - ROW_HEIGHT / 2.0),
-                &choice,
-                selected,
-                single,
-                &THEME,
-            )?;
-            right = button.bounds().x - if single { 4.0 } else { 6.0 };
-            let name = if section.is_empty() {
-                format!("{title} · {choice}")
-            } else {
-                format!("{group} · {title} · {choice}")
-            };
-            self.add_button(button, name, action, true, ControlRole::Choice { selected })?;
-        }
-        self.body.controls[first_control..].reverse();
+        let caption = tr!(language, "重新添加");
+        let button_width = self.measure.width(&caption, Font::Regular, 12.5)?.ceil() + 28.0;
+        let button = Rect::new(
+            WIDTH - PAD - 14.0 - button_width,
+            y - 4.0,
+            button_width,
+            28.0,
+        );
+        let settings = self.state.settings();
         label(
-            self.scene,
+            scene,
             self.target(true),
-            &title,
-            if height > ROW_HEIGHT {
-                Rect::new(PAD + 16.0, y + 4.0, INNER - 32.0, 24.0)
-            } else {
-                Rect::new(PAD + 16.0, y, (right - PAD - 20.0).max(4.0), ROW_HEIGHT)
-            },
+            &tr!(
+                language,
+                if settings.unified_file_shortcut {
+                    "快捷指令已添加 · 逐项保存和回执"
+                } else {
+                    "快捷指令已添加 · 旧版兼容模式"
+                }
+            ),
+            Rect::new(x, y - 4.0, button.x - x - 8.0, 28.0),
             Font::Regular,
-            13.5,
-            THEME.ink,
-        )
+            12.,
+            THEME.accent,
+        )?;
+        let added = Button::text(scene, button, ButtonStyle::Tinted, &caption, &THEME)?;
+        self.add_button(
+            added,
+            tr!(language, "重新添加快捷指令").into_owned(),
+            SettingsAction::ShowFileShortcut,
+            true,
+            ControlRole::Button,
+        )?;
+        Ok(36.0)
     }
 
-    /// The update card at the top of the page holds any available update and its actions.
+    fn command_row(
+        &mut self,
+        action: SettingsAction,
+        title: &str,
+        note: &str,
+        caption: &str,
+        y: f32,
+    ) -> Result<f32> {
+        let caption = tr!(self.language, caption).into_owned();
+        let width = self.measure.width(&caption, Font::Regular, 12.5)?.ceil() + 32.0;
+        let right = WIDTH - PAD - 14.0;
+        let height = self.texts(title, note, TEXT_X, y, right - width - 12.0 - TEXT_X, true)?;
+        let button = Button::text(
+            self.scene,
+            Rect::new(
+                right - width,
+                y + ((height - 30.0) / 2.0).round(),
+                width,
+                30.0,
+            ),
+            ButtonStyle::Neutral,
+            &caption,
+            &THEME,
+        )?;
+        self.add_button(
+            button,
+            tr!(self.language, title).into_owned(),
+            action,
+            true,
+            ControlRole::Button,
+        )?;
+        Ok(height)
+    }
+
+    /// Forgetting needs a second click within a few seconds.
+    fn forget_row(&mut self, confirming: bool, y: f32) -> Result<f32> {
+        let caption = tr!(self.language, if confirming { "确认忘记" } else { "忘记" });
+        let width = self.measure.width(&caption, Font::Regular, 12.0)?.ceil() + 32.0;
+        let right = WIDTH - PAD - 14.0;
+        let height = self.texts(
+            "忘记此 iPhone",
+            "之后要用数据线重新配对",
+            TEXT_X,
+            y,
+            right - width - 12.0 - TEXT_X,
+            true,
+        )?;
+        let button = Button::forget(
+            self.scene,
+            Rect::new(
+                right - width,
+                y + ((height - 30.0) / 2.0).round(),
+                width,
+                30.0,
+            ),
+            &caption,
+            confirming,
+            &THEME,
+        )?;
+        let name = if confirming {
+            caption.into_owned()
+        } else {
+            tr!(self.language, "忘记此 iPhone").into_owned()
+        };
+        self.add_button(
+            button,
+            name,
+            SettingsAction::ForgetDevice,
+            true,
+            ControlRole::Button,
+        )?;
+        Ok(height)
+    }
+
     fn settings_footer(&mut self, bottom: f32) -> Result<()> {
         label(
             self.scene,

@@ -23,6 +23,17 @@ impl Host<'_> {
                 self.redraw(now);
             }
             Target::Settings(action) => {
+                // The file-mode options stand for the shortcut switch, so the
+                // switch's logging and follow-up below apply to them too.
+                let action = match action {
+                    SettingsAction::FileMode(automatic) => {
+                        match self.settings.file_mode_action(automatic) {
+                            Some(action) => action,
+                            None => return,
+                        }
+                    }
+                    action => action,
+                };
                 if action == SettingsAction::Toggle(SettingSwitch::FileShortcut) {
                     diagnostic::event(format_args!(
                         "event=file_shortcut_requested source=settings enabled={}",
@@ -37,10 +48,8 @@ impl Host<'_> {
     fn history_action(&mut self, action: HistoryAction, now: Instant) {
         match action {
             HistoryAction::ChooseFiles => self.choose_files(),
-            HistoryAction::SelectItem(id, forward) => self.select_batch_item(id, forward),
             HistoryAction::RetryItem(id, i) => self.retry_batch_item(id, i),
             HistoryAction::RetryFile(id) => self.retry_file(id),
-            HistoryAction::DismissFile(id) => self.dismiss_file(id),
             HistoryAction::FileHint(action) => {
                 // The hint sits under the row that was sent, wherever the keyboard row is.
                 let Some((row, _)) = self.history_page.file_hint_row() else {

@@ -472,7 +472,10 @@ fn every_panel_string_is_translated() {
         include_str!("../panel/items.rs"),
         include_str!("../panel/widgets.rs"),
         include_str!("../../../copiago-app/src/gui/file_send/card.rs"),
+        include_str!("../settings_page/view/form.rs"),
     ];
+    // Language names are shown in their own language.
+    let native = ["简体中文"];
     let mut missing = Vec::new();
     for source in sources {
         for line in source.lines() {
@@ -482,6 +485,7 @@ fn every_panel_string_is_translated() {
                     && literal
                         .chars()
                         .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                    && !native.contains(&literal)
                     && tr!(Language::En, literal) == literal
                 {
                     missing.push(literal.to_owned());

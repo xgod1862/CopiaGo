@@ -67,46 +67,7 @@ pub(super) fn prepare(
     Ok(Payload::Batch(files))
 }
 
-impl FileSender {
-    /// The selected filename stays in the panel, never in diagnostics or notifications.
-    pub(super) fn batch_notice(&self, summary: &Message, retry: Option<Retry>) -> Message {
-        if let Some(batch) = &self.batch
-            && let Some(Retry::Item(i)) = retry
-            && let Some((name, result)) = batch.results().nth(i)
-        {
-            let status = match result {
-                ItemResult::Saved => return summary.clone(),
-                ItemResult::Failed => message!("失败"),
-                ItemResult::Pending => message!("未开始"),
-                ItemResult::Unconfirmed => message!("保存未确认，重试可能产生副本"),
-            };
-            return message!(
-                "{summary} · 第 {item} 项（{status}）{name}",
-                summary = summary.clone(),
-                item = i + 1,
-                status = status,
-                name = name
-            );
-        }
-        summary.clone()
-    }
-}
-
 impl Host<'_> {
-    pub(in crate::gui) fn select_batch_item(&mut self, id: u64, forward: bool) {
-        if let Some(batch) = &self.sender.batch
-            && let Task::Finished {
-                id: current,
-                retry: Some((Retry::Item(index), _)),
-                ..
-            } = &mut self.sender.task
-            && *current == id
-            && let Some(i) = batch.next_retry(*index, forward)
-        {
-            *index = i;
-        }
-    }
-
     pub(in crate::gui) fn retry_batch_item(&mut self, id: u64, index: usize) {
         if self.settings.settings().file_shortcut
             // Any unsaved row of the finished batch can be retried, not only the first failure.

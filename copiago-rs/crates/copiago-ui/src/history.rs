@@ -9,7 +9,7 @@ use copiago_core::{
     i18n::{Language, Message, message},
 };
 
-use crate::components::{ProgressState, Status};
+use crate::components::Status;
 use crate::settings_page::{UpdateStage, UpdateState};
 use crate::stream::{
     self, Banner, EntryRef, EventRef, Filter, Key, Tip, TipAction, Tone,
@@ -55,9 +55,7 @@ pub struct HistoryRowId {
 pub enum HistoryAction {
     ChooseFiles,
     RetryFile(u64),
-    SelectItem(u64, bool),
     RetryItem(u64, usize),
-    DismissFile(u64),
     FileHint(FileHintAction),
     Copy(HistoryRowId),
     Send(HistoryRowId),
@@ -201,35 +199,13 @@ pub enum StatusTone {
     Warning,
 }
 
-/// A completed file task can still offer actions without a selected history row.
-#[derive(Clone, PartialEq)]
-pub struct FileResult {
-    pub id: u64,
-    pub notice: Message,
-    pub tone: StatusTone,
-    pub retry: Option<FileRetry>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum FileRetry {
-    Item(usize, bool),
-    Same,
-    Zip,
-}
-
 #[derive(Clone, PartialEq)]
 pub struct HistoryStatus {
     pub connection: Status,
     pub device_name: String,
     pub detail: Option<Message>,
-    pub retry_hint: Option<Message>,
-    pub tone: StatusTone,
-    pub progress: ProgressState,
     pub upload_id: Option<u64>,
-    pub awaiting_receipt: bool,
-    pub file_result: Option<FileResult>,
     pub can_retry: bool,
-    pub copied: bool,
 }
 
 impl Default for HistoryStatus {
@@ -238,14 +214,8 @@ impl Default for HistoryStatus {
             connection: Status::Connecting,
             device_name: String::new(),
             detail: None,
-            retry_hint: None,
-            tone: StatusTone::Muted,
-            progress: ProgressState::Hidden,
             upload_id: None,
-            awaiting_receipt: false,
-            file_result: None,
             can_retry: false,
-            copied: false,
         }
     }
 }
@@ -517,6 +487,28 @@ impl HistoryPage {
 
     pub fn tip(&self, id: u64) -> Option<&Tip> {
         self.tips.iter().map(|e| &e.tip).find(|tip| tip.id == id)
+    }
+
+    /// Shows a notice from the app as a tip in the stream. A notice equal to
+    /// the newest tip is not repeated.
+    pub fn notice(&mut self, text: Message, tone: Tone) {
+        if self
+            .tips
+            .last()
+            .is_some_and(|entry| entry.tip.text == text && entry.tip.tone == tone)
+        {
+            return;
+        }
+        let id = self.event_id();
+        self.push_tip(
+            Tip {
+                id,
+                text,
+                tone,
+                action: None,
+            },
+            local_now(),
+        );
     }
 
     fn push_tip(&mut self, tip: Tip, at: NaiveDateTime) {
@@ -900,8 +892,6 @@ impl HistoryPage {
                         .row_action(i)
                         .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
-            HistoryAction::SelectItem(..) => false,
-            HistoryAction::DismissFile(id) => card(id).is_some_and(|card| card.finished),
             HistoryAction::CancelUpload(id) => card(id).is_some_and(|card| card.action().is_some()),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,

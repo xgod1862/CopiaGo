@@ -496,8 +496,22 @@ impl Host<'_> {
         }
     }
 
+    /// Records the latest notice for the tray tooltip. Warnings also appear
+    /// as tips in the panel's stream; other notices are already visible there
+    /// as connection tips, new entries or file cards.
     fn set_status(&mut self, message: Message, tone: StatusTone) {
+        if tone == StatusTone::Warning {
+            self.history_page
+                .notice(message.clone(), copiago_ui::stream::Tone::Warning);
+        }
         self.history_notice = Some((message, tone));
+    }
+
+    /// Explains in the stream why something the user copied was not synced.
+    fn explain(&mut self, message: Message) {
+        self.history_page
+            .notice(message.clone(), copiago_ui::stream::Tone::Info);
+        self.history_notice = Some((message, StatusTone::Muted));
     }
 
     fn notify(&mut self, message: &Message, alert: bool, kind: NotificationKind) {

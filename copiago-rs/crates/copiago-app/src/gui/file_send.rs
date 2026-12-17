@@ -16,7 +16,7 @@ use copiago_core::{
     files::human_size,
     i18n::{Message, message},
 };
-use copiago_ui::history::{FileHint, FileResult, FileRetry, HistoryRowId, StatusTone};
+use copiago_ui::history::{FileHint, HistoryRowId, StatusTone};
 use std::{
     collections::HashSet,
     fs,
@@ -173,33 +173,6 @@ impl FileSender {
             target_epoch: 0,
             track: card::CardTrack::default(),
         }
-    }
-
-    pub(super) fn result(&self) -> Option<FileResult> {
-        let Task::Finished {
-            id,
-            notice: (notice, tone),
-            retry,
-            ..
-        } = &self.task
-        else {
-            return None;
-        };
-        Some(FileResult {
-            id: *id,
-            notice: self.batch_notice(notice, retry.as_ref().map(|r| r.0)),
-            tone: *tone,
-            retry: retry.as_ref().map(|(how, _)| match how {
-                Retry::Zip => FileRetry::Zip,
-                Retry::Same => FileRetry::Same,
-                Retry::Item(i) => FileRetry::Item(
-                    *i,
-                    self.batch
-                        .as_ref()
-                        .is_some_and(|b| b.next_retry(*i, true).is_some()),
-                ),
-            }),
-        })
     }
 
     pub(super) fn result_for_row(&self, row: HistoryRowId) -> Option<u64> {

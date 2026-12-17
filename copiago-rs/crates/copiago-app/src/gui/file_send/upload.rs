@@ -14,10 +14,6 @@ impl FileSender {
         }
     }
 
-    pub(in crate::gui) fn awaiting_receipt(&self) -> bool {
-        matches!(&self.task, Task::Active { phase: Phase::Upload(task), .. } if task.receipt.as_ref().is_some_and(|r| r.requested() && r.sent()))
-    }
-
     pub(in crate::gui) fn delivery_possible(&self) -> bool {
         matches!(&self.task, Task::Active { phase: Phase::Upload(task), .. } if task.receipt.as_ref().is_some_and(SaveReceipt::may_have_arrived))
     }

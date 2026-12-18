@@ -554,6 +554,7 @@ iPhone 已断开，正在自动重连	iPhone disconnected. Reconnecting.
 {name} 等 {count} 个文件	{name} and others ({count} files)
 已保存	Saved
 全部	All
+没有匹配的记录，再点一次所选类型可取消筛选	No matches. Click the selected type again to clear the filter.
 发到 iPhone	Send to iPhone
 在文件资源管理器中显示	Show in File Explorer
 找不到原文件或无法访问，请检查文件位置和权限	The original file is missing or inaccessible. Check its location and permissions.

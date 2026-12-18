@@ -666,3 +666,73 @@ fn recoloring_history_preserves_scroll_and_access_to_focused_actions() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn filter_groups_fit_with_long_device_name_and_keep_independent_hit_targets() -> Result<()> {
+    use crate::{
+        history::{ContentFilter, HistoryStatus},
+        stream::Filter,
+    };
+    let _thread = CompositionThread::new()?;
+    let now = Instant::now();
+    for language in [Language::ZhCn, Language::En] {
+        let mut page = sample();
+        page.set_language(language);
+        page.set_status(HistoryStatus {
+            connection: crate::components::Status::Connected,
+            device_name: "Sample iPhone 16 Pro Max with a long device name".into(),
+            ..Default::default()
+        });
+        let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+        let scene = PopupScene::offscreen(layout.bounds())?;
+        let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+        for action in [
+            HistoryTarget::Filter(Filter::Pc),
+            HistoryTarget::Action(HistoryAction::Clear(Source::Pc)),
+            HistoryTarget::Content(ContentFilter::Image),
+            HistoryTarget::Content(ContentFilter::Text),
+            HistoryTarget::Filter(Filter::Phone),
+            HistoryTarget::Content(ContentFilter::Text),
+        ] {
+            let controls = view.controls(now);
+            let filters: Vec<_> = controls
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.target,
+                        HistoryTarget::Filter(_) | HistoryTarget::Content(_)
+                    )
+                })
+                .collect();
+            assert_eq!(filters.len(), 6);
+            let mut last = PAD;
+            for control in filters {
+                let bounds = control.bounds.unwrap();
+                assert!(bounds.x >= last && bounds.right() <= WIDTH - PAD - 32.0);
+                last = bounds.right();
+                assert_eq!(view.hit(bounds.origin(), now), Some(control.target));
+            }
+            if matches!(action, HistoryTarget::Action(_)) && !page.can_clear(Source::Pc) {
+                continue;
+            }
+            let area = controls
+                .iter()
+                .find(|c| c.target == action)
+                .unwrap()
+                .bounds
+                .unwrap();
+            assert_eq!(view.hit(area.origin(), now), Some(action));
+            page.activate(action, now);
+            view.refresh(&scene, &page, &layout, now)?;
+            if page.content_filter().is_some() {
+                assert!(
+                    !view.controls(now).iter().any(|c| matches!(
+                        c.target,
+                        HistoryTarget::Action(HistoryAction::Clear(_))
+                    ))
+                );
+            }
+        }
+    }
+    Ok(())
+}

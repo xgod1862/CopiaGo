@@ -22,15 +22,23 @@ use crate::{
     animation::{Animator, Tween},
     components::{Button, ButtonStyle, Interaction, Rect, Status, xy},
     composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
-    history::{HistoryAction, HistoryPage, HistoryTarget},
-    page_transition::{crossfade, slide_indicator},
+    history::{ContentFilter, HistoryAction, HistoryPage, HistoryTarget},
+    page_transition::crossfade,
     stream::{Filter, batch::CardAction, composer_hint},
 };
 
-const FILTERS: [(Filter, &str); 3] = [
-    (Filter::All, "全部"),
-    (Filter::Phone, "iPhone"),
-    (Filter::Pc, "电脑"),
+mod segments;
+use segments::Segments;
+
+const SOURCES: [(HistoryTarget, &str); 3] = [
+    (HistoryTarget::Filter(Filter::All), "全部"),
+    (HistoryTarget::Filter(Filter::Phone), "iPhone"),
+    (HistoryTarget::Filter(Filter::Pc), "电脑"),
+];
+const CONTENT: [(HistoryTarget, &str); 3] = [
+    (HistoryTarget::Content(ContentFilter::Text), "文本"),
+    (HistoryTarget::Content(ContentFilter::Image), "图片"),
+    (HistoryTarget::Content(ContentFilter::File), "文件"),
 ];
 const SEGMENT_HEIGHT: f32 = 28.0;
 
@@ -61,12 +69,9 @@ pub(super) struct Chrome {
     pill: RoundedRectangle,
     status: Status,
     device: FadeLabel,
-    segments: Vec<(Filter, Rect)>,
-    filter_hover: RoundedRectangle,
-    indicator: ContainerVisual,
-    marker: RoundedRectangle,
-    filter: Filter,
-    filters_left: f32,
+    connection: ContainerVisual,
+    sources: Segments,
+    content: Segments,
     gear: ChromeButton,
     clear: Option<ChromeButton>,
     clear_key: ClearKey,
@@ -103,30 +108,51 @@ impl Chrome {
         let language = page.language();
         let root = group(scene, parent, Rect::new(0.0, 0.0, WIDTH, layout.height))?;
 
+        // Lay out from the right so both filters stay fixed as the status changes.
+        let content = Segments::new(
+            scene,
+            measure,
+            &root,
+            language,
+            WIDTH - PAD - 32.0 - 8.0,
+            CONTENT,
+            page.content_filter().map(HistoryTarget::Content),
+        )?;
+        let sources = Segments::new(
+            scene,
+            measure,
+            &root,
+            language,
+            content.left - 8.0,
+            SOURCES,
+            Some(HistoryTarget::Filter(page.filter())),
+        )?;
+        let connection = group(scene, &root, Rect::new(0., 0., sources.left, HEADER))?;
+        let device_space = sources.label_width(false);
         // Connection: a colored dot and the device name in a soft pill.
         let status = page.status().connection;
         let colors = status.colors(scene.theme());
         let label = status_label(page, language);
         let pill = shape(
             scene,
-            &root,
+            &connection,
             Rect::new(PAD, 14.0, 150.0, SEGMENT_HEIGHT),
             14.0,
             colors.background,
         )?;
         let dot = shape(
             scene,
-            &root,
+            &connection,
             Rect::new(PAD + 12.0, 25.0, 7.0, 7.0),
             3.5,
             colors.dot,
         )?;
         let device = FadeLabel::new(
             scene,
-            &root,
+            &connection,
             Vector2::new(PAD + 26.0, 19.0),
             Align::Left,
-            130.0,
+            device_space,
             (Font::Semibold, 12.0),
             &label,
             colors.text,
@@ -135,7 +161,7 @@ impl Chrome {
         pill.visual.SetSize(Vector2::new(width, SEGMENT_HEIGHT))?;
         pill.geometry.SetSize(Vector2::new(width, SEGMENT_HEIGHT))?;
 
-        // Settings, then the segmented filter to its left.
+        // Settings.
         let caption = tr!(language, "设置").into_owned();
         let gear = Button::icon(
             scene,
@@ -152,74 +178,6 @@ impl Chrome {
             label: caption,
             tooltip: Some(TIP_SETTINGS),
         };
-        let widths: Vec<f32> = FILTERS
-            .iter()
-            .map(|(_, source)| {
-                measure
-                    .width(&tr!(language, source), Font::Regular, 12.5)
-                    .map(|w| w.ceil() + 22.0)
-            })
-            .collect::<Result<_>>()?;
-        let total: f32 = widths.iter().sum::<f32>() + 4.0;
-        let filters_left = WIDTH - PAD - 32.0 - 8.0 - total;
-        let track = group(
-            scene,
-            &root,
-            Rect::new(filters_left, 14.0, total, SEGMENT_HEIGHT),
-        )?;
-        shape(
-            scene,
-            &track,
-            Rect::new(0.0, 0.0, total, SEGMENT_HEIGHT),
-            9.0,
-            scene.theme().control,
-        )?;
-        let mut x = 2.0;
-        let mut segments = Vec::new();
-        let filter = page.filter();
-        let mut selected = Rect::new(2.0, 2.0, widths[0], SEGMENT_HEIGHT - 4.0);
-        for ((value, source), width) in FILTERS.iter().zip(&widths) {
-            let rect = Rect::new(x, 2.0, *width, SEGMENT_HEIGHT - 4.0);
-            if *value == filter {
-                selected = rect;
-            }
-            segments.push((*value, rect.translated(Vector2::new(filters_left, 14.0))));
-            x += width;
-            let _ = source;
-        }
-        let filter_hover = shape(scene, &track, selected, 7.0, scene.theme().control_hover)?;
-        filter_hover.visual.SetIsVisible(false)?;
-        let indicator = group(
-            scene,
-            &track,
-            Rect::new(selected.x, 2.0, selected.width, selected.height),
-        )?;
-        let marker = shape(
-            scene,
-            &indicator,
-            Rect::new(0.0, 0.0, selected.width, selected.height),
-            7.0,
-            scene.theme().selected,
-        )?;
-        // Allow the animated geometry to grow past its initial segment.
-        marker
-            .visual
-            .SetSize(Vector2::new(total, selected.height))?;
-        for ((_, source), (_, rect)) in FILTERS.iter().zip(&segments) {
-            let surface = crate::components::text(
-                scene,
-                &tr!(language, source),
-                Font::Regular,
-                12.5,
-                rect.width,
-                scene.theme().ink,
-            )?;
-            surface.visual.SetOffset(xy(
-                (rect.x - filters_left + (rect.width - surface.size.X) / 2.0).round(),
-                ((SEGMENT_HEIGHT - surface.size.Y) / 2.0).round(),
-            ))?;
-            track.Children()?.InsertAtTop(&surface.visual)?;
-        }
         let clear_holder = group(scene, &root, Rect::new(0.0, 0.0, WIDTH, HEADER))?;
 
         // The banner slides down from under the header; the stream moves with it.
@@ -263,12 +221,9 @@ impl Chrome {
             pill,
             status,
             device,
-            segments,
-            filter_hover,
-            indicator,
-            marker,
-            filter,
-            filters_left,
+            connection,
+            sources,
+            content,
             gear,
             clear: None,
             clear_key: ClearKey::Hidden,
@@ -305,6 +260,28 @@ impl Chrome {
         let language = self.language;
         let status = page.status();
 
+        // Clear: offered only while one source is shown; a second click confirms.
+        let clear_key = [Source::Phone, Source::Pc]
+            .into_iter()
+            .find(|&source| page.can_clear(source))
+            .map_or(ClearKey::Hidden, |source| {
+                if page.clear_pending() {
+                    ClearKey::Confirm(source)
+                } else {
+                    ClearKey::Ready(source)
+                }
+            });
+        // During confirmation the red button temporarily occupies the status area.
+        let before = self.device.width();
+        if clear_key != self.clear_key {
+            self.connection
+                .SetIsVisible(!matches!(clear_key, ClearKey::Confirm(_)))?;
+            self.device.set_max_width(
+                scene,
+                self.sources.label_width(clear_key != ClearKey::Hidden),
+            )?;
+        }
+
         // Connection pill.
         let colors = status.connection.colors(scene.theme());
         let label = status_label(page, language);
@@ -313,7 +290,7 @@ impl Chrome {
             animator.animate_color(&self.dot.brush, colors.dot, Tween::new(200))?;
             animator.animate_color(&self.pill.brush, colors.background, Tween::new(200))?;
         }
-        if self.device.value() != label {
+        if self.device.value() != label || self.device.width() != before {
             self.device
                 .set(scene, animator, &label, colors.text, true)?;
             let width = self.device.width().ceil() + 40.0;
@@ -330,34 +307,11 @@ impl Chrome {
                 .SetSize(Vector2::new(width.max(150.0), SEGMENT_HEIGHT))?;
         }
 
-        // Filter indicator.
-        if page.filter() != self.filter {
-            self.filter = page.filter();
-            if let Some((_, rect)) = self.segments.iter().find(|(f, _)| *f == self.filter) {
-                slide_indicator(animator, &self.indicator, rect.x - self.filters_left)?;
-                self.indicator.SetSize(rect.size())?;
-                let geometry = &self.marker.geometry;
-                animator.animate_v2(
-                    &geometry.cast()?,
-                    windows::core::h!("Size"),
-                    rect.size(),
-                    crate::page_transition::INDICATOR_MOTION,
-                    |size| geometry.SetSize(size),
-                )?;
-            }
-        }
+        self.sources
+            .select(animator, Some(HistoryTarget::Filter(page.filter())))?;
+        self.content
+            .select(animator, page.content_filter().map(HistoryTarget::Content))?;
 
-        // Clear: offered only while one source is shown; a second click confirms.
-        let clear_key = [Source::Phone, Source::Pc]
-            .into_iter()
-            .find(|&source| page.can_clear(source))
-            .map_or(ClearKey::Hidden, |source| {
-                if page.clear_pending() {
-                    ClearKey::Confirm(source)
-                } else {
-                    ClearKey::Ready(source)
-                }
-            });
         if clear_key != self.clear_key {
             self.clear_key = clear_key;
             self.rebuild_clear(scene, animator, measure)?;
@@ -464,11 +418,10 @@ impl Chrome {
     ) -> Result<()> {
         if let Some(old) = self.clear.take() {
             let visual = old.button.visual().clone();
-            animator.detach_after(&self.clear_holder, &visual, || {
-                animator.opacity(&visual, 0.0, Tween::new(120))
-            })?;
+            // The status pill can immediately reclaim this space.
+            self.clear_holder.Children()?.Remove(&visual)?;
         }
-        let right = self.filters_left - 6.0;
+        let right = self.sources.left - 6.0;
         let (button, label, tooltip, source) = match self.clear_key {
             ClearKey::Hidden => return Ok(()),
             ClearKey::Ready(source) => (
@@ -626,10 +579,7 @@ impl Chrome {
                 return Some(button.target);
             }
         }
-        self.segments
-            .iter()
-            .find(|(_, rect)| rect.contains(point))
-            .map(|(filter, _)| HistoryTarget::Filter(*filter))
+        self.sources.hit(point).or_else(|| self.content.hit(point))
     }
 
     pub(super) fn set_interaction(
@@ -638,17 +588,8 @@ impl Chrome {
         hovered: Option<HistoryTarget>,
         pressed: Option<HistoryTarget>,
     ) -> Result<()> {
-        let highlight = self.segments.iter().find(|(filter, _)| {
-            *filter != self.filter && hovered == Some(HistoryTarget::Filter(*filter))
-        });
-        self.filter_hover.visual.SetIsVisible(highlight.is_some())?;
-        if let Some((_, rect)) = highlight {
-            self.filter_hover
-                .visual
-                .SetOffset(xy(rect.x - self.filters_left, 2.0))?;
-            self.filter_hover.geometry.SetSize(rect.size())?;
-            self.filter_hover.visual.SetSize(rect.size())?;
-        }
+        self.sources.hover(hovered)?;
+        self.content.hover(hovered)?;
         for button in self.buttons() {
             let interaction = if pressed == Some(button.target) {
                 Interaction::Pressed
@@ -673,17 +614,10 @@ impl Chrome {
 
     /// Focusable controls with their labels and panel bounds.
     pub(super) fn controls(&self) -> Vec<(HistoryTarget, String, Rect, bool)> {
-        let mut controls: Vec<_> = FILTERS
-            .iter()
-            .zip(&self.segments)
-            .map(|((filter, source), (_, rect))| {
-                (
-                    HistoryTarget::Filter(*filter),
-                    tr!(self.language, source).into_owned(),
-                    *rect,
-                    true,
-                )
-            })
+        let mut controls: Vec<_> = self
+            .sources
+            .controls()
+            .chain(self.content.controls())
             .collect();
         for button in self.button_list() {
             if button.target == HistoryTarget::Action(HistoryAction::Retry)

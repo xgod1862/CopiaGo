@@ -549,3 +549,114 @@ fn one_update_tip_follows_the_download_in_place() {
     page.set_update(None);
     assert!(page.stream().is_empty());
 }
+
+fn mixed_history() -> HistoryPage {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut phone = history(&[5, 3, 1], true);
+    phone.entries[0].kind = "file".into();
+    phone.entries[1].kind = "image".into();
+    let mut pc = history(&[6, 4, 2], true);
+    pc.entries[0].kind = "pc_files".into();
+    pc.entries[1].kind = "image".into();
+    page.set_entries(phone, pc);
+    page
+}
+
+#[test]
+fn content_and_source_filters_intersect_and_toggle_independently() {
+    let now = Instant::now();
+    let mut page = mixed_history();
+    for (content, first) in [
+        (ContentFilter::Text, 1),
+        (ContentFilter::Image, 3),
+        (ContentFilter::File, 5),
+    ] {
+        page.activate(HistoryTarget::Content(content), now);
+        for (filter, expected) in [
+            (Filter::Phone, vec![first]),
+            (Filter::Pc, vec![first + 1]),
+            (Filter::All, vec![first, first + 1]),
+        ] {
+            page.activate(HistoryTarget::Filter(filter), now);
+            page.reset_for_show();
+            assert_eq!(page.content_filter(), Some(content));
+            assert_eq!(page.filter(), filter);
+            assert_eq!(
+                page.visible_rows().iter().map(|r| r.id).collect::<Vec<_>>(),
+                expected
+            );
+            page.move_selection(0);
+            assert_eq!(page.selected().unwrap().id, *expected.last().unwrap());
+        }
+    }
+    page.activate(HistoryTarget::Filter(Filter::Pc), now);
+    page.activate(HistoryTarget::Content(ContentFilter::File), now);
+    assert_eq!(page.content_filter(), None);
+    assert_eq!(page.filter(), Filter::Pc);
+    assert_eq!(page.visible_rows().len(), 3);
+}
+
+#[test]
+fn filtering_cancels_clear_and_blocks_actions_on_hidden_records() {
+    let now = Instant::now();
+    let mut page = mixed_history();
+    let text = HistoryRowId {
+        source: Source::Pc,
+        id: 2,
+    };
+    let clear = HistoryTarget::Action(HistoryAction::Clear(Source::Pc));
+    page.activate(HistoryTarget::Filter(Filter::Pc), now);
+    page.activate(HistoryTarget::Row(text), now);
+    page.hover(Some(HistoryTarget::Row(text)));
+    page.activate(clear, now);
+    assert!(page.clear_pending());
+    page.activate(HistoryTarget::Content(ContentFilter::Image), now);
+    assert!(!page.can_clear(Source::Pc) && !page.clear_pending());
+    assert_eq!((page.hovered(), page.selected()), (None, None));
+    assert_eq!(page.activate(clear, now), None);
+    assert!(!page.clear_pending());
+    for action in [
+        HistoryAction::Copy(text),
+        HistoryAction::Send(text),
+        HistoryAction::Delete(text),
+    ] {
+        assert_eq!(page.activate(HistoryTarget::Action(action), now), None);
+    }
+    page.activate(HistoryTarget::Content(ContentFilter::Image), now);
+    assert!(page.can_clear(Source::Pc));
+    assert_eq!(page.selected(), None);
+}
+
+#[test]
+fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::En);
+    page.set_status(HistoryStatus {
+        upload_id: Some(7),
+        ..Default::default()
+    });
+    page.upsert_card(card(7, false, false, vec![row(RowState::Failed)]));
+    page.set_offer(Some(HistoryOffer {
+        id: 9,
+        name: "sample.txt".into(),
+        metadata: String::new(),
+        reason: Message::new(""),
+        busy: false,
+        percent: None,
+    }));
+    page.activate(HistoryTarget::Content(ContentFilter::Text), now);
+    assert!(page.stream().is_empty());
+    assert_eq!(page.upload_without_card(), Some(7));
+    page.activate(HistoryTarget::Content(ContentFilter::File), now);
+    assert_eq!(page.upload_without_card(), None);
+    for (source, batch, incoming) in [
+        (Filter::All, true, true),
+        (Filter::Phone, false, true),
+        (Filter::Pc, true, false),
+    ] {
+        page.activate(HistoryTarget::Filter(source), now);
+        let items = page.stream();
+        assert_eq!(items.iter().any(|item| item.key == Key::Batch(1)), batch);
+        assert_eq!(items.iter().any(|item| item.key == Key::Offer(9)), incoming);
+    }
+}

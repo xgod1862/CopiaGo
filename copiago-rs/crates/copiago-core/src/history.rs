@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 use zeroize::Zeroizing;
 
-use crate::clip::{Clip, FileOffer};
+use crate::clip::Clip;
 use crate::dpapi::{protect_history, unprotect_history};
 use crate::files::{self, ReceivedFile};
 use crate::settings::SyncKind;
@@ -18,7 +18,9 @@ use crate::win32::parent_dir;
 
 use self::sqlite::{Connection, Param};
 
+mod local_files;
 mod sqlite;
+pub use local_files::FileItem;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +54,8 @@ impl Source {
 /// `preview` is UTF-8 text, a PNG thumbnail, or UTF-8 `name\nsize` for a file.
 #[derive(Default)]
 pub struct Entry {
+    /// In original selection order, including unavailable siblings.
+    pub files: Vec<FileItem>,
     pub id: i64,
     pub created: String,
     pub kind: String,
@@ -124,7 +128,7 @@ impl History {
             Clip::Image { .. } => thumbnail(raw, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)?,
             Clip::File(offer) => format!("{}\n{}", offer.name, raw.len()).into_bytes(),
         });
-        self.insert(source, kind.as_str(), raw, &preview)
+        self.insert(source, kind.as_str(), raw, &preview, &[])
             .map(|_| true)
     }
 
@@ -143,27 +147,36 @@ impl History {
             format!("×{} · {first}", paths.len())
         };
         let raw = Zeroizing::new(serde_json::to_vec(paths)?);
-        self.insert(Source::Pc, "pc_files", &raw, preview.as_bytes())
+        let origins = local_files::origins(None, paths)?;
+        self.insert(Source::Pc, "pc_files", &raw, preview.as_bytes(), &origins)
     }
 
-    fn insert(&self, source: Source, kind: &str, raw: &[u8], preview: &[u8]) -> io::Result<bool> {
+    fn insert(
+        &self,
+        source: Source,
+        kind: &str,
+        raw: &[u8],
+        preview: &[u8],
+        origins: &[u8],
+    ) -> io::Result<bool> {
         let db = self.connect(true)?;
         db.transaction(|db| {
-            if is_duplicate(db, source, kind, raw)? {
+            if is_duplicate(db, source, kind, raw, origins)? {
                 return Ok(false);
             }
             let protected = protect_history(raw)?;
             let protected_preview = protect_history(preview)?;
             let created = local_minute();
             db.execute(
-                c"INSERT INTO items (created, kind, preview, payload, source)
-                  VALUES (?, ?, ?, ?, ?)",
+                c"INSERT INTO items (created, kind, preview, payload, source, origins)
+                  VALUES (?, ?, ?, ?, ?, ?)",
                 &[
                     Param::Text(&created),
                     Param::Text(kind),
                     Param::Blob(&protected_preview),
                     Param::Blob(&protected),
                     Param::Text(source.as_str()),
+                    Param::Blob(origins),
                 ],
             )?;
             prune(db, source)?;
@@ -184,22 +197,16 @@ impl History {
         if bytes.len() as u64 != received.bytes() {
             return Err(ErrorKind::InvalidData.into());
         }
-        self.add(
-            Source::Phone,
-            &Clip::File(FileOffer {
-                name,
-                uti: String::new(),
-                size: received.bytes(),
-                change: None,
-                data: Some(bytes),
-            }),
-            |_, _, _| unreachable!("history requests thumbnails only for images"),
-        )
+        let preview = Zeroizing::new(format!("{name}\n{}", received.bytes()));
+        let origins = local_files::received_origins(received)?;
+        self.insert(Source::Phone, "file", &bytes, preview.as_bytes(), &origins)
+            .map(|_| true)
     }
 
     /// Older versions read the empty payload of such a row as an empty file.
     fn add_location(&self, name: &str, received: &ReceivedFile) -> io::Result<bool> {
         let location = received.location().ok_or(ErrorKind::InvalidInput)?;
+        let origins = local_files::received_origins(received)?;
         let preview = Zeroizing::new(format!("{name}\n{}", received.bytes()).into_bytes());
         let db = self.connect(true)?;
         db.transaction(|db| {
@@ -208,8 +215,8 @@ impl History {
             let empty = protect_history(&[])?;
             let created = local_minute();
             db.execute(
-                c"INSERT INTO items (created, kind, preview, payload, source, location)
-                  VALUES (?, ?, ?, ?, ?, ?)",
+                c"INSERT INTO items (created, kind, preview, payload, source, location, origins)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)",
                 &[
                     Param::Text(&created),
                     Param::Text(SyncKind::File.as_str()),
@@ -217,6 +224,7 @@ impl History {
                     Param::Blob(&empty),
                     Param::Text(Source::Phone.as_str()),
                     Param::Blob(&protected_location),
+                    Param::Blob(&origins),
                 ],
             )?;
             prune(db, Source::Phone)?;
@@ -233,7 +241,7 @@ impl History {
         let mut statement = db.prepare(
             c"SELECT id, created, kind, preview, length(payload),
                      CASE WHEN kind = 'text' AND length(payload) <= ? THEN payload END,
-                     location
+                     location, origins, CASE WHEN kind = 'pc_files' THEN payload END
               FROM items WHERE source = ? ORDER BY id DESC",
             &[
                 Param::Integer(COUNT_TEXT_BYTES),
@@ -270,10 +278,20 @@ impl History {
                         .chars()
                         .count()
                 });
+            let kind = row.text(2)?.to_owned();
+            let origins = row.blob(7)?.to_vec();
+            let files = match (source, kind.as_str()) {
+                (Source::Pc, "pc_files") => local_files::pc(row.blob(8)?, &origins),
+                (Source::Phone, "file") => {
+                    local_files::phone(&self.data_dir, row.blob(6)?, &origins)
+                }
+                _ => Vec::new(),
+            };
             entries.push(Entry {
+                files,
                 id: row.integer(0)?,
                 created: row.text(1)?.to_owned(),
-                kind: row.text(2)?.to_owned(),
+                kind,
                 preview,
                 size: stored.saturating_sub(overhead),
                 chars,
@@ -367,7 +385,7 @@ impl History {
             c"CREATE TABLE IF NOT EXISTS items (
                 id INTEGER PRIMARY KEY, created TEXT NOT NULL, kind TEXT NOT NULL,
                 preview BLOB NOT NULL, payload BLOB NOT NULL,
-                source TEXT NOT NULL DEFAULT 'phone', location BLOB
+                source TEXT NOT NULL DEFAULT 'phone', location BLOB, origins BLOB
             )",
             &[],
         )?;
@@ -376,8 +394,9 @@ impl History {
                 "source",
                 c"ALTER TABLE items ADD COLUMN source TEXT NOT NULL DEFAULT 'phone'",
             ),
-            // Python and earlier Rust versions ignore this column.
+            // Python and earlier Rust versions ignore unknown columns.
             ("location", c"ALTER TABLE items ADD COLUMN location BLOB"),
+            ("origins", c"ALTER TABLE items ADD COLUMN origins BLOB"),
         ] {
             if !has_column(&db, name)? {
                 db.transaction(|db| {
@@ -483,9 +502,15 @@ fn local_minute() -> String {
     )
 }
 
-fn is_duplicate(db: &Connection, source: Source, kind: &str, raw: &[u8]) -> io::Result<bool> {
+fn is_duplicate(
+    db: &Connection,
+    source: Source,
+    kind: &str,
+    raw: &[u8],
+    origins: &[u8],
+) -> io::Result<bool> {
     let mut statement = db.prepare(
-        c"SELECT kind, payload, location FROM items WHERE source = ? ORDER BY id DESC LIMIT 1",
+        c"SELECT kind, payload, location, origins FROM items WHERE source = ? ORDER BY id DESC LIMIT 1",
         &[Param::Text(source.as_str())],
     )?;
     let Some(mut previous) = statement.next()? else {
@@ -495,6 +520,9 @@ fn is_duplicate(db: &Connection, source: Source, kind: &str, raw: &[u8]) -> io::
     if previous.text(0)? != kind || !previous.blob(2)?.is_empty() {
         return Ok(false);
     }
+    if !local_files::same_origins(previous.blob(3)?, origins) {
+        return Ok(false);
+    }
     // Older entries from an unavailable Windows user should not prevent any further recording.
     Ok(unprotect_history(previous.blob(1)?)
         .is_ok_and(|previous| Zeroizing::new(previous).as_slice() == raw))
@@ -502,7 +530,7 @@ fn is_duplicate(db: &Connection, source: Source, kind: &str, raw: &[u8]) -> io::
 
 fn prune(db: &Connection, source: Source) -> io::Result<()> {
     let mut rows = db.prepare(
-        c"SELECT id, length(preview) + length(payload) FROM items WHERE source = ? ORDER BY id DESC",
+        c"SELECT id, length(preview) + length(payload) + coalesce(length(origins), 0) FROM items WHERE source = ? ORDER BY id DESC",
         &[Param::Text(source.as_str())],
     )?;
     let mut total = 0;

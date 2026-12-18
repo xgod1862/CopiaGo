@@ -764,6 +764,49 @@ fn batch_reopens_only_selected_source_and_keeps_the_assigned_name() {
 }
 
 #[test]
+fn open_file_keeps_original_card_paths_independent_of_retry_and_zip_status() {
+    use copiago_core::i18n::Language;
+    let dir = Fixture::new();
+    let paths = vec![
+        dir.sample("first.txt", b"1"),
+        dir.sample("second.txt", b"2"),
+    ];
+    let mut sender = FileSender::new(WindowWaker::default());
+    let mut request = Request::new(None, paths.clone(), Mode::Unified);
+    let batch = Batch::new(vec!["first.txt".into(), "renamed.txt".into()]).unwrap();
+    sender
+        .track
+        .start(1, &request, Some(&batch), None, Language::ZhCn);
+    std::sync::Arc::make_mut(&mut request.paths)[0].clear();
+    sender
+        .track
+        .start(2, &request, Some(&batch), Some(1), Language::ZhCn);
+    let card = sender.refresh_card(false).unwrap();
+    for (row, expected) in card.rows.iter().zip(&paths) {
+        row.local_file
+            .as_ref()
+            .unwrap()
+            .with_path(|p| assert_eq!(p, expected))
+            .unwrap();
+    }
+    let bundle = Request::new(None, paths.clone(), Mode::Shortcut);
+    sender.track.start(3, &bundle, None, None, Language::ZhCn);
+    assert!(
+        sender.refresh_card(false).unwrap().rows[0]
+            .local_file
+            .is_none()
+    );
+    let single = Request::new(None, vec![paths[1].clone()], Mode::Manual);
+    sender.track.start(4, &single, None, None, Language::ZhCn);
+    sender.refresh_card(false).unwrap().rows[0]
+        .local_file
+        .as_ref()
+        .unwrap()
+        .with_path(|p| assert_eq!(p, paths[1]))
+        .unwrap();
+}
+
+#[test]
 fn manual_delivery_offers_zip_even_after_the_clipboard_changes() {
     use copiago_core::i18n::Language;
     use copiago_ui::stream::batch::RowState;

@@ -2,6 +2,7 @@
 //! Sends from a PC history row report on that row instead.
 
 use super::*;
+use copiago_core::files::local::LocalFile;
 use copiago_core::i18n::Language;
 use copiago_ui::stream::batch::{Card, Row, RowState};
 
@@ -72,7 +73,12 @@ impl CardTrack {
         let rows = match batch.filter(|b| b.results().len() > 1) {
             Some(batch) => batch
                 .results()
-                .map(|(name, _)| Row {
+                .enumerate()
+                .map(|(index, (name, _))| Row {
+                    local_file: request
+                        .paths
+                        .get(index)
+                        .and_then(|path| LocalFile::capture(path)),
                     name: name.to_owned(),
                     size: 0,
                     state: RowState::Queued,
@@ -80,6 +86,11 @@ impl CardTrack {
                 })
                 .collect(),
             None => vec![Row {
+                // A bundled ZIP has no single local file corresponding to its status.
+                local_file: match request.paths.as_ref() {
+                    [path] => LocalFile::capture(path),
+                    _ => None,
+                },
                 name: single_name(&request.paths, language),
                 size: 0,
                 state: RowState::Preparing,

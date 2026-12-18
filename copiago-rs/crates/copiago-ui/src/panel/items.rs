@@ -66,7 +66,7 @@ pub(super) struct Link {
     pub(super) label: String,
 }
 
-fn underline(
+pub(super) fn underline(
     scene: &PopupScene,
     parent: &ContainerVisual,
     x: f32,
@@ -82,6 +82,27 @@ fn underline(
     )?;
     line.visual.SetIsVisible(false)?;
     Ok(line.visual)
+}
+
+impl Link {
+    // File icons and names stay at the top of the item. Text folding links
+    // follow the bottom edge as the bubble resizes.
+    pub(super) fn bounds(&self, height_delta: f32) -> Rect {
+        match self.target {
+            HistoryTarget::Action(HistoryAction::OpenFile(_)) => self.rect,
+            _ => self.rect.translated(Vector2::new(0.0, height_delta)),
+        }
+    }
+
+    pub(super) fn hit(&self, point: Vector2, height_delta: f32) -> bool {
+        let rect = self.bounds(height_delta);
+        rect.contains(point)
+            && (!matches!(
+                self.target,
+                HistoryTarget::Action(HistoryAction::OpenFile(_))
+            ) || point.X < rect.x + 32.0
+                || point.Y < rect.y + 19.0)
+    }
 }
 
 pub(super) struct Image {
@@ -566,50 +587,82 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
             } else {
                 260.0
             };
-            let (extension, color) = file_badge(name);
-            shape(
-                ctx.scene,
-                &content,
-                Rect::new(10.0, 10.0, 32.0, 32.0),
-                7.0,
-                color,
-            )?;
-            let badge = crate::components::text(
-                ctx.scene,
-                &extension,
-                Font::Bold,
-                8.5,
-                32.0,
-                ctx.scene.theme().white,
-            )?;
-            badge.visual.SetOffset(crate::components::xy(
-                (26.0 - badge.size.X / 2.0).round(),
-                (26.0 - badge.size.Y / 2.0).round(),
-            ))?;
-            content.Children()?.InsertAtTop(&badge.visual)?;
-            let text_width = width - 68.0;
-            label(
-                ctx.scene,
-                &content,
-                50.0,
-                9.0,
-                text_width,
-                name,
-                (Font::Semibold, 12.5),
-                ctx.scene.theme().ink,
-            )?;
-            label(
-                ctx.scene,
-                &content,
-                50.0,
-                28.0,
-                text_width,
-                meta,
-                (Font::Regular, 11.5),
-                ctx.scene.theme().muted,
-            )?;
+            let count = entry.files.len().max(1);
+            for index in 0..count {
+                let top = index as f32 * 52.0;
+                let target = ctx.page.file_target(id, index);
+                let file = entry.files.get(index);
+                let name = file.map_or(name.as_str(), |f| f.name.as_str());
+                let meta = if file.is_some() && target.is_none() {
+                    ctx.tr("文件不可用或无法访问")
+                } else if count > 1 {
+                    format!("{} / {count} · {meta}", index + 1)
+                } else {
+                    meta.clone()
+                };
+                let (extension, color) = file_badge(name);
+                shape(
+                    ctx.scene,
+                    &content,
+                    Rect::new(10.0, top + 10.0, 32.0, 32.0),
+                    7.0,
+                    color,
+                )?;
+                let badge = crate::components::text(
+                    ctx.scene,
+                    &extension,
+                    Font::Bold,
+                    8.5,
+                    32.0,
+                    ctx.scene.theme().white,
+                )?;
+                badge.visual.SetOffset(crate::components::xy(
+                    (26.0 - badge.size.X / 2.0).round(),
+                    top + (26.0 - badge.size.Y / 2.0).round(),
+                ))?;
+                content.Children()?.InsertAtTop(&badge.visual)?;
+                let text_width = width - 68.0;
+                let title = label(
+                    ctx.scene,
+                    &content,
+                    50.0,
+                    top + 9.0,
+                    text_width,
+                    name,
+                    (Font::Semibold, 12.5),
+                    if target.is_some() {
+                        ctx.scene.theme().link_ink
+                    } else {
+                        ctx.scene.theme().ink
+                    },
+                )?;
+                if let Some(target) = target {
+                    item.links.push(Link {
+                        target,
+                        underline: underline(
+                            ctx.scene,
+                            &content,
+                            50.0,
+                            top + 26.0,
+                            title.size.X.min(text_width),
+                        )?,
+                        rect: Rect::new(10.0, top + 9.0, 40.0 + title.size.X.min(text_width), 33.0),
+                        label: format!("{} · {} · {name}", ctx.tr("打开文件"), index + 1),
+                    });
+                }
+                label(
+                    ctx.scene,
+                    &content,
+                    50.0,
+                    top + 28.0,
+                    text_width,
+                    &meta,
+                    (Font::Regular, 11.5),
+                    ctx.scene.theme().muted,
+                )?;
+            }
             item.name = name.clone();
-            (width, 52.0)
+            (width, 52.0 * count as f32)
         }
     };
     let x = bubble_x(source, bubble_width);
@@ -1006,6 +1059,7 @@ fn card_item(ctx: &Context<'_>, card: &crate::stream::batch::Card) -> Result<Ite
     )?;
     device_glyph(ctx, &item.root, Source::Pc, 14.0)?;
     item.name = card.header().render(ctx.language).into_owned();
+    item.links = visual.file_links(ctx.language);
     item.card = Some(visual);
     Ok(item)
 }
@@ -1019,6 +1073,16 @@ pub(super) fn update_card(
     let Some(visual) = &mut item.card else {
         return Ok(false);
     };
+    // A link was retired after the application detected a missing file.
+    if item.links.len()
+        != card
+            .rows
+            .iter()
+            .filter(|row| row.local_file.is_some())
+            .count()
+    {
+        return Ok(false);
+    }
     let shape = card::Shape::of(card, ctx.language, ctx.measure)?;
     if visual.shape == shape {
         visual.update(ctx.scene, ctx.animator, card, ctx.language)?;

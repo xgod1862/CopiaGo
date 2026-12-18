@@ -28,7 +28,7 @@ use crate::{
         Interaction, OffsetTransition, Rect, ScrollLayout, ScrollView, Toast, Tooltip, holder, xy,
     },
     composition::{MAX_THUMBNAIL_SIDE, PopupBounds, PopupScene, TextMeasurer},
-    history::{HistoryAction, HistoryPage, HistoryRowId, HistoryTarget},
+    history::{FileTarget, HistoryAction, HistoryPage, HistoryRowId, HistoryTarget},
     stream::{self, Change, Filter, Key, reconcile},
 };
 use chrome::Chrome;
@@ -746,8 +746,8 @@ impl PanelView {
                     target: link.target,
                     label: link.label.clone(),
                     bounds: visible(
-                        link.rect
-                            .translated(Vector2::new(0.0, bounds.bottom() - item.height)),
+                        link.bounds(bounds.height - item.height)
+                            .translated(Vector2::new(0.0, y)),
                     ),
                     enabled: true,
                     row: item.row,
@@ -957,7 +957,10 @@ fn row_of(target: HistoryTarget) -> Option<HistoryRowId> {
         | HistoryTarget::Expand(id)
         | HistoryTarget::TextPage { row: id, .. } => Some(id),
         HistoryTarget::Action(
-            HistoryAction::Copy(id) | HistoryAction::Send(id) | HistoryAction::Delete(id),
+            HistoryAction::OpenFile(FileTarget::History { row: id, .. })
+            | HistoryAction::Copy(id)
+            | HistoryAction::Send(id)
+            | HistoryAction::Delete(id),
         ) => Some(id),
         _ => None,
     }
@@ -983,10 +986,7 @@ fn item_hit(
         return item.row.map(HistoryTarget::Preview);
     }
     for link in &item.links {
-        if link
-            .rect
-            .contains(Vector2::new(local.X, local.Y + item.height - height))
-        {
+        if link.hit(local, height - item.height) {
             return Some(link.target);
         }
     }

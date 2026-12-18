@@ -19,6 +19,7 @@ fn history(ids: &[i64], enabled: bool) -> HistoryList {
 
 fn row(state: RowState) -> Row {
     Row {
+        local_file: None,
         name: "a.pdf".into(),
         size: 10,
         state,

@@ -4,6 +4,7 @@ mod actions;
 mod driver;
 mod file_send;
 mod network;
+mod open_file;
 mod popup;
 mod report;
 mod status;

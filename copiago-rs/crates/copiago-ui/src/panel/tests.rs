@@ -384,6 +384,139 @@ fn keyboard_actions_remain_visible_during_refresh_until_focus_moves() -> Result<
 }
 
 #[test]
+fn open_file_hits_only_the_icon_or_title_and_keeps_actions_separate() -> Result<()> {
+    use crate::stream::batch::{Card, Row, RowState};
+    use copiago_core::{files::local::LocalFile, history::FileItem};
+    let _thread = CompositionThread::new()?;
+    let file = LocalFile::capture(&std::env::current_exe().unwrap()).unwrap();
+    let mut page = HistoryPage::new(Language::En);
+    let id = pc(1);
+    page.set_entries(
+        HistoryList::default(),
+        HistoryList {
+            enabled: true,
+            entries: vec![Entry {
+                id: id.id,
+                kind: "pc_files".into(),
+                preview: b"sample.txt".to_vec(),
+                files: (0..3)
+                    .map(|i| FileItem {
+                        name: format!("sample{i}.txt"),
+                        local: (i != 1).then(|| file.clone()),
+                    })
+                    .collect(),
+                ..Entry::default()
+            }],
+        },
+    );
+    page.upsert_card(Card {
+        id: 2,
+        task: 77,
+        per_item: true,
+        can_act: true,
+        retry_zip: false,
+        finished: true,
+        cancelled: false,
+        note: None,
+        rows: (0..2)
+            .map(|i| Row {
+                name: format!("sample{i}.txt"),
+                size: 2,
+                state: RowState::Failed,
+                reason: None,
+                local_file: Some(file.clone()),
+            })
+            .collect(),
+    });
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+    let controls: Vec<_> = view
+        .controls(now)
+        .into_iter()
+        .filter(|c| matches!(c.target, HistoryTarget::Action(HistoryAction::OpenFile(_))))
+        .collect();
+    assert_eq!(controls.len(), 4);
+    let mut previous = None;
+    for (control, index) in controls.iter().zip([0, 2, 0, 1]) {
+        let HistoryTarget::Action(HistoryAction::OpenFile(target)) = control.target else {
+            unreachable!()
+        };
+        match target {
+            FileTarget::History { row, index: i, .. } => assert_eq!((row, i), (id, index)),
+            FileTarget::Card { card, index: i } => assert_eq!((card, i), (2, index)),
+        }
+        assert!(control.label.starts_with("Open file"));
+        let rect = control.bounds.unwrap();
+        for (x, y) in [(16.0, 25.0), (46.0, 8.0)] {
+            let hit = view.hit(Vector2::new(rect.x + x, rect.y + y), now);
+            assert_eq!(hit, Some(control.target));
+            page.hover(hit);
+            view.set_interaction(hit, None, now)?;
+            assert_eq!(page.selected(), None);
+        }
+        assert_ne!(
+            view.hit(Vector2::new(rect.x + 46.0, rect.y + 24.0), now),
+            Some(control.target)
+        );
+        assert_eq!(
+            page.activate(control.target, now),
+            Some(HistoryAction::OpenFile(target))
+        );
+        assert_ne!(previous, Some(target));
+        previous = Some(target);
+    }
+    view.set_interaction(Some(controls[0].target), None, now)?;
+    for action in [
+        HistoryAction::Copy(id),
+        HistoryAction::Send(id),
+        HistoryAction::Delete(id),
+    ] {
+        let target = HistoryTarget::Action(action);
+        let rect = bounds(&view, now, target);
+        assert_eq!(
+            view.hit(Vector2::new(rect.x + 14.0, rect.y + 14.0), now),
+            Some(target)
+        );
+        assert_eq!(page.activate(target, now), Some(action));
+    }
+    let retry = HistoryTarget::CardRow(2, 1);
+    let rect = bounds(&view, now, retry);
+    assert_eq!(
+        view.hit(Vector2::new(rect.x + 8.0, rect.y + 8.0), now),
+        Some(retry)
+    );
+    assert_eq!(
+        page.activate(retry, now),
+        Some(HistoryAction::RetryItem(77, 1))
+    );
+    let update = page.card(2).unwrap().clone();
+    for i in [0, 2] {
+        let HistoryTarget::Action(HistoryAction::OpenFile(target)) = controls[i].target else {
+            unreachable!()
+        };
+        page.file_unavailable(target);
+        assert_eq!(page.activate(controls[i].target, now), None);
+    }
+    page.upsert_card(update);
+    view.refresh(&scene, &page, &layout, now)?;
+    let remaining: Vec<_> = view
+        .controls(now)
+        .into_iter()
+        .filter(|c| matches!(c.target, HistoryTarget::Action(HistoryAction::OpenFile(_))))
+        .map(|c| c.target)
+        .collect();
+    assert_eq!(remaining, [controls[1].target, controls[3].target]);
+    page.remove_card(2);
+    page.set_entries(HistoryList::default(), HistoryList::default());
+    for control in controls {
+        assert_eq!(page.activate(control.target, now), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn pc_file_uses_the_same_hover_actions_as_text() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let page = sample();

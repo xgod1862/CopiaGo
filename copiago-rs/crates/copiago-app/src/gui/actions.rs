@@ -51,6 +51,7 @@ impl Host<'_> {
 
     fn history_action(&mut self, action: HistoryAction, now: Instant) {
         match action {
+            HistoryAction::OpenFile(target) => self.open_file(target),
             HistoryAction::LoadText(row) => match self.history.get(row.id) {
                 Ok(Some(copiago_core::history::StoredClip::Text(text))) => {
                     self.history_page.show_text(row, text);

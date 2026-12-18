@@ -261,6 +261,8 @@ const MIB: u64 = 1 << 20;
 
 fn row(name: &str, size: u64, state: RowState) -> Row {
     Row {
+        #[cfg(windows)]
+        local_file: None,
         name: name.to_owned(),
         size,
         state,

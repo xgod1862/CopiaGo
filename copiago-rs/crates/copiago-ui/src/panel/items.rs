@@ -1333,6 +1333,24 @@ fn png_aspect(bytes: &[u8]) -> Option<f32> {
     Some(width as f32 / height as f32)
 }
 
+pub(super) fn no_matches(ctx: &Context<'_>) -> Result<ItemVisual> {
+    let item = ItemVisual::empty(ctx.scene, 64.0)?;
+    let line = crate::components::text(
+        ctx.scene,
+        &ctx.tr("没有匹配的记录，再点一次所选类型可取消筛选"),
+        Font::Regular,
+        12.5,
+        INNER,
+        ctx.scene.theme().muted,
+    )?;
+    line.visual.SetOffset(crate::components::xy(
+        ((WIDTH - line.size.X) / 2.0).round(),
+        24.0,
+    ))?;
+    item.root.Children()?.InsertAtTop(&line.visual)?;
+    Ok(item)
+}
+
 /// Empty-state block for a source whose history is off, with its enable button.
 pub(super) fn disabled_source(ctx: &Context<'_>, source: Source) -> Result<ItemVisual> {
     let (title, note, action) = match source {

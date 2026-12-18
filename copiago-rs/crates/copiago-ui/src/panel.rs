@@ -29,7 +29,7 @@ use crate::{
     },
     composition::{MAX_THUMBNAIL_SIDE, PopupBounds, PopupScene, TextMeasurer},
     history::{FileTarget, HistoryAction, HistoryPage, HistoryRowId, HistoryTarget},
-    stream::{self, Change, Filter, Key, reconcile},
+    stream::{self, Change, Key, reconcile},
 };
 use chrome::Chrome;
 use items::{Context, ItemVisual};
@@ -143,8 +143,8 @@ pub struct PanelView {
     feedback: Toast,
     stream: Vec<stream::Item>,
     slots: Vec<Slot>,
-    /// Empty-state blocks for sources whose history is off.
-    empty: Vec<(Source, ItemVisual)>,
+    /// A disabled source, or None for an empty combination of filters.
+    empty: Vec<(Option<Source>, ItemVisual)>,
     language: Language,
     layout: PanelLayout,
     hovered: Option<HistoryTarget>,
@@ -254,6 +254,9 @@ impl PanelView {
             self.language = page.language();
             for slot in self.slots.drain(..) {
                 self.scroll.content().Children()?.Remove(&slot.item.root)?;
+            }
+            for (_, item) in self.empty.drain(..) {
+                self.scroll.content().Children()?.Remove(&item.root)?;
             }
             self.stream.clear();
             let chrome = Chrome::new(
@@ -418,8 +421,11 @@ impl PanelView {
             self.retire(&content, slot.item, animate)?;
         }
 
-        // Empty states for sources that do not record.
-        self.update_empty(scene, page, animate)?;
+        let no_matches = page.content_filter().is_some()
+            && !slots
+                .iter()
+                .any(|slot| matches!(slot.key, Key::Entry { .. } | Key::Offer(_) | Key::Batch(_)));
+        self.update_empty(scene, page, animate, no_matches)?;
         let empty_height: f32 = self.empty.iter().map(|(_, item)| item.height + GAP).sum();
 
         // Lay out, bottom-aligned like a conversation.
@@ -522,18 +528,20 @@ impl PanelView {
         scene: &PopupScene,
         page: &HistoryPage,
         animate: bool,
+        no_matches: bool,
     ) -> Result<()> {
-        let wanted: Vec<Source> = [Source::Phone, Source::Pc]
+        let mut wanted: Vec<_> = [Source::Phone, Source::Pc]
             .into_iter()
             .filter(|&source| {
-                let admitted = match page.filter() {
-                    Filter::All => true,
-                    Filter::Phone => source == Source::Phone,
-                    Filter::Pc => source == Source::Pc,
-                };
-                admitted && !page.enabled(source) && page.is_empty(source)
+                page.filter().admits(Some(source.into()))
+                    && !page.enabled(source)
+                    && page.is_empty(source)
             })
+            .map(Some)
             .collect();
+        if no_matches && wanted.is_empty() {
+            wanted.push(None);
+        }
         let content = self.scroll.content().clone();
         let mut kept = Vec::new();
         for (source, item) in std::mem::take(&mut self.empty) {
@@ -546,12 +554,15 @@ impl PanelView {
         for source in wanted {
             if kept.iter().all(|(s, _)| *s != source) {
                 let ctx = self.context(scene, page);
-                let item = items::disabled_source(&ctx, source)?;
+                let item = match source {
+                    Some(source) => items::disabled_source(&ctx, source)?,
+                    None => items::no_matches(&ctx)?,
+                };
                 content.Children()?.InsertAtTop(&item.root)?;
                 kept.push((source, item));
             }
         }
-        kept.sort_by_key(|(source, _)| *source == Source::Pc);
+        kept.sort_by_key(|(source, _)| *source == Some(Source::Pc));
         self.empty = kept;
         Ok(())
     }

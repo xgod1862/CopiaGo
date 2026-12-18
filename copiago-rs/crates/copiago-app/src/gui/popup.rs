@@ -801,6 +801,18 @@ impl<'a> Popup<'a> {
                             last_row = Some(id);
                             (FocusRole::ListItem, Some(list))
                         }
+                        HistoryTarget::Filter(source) => (
+                            FocusRole::Toggle {
+                                checked: models.history.filter() == source,
+                            },
+                            None,
+                        ),
+                        HistoryTarget::Content(content) => (
+                            FocusRole::Toggle {
+                                checked: models.history.content_filter() == Some(content),
+                            },
+                            None,
+                        ),
                         _ if control.row.is_some() => (FocusRole::Button, last_row),
                         _ => (FocusRole::Button, None),
                     };

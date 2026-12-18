@@ -201,6 +201,24 @@ impl FileHint {
     }
 }
 
+/// The optional second filter is independent of the source selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentFilter {
+    Text,
+    Image,
+    File,
+}
+
+impl ContentFilter {
+    fn matches(self, kind: &str) -> bool {
+        match self {
+            Self::Text => kind == "text",
+            Self::Image => kind == "image",
+            Self::File => matches!(kind, "file" | "pc_files"),
+        }
+    }
+}
+
 /// A target can change the filter, selection or folding locally, or
 /// produce an application action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,6 +234,7 @@ pub enum HistoryTarget {
         forward: bool,
     },
     Filter(Filter),
+    Content(ContentFilter),
     /// The single action of a centered tip.
     Tip(u64),
     /// A row action inside a file card: card id and row index.
@@ -348,6 +367,7 @@ pub struct HistoryPage {
     phone: List,
     pc: List,
     filter: Filter,
+    content: Option<ContentFilter>,
     /// The keyboard row. Pointer hover never moves it.
     selected: Option<HistoryRowId>,
     hovered: Option<HistoryRowId>,
@@ -378,6 +398,7 @@ impl HistoryPage {
             phone: List::default(),
             pc: List::default(),
             filter: Filter::All,
+            content: None,
             selected: None,
             hovered: None,
             revision: 0,
@@ -399,7 +420,7 @@ impl HistoryPage {
         }
     }
 
-    /// Reset when opening from the tray. The filter is kept between openings.
+    /// Reset when opening from the tray. Both filters survive reopening.
     pub fn reset_for_show(&mut self) {
         self.selected = None;
         self.hovered = None;
@@ -591,7 +612,10 @@ impl HistoryPage {
     /// A send from PC history reports on its row and has no card of its own.
     pub(crate) fn upload_without_card(&self) -> Option<u64> {
         let id = self.status.upload_id?;
-        (!self.cards.iter().any(|entry| entry.card.task == id)).then_some(id)
+        // Keep the composer cancellation action available when a filter hides the card.
+        (!self.shows_files_from(Source::Pc)
+            || !self.cards.iter().any(|entry| entry.card.task == id))
+        .then_some(id)
     }
 
     pub(crate) fn active_batch(&self) -> Option<&Card> {
@@ -634,7 +658,7 @@ impl HistoryPage {
                 }
                 record.entry.files.get(index)?.local.as_ref()
             }
-            FileTarget::Card { card, index } if self.filter != Filter::Phone => {
+            FileTarget::Card { card, index } if self.shows_files_from(Source::Pc) => {
                 self.card(card)?.rows.get(index)?.local_file.as_ref()
             }
             _ => None,
@@ -708,8 +732,8 @@ impl HistoryPage {
     pub fn set_entries(&mut self, phone: HistoryList, pc: HistoryList) {
         replace(&mut self.phone, phone, &mut self.revision);
         replace(&mut self.pc, pc, &mut self.revision);
-        self.hovered = self.hovered.filter(|id| self.record(*id).is_some());
-        self.selected = self.selected.filter(|id| self.record(*id).is_some());
+        self.hovered = self.hovered.filter(|id| self.visible(*id));
+        self.selected = self.selected.filter(|id| self.visible(*id));
         if self.list(Source::Phone).records.is_empty() && self.list(Source::Pc).records.is_empty() {
             self.clear_until = None;
         }
@@ -727,12 +751,25 @@ impl HistoryPage {
         self.filter
     }
 
+    pub fn content_filter(&self) -> Option<ContentFilter> {
+        self.content
+    }
+
+    fn shows_files_from(&self, source: Source) -> bool {
+        self.filter.admits(Some(source.into())) && self.accepts_kind("file")
+    }
+
+    fn accepts_kind(&self, kind: &str) -> bool {
+        self.content.is_none_or(|filter| filter.matches(kind))
+    }
+
     /// The visible stream, oldest first, with time labels.
     pub fn stream(&self) -> Vec<stream::Item> {
         let entries = [Source::Phone, Source::Pc].into_iter().flat_map(|source| {
             self.list(source)
                 .records
                 .iter()
+                .filter(|record| self.accepts_kind(&record.entry.kind))
                 .map(move |record| EntryRef {
                     source: source.into(),
                     id: record.entry.id,
@@ -746,6 +783,7 @@ impl HistoryPage {
         let mut events: Vec<EventRef> = self
             .cards
             .iter()
+            .filter(|_| self.accepts_kind("pc_files"))
             .map(|entry| EventRef {
                 key: Key::Batch(entry.card.id),
                 at: entry.at,
@@ -757,7 +795,9 @@ impl HistoryPage {
                 revision: entry.revision,
             }))
             .collect();
-        if let (Some(offer), Some(at)) = (&self.offer, self.offer_at) {
+        if self.accepts_kind("file")
+            && let (Some(offer), Some(at)) = (&self.offer, self.offer_at)
+        {
             events.push(EventRef {
                 key: Key::Offer(offer.id),
                 at,
@@ -904,7 +944,10 @@ impl HistoryPage {
     }
 
     fn visible(&self, id: HistoryRowId) -> bool {
-        self.record(id).is_some() && self.filter.admits(Some(id.source.into()))
+        self.filter.admits(Some(id.source.into()))
+            && self
+                .record(id)
+                .is_some_and(|record| self.accepts_kind(&record.entry.kind))
     }
 
     fn visible_rows(&self) -> Vec<HistoryRowId> {
@@ -1043,7 +1086,11 @@ impl HistoryPage {
     /// produce an application action when they are currently available.
     pub fn activate(&mut self, target: HistoryTarget, now: Instant) -> Option<HistoryAction> {
         match target {
-            HistoryTarget::Filter(filter) => self.set_filter(filter),
+            HistoryTarget::Filter(filter) => self.set_filters(filter, self.content),
+            HistoryTarget::Content(content) => {
+                let next = (self.content != Some(content)).then_some(content);
+                self.set_filters(self.filter, next);
+            }
             HistoryTarget::Row(id) if self.visible(id) => self.selected = Some(id),
             HistoryTarget::Expand(id) if self.visible(id) => {
                 let record = self.record_mut(id)?;
@@ -1094,9 +1141,11 @@ impl HistoryPage {
         None
     }
 
-    /// Clearing is offered only while the filter shows exactly that source.
+    /// Never clear hidden kinds. The store clears an entire source at once.
     pub fn can_clear(&self, source: Source) -> bool {
-        self.filter == source_filter(source) && !self.list(source).records.is_empty()
+        self.content.is_none()
+            && self.filter == source_filter(source)
+            && !self.list(source).records.is_empty()
     }
 
     pub fn show_file_hint(&mut self, id: HistoryRowId, hint: FileHint) {
@@ -1180,9 +1229,10 @@ impl HistoryPage {
         }
     }
 
-    fn set_filter(&mut self, filter: Filter) {
-        if self.filter != filter {
+    fn set_filters(&mut self, filter: Filter, content: Option<ContentFilter>) {
+        if (self.filter, self.content) != (filter, content) {
             self.filter = filter;
+            self.content = content;
             self.hovered = None;
             self.selected = self.selected.filter(|id| self.visible(*id));
             self.clear_until = None;

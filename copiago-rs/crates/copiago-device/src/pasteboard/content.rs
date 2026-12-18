@@ -15,6 +15,8 @@ use super::{
     file_offer, pull,
 };
 
+mod text;
+
 pub(super) const INLINE_TEXT: [&str; 3] =
     ["public.utf8-plain-text", "public.plain-text", "public.text"];
 pub(super) const PNG_UTI: &str = "public.png";
@@ -27,8 +29,7 @@ const HEIC_ALTERNATIVES: [&str; 2] = [JPEG_UTI, PNG_UTI];
 // full-resolution camera photo; these budgets are estimates pending device timing.
 pub(super) const ALTERNATE_TIMEOUT: Duration = Duration::from_secs(12);
 pub(super) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(8);
-// These also justify the lightweight content request. The current Python
-// reader still extracts text only from the inline UTF-8 representations.
+// These justify a content request but aren't themselves UTF-8 text.
 const DECLARED_TEXT: [&str; 3] = [
     "public.utf16-plain-text",
     "public.utf16-external-plain-text",
@@ -162,6 +163,12 @@ impl Snapshot {
             .any(|name| INLINE_TEXT.contains(&name) || DECLARED_TEXT.contains(&name))
     }
 
+    fn declares_file(&self) -> bool {
+        // A web link may carry plain text, whereas a file URL points at a file.
+        self.types().any(|t| is_file_like(t) && t != "public.url")
+            || file_offer::content_type(self).is_some()
+    }
+
     fn item_at(&self, index: usize) -> Option<&Item> {
         self.items.iter().find(|item| item.index == index)
     }
@@ -183,20 +190,12 @@ impl Snapshot {
     }
 
     fn take_text(&mut self) -> Option<Clip> {
-        let text = self.items.iter_mut().find_map(|item| {
-            INLINE_TEXT.into_iter().find_map(|uti| {
-                let text = match item.take_inline(uti)? {
-                    Value::Data(bytes) => String::from_utf8(bytes).ok()?,
-                    Value::String(text) => text,
-                    _ => return None,
-                };
-                (!text.is_empty()).then_some(text)
-            })
-        })?;
-        (!text
-            .trim_matches(['\u{fffc}', ' ', '\t', '\r', '\n'])
-            .is_empty())
-        .then_some(Clip::Text(text))
+        self.items.iter_mut().find_map(|item| {
+            INLINE_TEXT
+                .into_iter()
+                .find_map(|uti| text::decode(item.take_inline(uti)?))
+                .map(Clip::Text)
+        })
     }
 
     fn unsupported_kind(&self) -> Option<Message> {
@@ -214,7 +213,7 @@ impl Snapshot {
     fn copied_kind(&self) -> Message {
         Message::new(if self.declares_image() {
             "图片"
-        } else if self.types().any(is_file_like) || file_offer::content_type(self).is_some() {
+        } else if self.declares_file() {
             "文件"
         } else if self.declares_text() {
             "文本"
@@ -475,6 +474,10 @@ pub(super) async fn read_clip(
 
     if !listing.declares_text() && !listing.declares_image() {
         return Ok(listing.into_update(None));
+    }
+
+    if let Some(target) = text::secondary(&listing) {
+        return text::read(backend, listing, target).await;
     }
 
     let mut secondary = match pull(backend, PullPolicy::PromiseSecondary).await {

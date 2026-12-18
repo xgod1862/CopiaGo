@@ -19,6 +19,7 @@ mod preview {
         ddi::{DdiStage, Progress},
         i18n::{LanguagePreference, message},
         paths,
+        settings::ThemePreference,
     };
     use copiago_ui::{
         animation::{Animator, MotionPolicy},
@@ -404,7 +405,9 @@ mod preview {
         let now = Instant::now();
         let phase = match step {
             0 => {
-                live.click(scene, state, SettingsAction::ShowFileShortcut)?;
+                // Fresh settings offer automatic save first. Reinstall is available
+                // only once the user has confirmed a shortcut.
+                live.click(scene, state, SettingsAction::FileMode(true))?;
                 live.click(scene, state, SettingsAction::ConfirmUnifiedShortcut)?;
                 assert!(state.settings().unified_file_shortcut);
                 live.click(
@@ -420,6 +423,14 @@ mod preview {
                 "en_settings"
             }
             1 => {
+                for theme in [
+                    ThemePreference::Dark,
+                    ThemePreference::Light,
+                    ThemePreference::System,
+                ] {
+                    live.click(scene, state, SettingsAction::ChooseTheme(theme))?;
+                    assert_eq!(state.settings().theme, theme);
+                }
                 live.click(scene, state, SettingsAction::Toggle(SettingSwitch::Startup))?;
                 state.complete_startup(Ok(StartupState::Available { enabled: true }));
                 live.click(

@@ -162,6 +162,12 @@ fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
     assert_eq!(entries[0].kind, "file");
     assert_eq!(entries[0].preview, format!("原名.bin\n{size}").as_bytes());
     assert_eq!(entries[0].size, size as u64);
+    entries[0].files[0]
+        .local
+        .as_ref()
+        .unwrap()
+        .with_path(|p| assert_eq!(p, path))
+        .unwrap();
     let id = entries[0].id;
     let Some(StoredClip::Received { location }) = history.get(id).unwrap() else {
         panic!("expected a located file");
@@ -185,6 +191,91 @@ fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
     assert_eq!(entries.len(), 1);
     assert_ne!(entries[0].id, id);
     assert!(history.get(id).unwrap().is_none());
+}
+
+#[test]
+fn received_file_opens_only_the_original_and_retains_the_copy_payload() {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let received = files::restore_received(&history.data_dir, "a.txt", b"ok").unwrap();
+    let path = received.path().to_owned();
+    history.add_received("a.txt".into(), &received).unwrap();
+    received.keep();
+    let rows = history.entries(Source::Phone).unwrap();
+    let original = rows[0].files[0].local.as_ref().unwrap();
+    original.with_path(|p| assert_eq!(p, path)).unwrap();
+    fs::rename(&path, dir.path().join("moved")).unwrap();
+    fs::write(&path, "ok").unwrap();
+    assert!(original.with_path(|_| panic!()).is_err());
+    let rows = history.entries(Source::Phone).unwrap();
+    assert!(rows[0].files[0].local.is_none());
+    assert!(
+        matches!(history.get(rows[0].id).unwrap(), Some(StoredClip::File { bytes, .. }) if bytes == b"ok")
+    );
+    assert!(add(&history, Source::Phone, &file("a.txt", Some(vec![1]))));
+    assert!(history.entries(Source::Phone).unwrap()[0].files.is_empty());
+}
+
+#[test]
+fn legacy_pc_paths_remain_usable_but_bad_metadata_cannot_enable_opening() {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let path = dir.path().join("old.txt");
+    fs::write(&path, "test").unwrap();
+    history.add_pc_files(std::slice::from_ref(&path)).unwrap();
+    let db = history.connect(false).unwrap();
+    db.execute(c"UPDATE items SET origins = NULL", &[]).unwrap();
+    let entries = history.entries(Source::Pc).unwrap();
+    entries[0].files[0]
+        .local
+        .as_ref()
+        .unwrap()
+        .with_path(|p| assert_eq!(p, path))
+        .unwrap();
+    db.execute(c"UPDATE items SET origins = x'00'", &[])
+        .unwrap();
+    let entries = history.entries(Source::Pc).unwrap();
+    assert!(entries[0].files.is_empty());
+    assert!(matches!(
+        history.get(entries[0].id).unwrap(),
+        Some(StoredClip::PcFiles(_))
+    ));
+}
+
+#[test]
+fn pc_batch_keeps_order_across_missing_items_and_pins_same_named_files() {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let paths = [
+        dir.path().join("a.txt"),
+        dir.path().join("missing"),
+        dir.path().join("sub").join("a.txt"),
+    ];
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(&paths[0], "a").unwrap();
+    fs::write(&paths[2], "b").unwrap();
+    assert!(history.add_pc_files(&paths).unwrap());
+    assert!(!history.add_pc_files(&paths).unwrap());
+    let rows = history.entries(Source::Pc).unwrap();
+    let items = &rows[0].files;
+    assert_eq!(items.len(), 3);
+    for i in [0, 2] {
+        items[i]
+            .local
+            .as_ref()
+            .unwrap()
+            .with_path(|p| assert_eq!(p, paths[i]))
+            .unwrap();
+    }
+    assert!(items[1].local.is_none());
+    fs::rename(&paths[0], &paths[1]).unwrap();
+    fs::write(&paths[0], "a").unwrap();
+    assert!(history.add_pc_files(&paths).unwrap());
+    let rows = history.entries(Source::Pc).unwrap();
+    assert!(rows[0].files.iter().all(|f| f.local.is_some()));
+    assert!(rows[1].files[0].local.is_none());
+    assert!(rows[1].files[1].local.is_none());
+    assert!(rows[1].files[2].local.is_some());
 }
 
 #[test]

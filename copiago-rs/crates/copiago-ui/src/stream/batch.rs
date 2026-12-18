@@ -47,6 +47,9 @@ impl RowState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
+    /// A session-only reference, independent of retry state and delivery name.
+    #[cfg(windows)]
+    pub local_file: Option<copiago_core::files::local::LocalFile>,
     pub name: String,
     pub size: u64,
     pub state: RowState,

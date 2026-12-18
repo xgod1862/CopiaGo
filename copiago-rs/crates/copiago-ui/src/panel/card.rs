@@ -1,9 +1,12 @@
 //! The file card. Rows keep their visuals across updates: progress swaps
 //! digits in a fixed slot, and a change of state fades only that row's text.
 
-use copiago_core::i18n::Language;
+use copiago_core::i18n::{Language, tr};
 use windows::{
-    UI::{Color, Composition::ContainerVisual},
+    UI::{
+        Color,
+        Composition::{ContainerVisual, ShapeVisual},
+    },
     core::{Interface, Result, h},
 };
 use windows_numerics::Vector2;
@@ -13,7 +16,7 @@ use crate::{
     animation::{Animator, Tween},
     components::{Button, ButtonStyle, Interaction, Rect, Theme, xy},
     composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
-    history::{HistoryAction, HistoryTarget},
+    history::{FileTarget, HistoryAction, HistoryTarget},
     stream::batch::{Card, CardAction, RowState, Slot},
 };
 
@@ -92,6 +95,7 @@ enum SlotKey {
 }
 
 struct RowVisual {
+    open_link: Option<(f32, ShapeVisual)>,
     name: String,
     parent: ContainerVisual,
     top: f32,
@@ -470,7 +474,7 @@ impl RowVisual {
         )?;
         let text_x = PAD + ICON + 10.0;
         let text_width = WIDTH - PAD - SLOT - 8.0 - text_x;
-        label(
+        let title = label(
             scene,
             parent,
             text_x,
@@ -478,7 +482,11 @@ impl RowVisual {
             text_width,
             &row.name,
             (Font::Semibold, 12.5),
-            scene.theme().ink,
+            if row.local_file.is_some() {
+                scene.theme().link_ink
+            } else {
+                scene.theme().ink
+            },
         )?;
         let detail = FadeLabel::new(
             scene,
@@ -504,6 +512,15 @@ impl RowVisual {
             Rect::new(WIDTH - PAD - SLOT, top, SLOT, ROW - 4.0),
         )?;
         let mut visual = Self {
+            open_link: if row.local_file.is_some() {
+                let width = title.size.X.min(text_width);
+                Some((
+                    text_x - PAD + width,
+                    super::items::underline(scene, parent, text_x, top + 24.0, width)?,
+                ))
+            } else {
+                None
+            },
             name: row.name.clone(),
             parent: parent.clone(),
             top,
@@ -731,6 +748,31 @@ impl RowVisual {
 }
 
 impl CardVisual {
+    pub(super) fn file_links(&self, language: Language) -> Vec<super::items::Link> {
+        let origin = self.offset();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let (width, underline) = row.open_link.clone()?;
+                Some(super::items::Link {
+                    underline,
+                    target: HistoryTarget::Action(HistoryAction::OpenFile(FileTarget::Card {
+                        card: self.card_id,
+                        index,
+                    })),
+                    label: format!(
+                        "{} · {} · {}",
+                        tr!(language, "打开文件"),
+                        index + 1,
+                        row.name
+                    ),
+                    rect: Rect::new(PAD, row.top + 7.0, width, ICON + 1.0).translated(origin),
+                })
+            })
+            .collect()
+    }
+
     /// Hit rectangles of enabled buttons, relative to the card's parent.
     pub(super) fn hits(&self) -> Vec<(Rect, HistoryTarget)> {
         let origin = self.offset();

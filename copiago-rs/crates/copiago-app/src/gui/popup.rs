@@ -587,6 +587,18 @@ impl<'a> Popup<'a> {
         let target = self.view.as_ref().unwrap().hit(point, now);
         self.selection_pointer(message, target, point, now)?;
         let action = match message.message {
+            // The first release has already opened the file.
+            WM_LBUTTONDBLCLK
+                if matches!(
+                    target,
+                    Some(Target::History(HistoryTarget::Action(
+                        HistoryAction::OpenFile(_)
+                    )))
+                ) =>
+            {
+                self.pressed = None;
+                None
+            }
             WM_LBUTTONDBLCLK if matches!(target, Some(Target::History(HistoryTarget::Row(_)))) => {
                 let Some(Target::History(HistoryTarget::Row(id))) = target else {
                     unreachable!()

@@ -357,6 +357,10 @@ Windows 剪贴板被其他程序占用，未能写入。请稍后在手机上重
 安装包校验失败，请重新下载	The installer failed verification. Download it again.
 无法启动安装程序	Could not start setup.
 无法打开文件夹	Could not open the folder.
+打开文件	Open file
+文件不可用或无法访问	File unavailable or inaccessible
+文件可能已移动、删除、替换或无法访问	The file may have been moved, deleted or replaced, or you may not have access.
+Windows 无法打开文件，请检查默认应用和访问权限	Windows couldn't open the file. Check your default app and file permissions.
 正在下载新版本 {version}，点击查看	Downloading version {version}. Click to view.
 新版本 {version} 已下载，点击安装	Version {version} is downloaded. Click to install.
 新版本 {version} 已保存，点击查看	Version {version} is saved. Click to view.

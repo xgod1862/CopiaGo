@@ -52,7 +52,21 @@ pub struct HistoryRowId {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileTarget {
+    History {
+        row: HistoryRowId,
+        revision: u64,
+        index: usize,
+    },
+    Card {
+        card: u64,
+        index: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    OpenFile(FileTarget),
     LoadText(HistoryRowId),
     ChooseFiles,
     RetryFile(u64),
@@ -534,7 +548,7 @@ impl HistoryPage {
 
     /// Adds or replaces the card with the same id. A finished card stays in
     /// the stream with its final rows; older cards drop out after a while.
-    pub fn upsert_card(&mut self, card: Card) {
+    pub fn upsert_card(&mut self, mut card: Card) {
         // The sender retains retry data for just one task. Preserve results
         // on superseded cards but retire their buttons and accessibility actions.
         for entry in &mut self.cards {
@@ -545,6 +559,12 @@ impl HistoryPage {
             }
         }
         if let Some(entry) = self.cards.iter_mut().find(|entry| entry.card.id == card.id) {
+            // Progress and retry updates cannot revive invalidated file links.
+            for (row, previous) in card.rows.iter_mut().zip(&entry.card.rows) {
+                if previous.local_file.is_none() {
+                    row.local_file = None;
+                }
+            }
             if entry.card != card {
                 self.revision += 1;
                 entry.revision = self.revision;
@@ -586,6 +606,60 @@ impl HistoryPage {
             .iter()
             .map(|entry| &entry.card)
             .find(|card| card.id == id)
+    }
+
+    pub(crate) fn file_target(&self, row: HistoryRowId, index: usize) -> Option<HistoryTarget> {
+        let record = self.record(row)?;
+        record.entry.files.get(index)?.local.as_ref()?;
+        Some(HistoryTarget::Action(HistoryAction::OpenFile(
+            FileTarget::History {
+                row,
+                revision: record.revision,
+                index,
+            },
+        )))
+    }
+
+    pub fn local_file(&self, target: FileTarget) -> Option<&copiago_core::files::local::LocalFile> {
+        match target {
+            FileTarget::History {
+                row,
+                revision,
+                index,
+            } if self.visible(row) => {
+                let record = self.record(row)?;
+                if record.revision != revision {
+                    return None;
+                }
+                record.entry.files.get(index)?.local.as_ref()
+            }
+            FileTarget::Card { card, index } if self.filter != Filter::Phone => {
+                self.card(card)?.rows.get(index)?.local_file.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    /// A failed identity check retires only the clicked link. The history
+    /// payload remains available for its independent copy/send actions.
+    pub fn file_unavailable(&mut self, target: FileTarget) {
+        if self.local_file(target).is_none() {
+            return;
+        }
+        match target {
+            FileTarget::History { row, index, .. } => {
+                if let Some(record) = self.record_mut(row) {
+                    record.entry.files[index].local = None;
+                }
+            }
+            FileTarget::Card { card, index } => {
+                if let Some(entry) = self.cards.iter_mut().find(|entry| entry.card.id == card) {
+                    entry.card.rows[index].local_file = None;
+                    self.revision += 1;
+                    entry.revision = self.revision;
+                }
+            }
+        }
     }
 
     pub fn tip(&self, id: u64) -> Option<&Tip> {
@@ -698,6 +772,15 @@ impl HistoryPage {
             return 0;
         };
         let mut hash = record.revision.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // Between snapshots links can only be retired. Keep the record's
+        // revision (and any pending send or copy mark) stable when that happens.
+        let links = record
+            .entry
+            .files
+            .iter()
+            .filter(|file| file.local.is_some())
+            .count();
+        hash ^= (links as u64) << 20;
         if let Some(text) = &record.expanded {
             hash ^= 1 | (text.offset() as u64) << 32;
         }
@@ -843,7 +926,10 @@ impl HistoryPage {
                 | HistoryTarget::Expand(id)
                 | HistoryTarget::TextPage { row: id, .. }
                 | HistoryTarget::Action(
-                    HistoryAction::Copy(id) | HistoryAction::Send(id) | HistoryAction::Delete(id),
+                    HistoryAction::OpenFile(FileTarget::History { row: id, .. })
+                    | HistoryAction::Copy(id)
+                    | HistoryAction::Send(id)
+                    | HistoryAction::Delete(id),
                 ),
             ) if self.visible(id) => Some(id),
             _ => None,
@@ -1043,6 +1129,7 @@ impl HistoryPage {
     fn can_activate(&self, action: HistoryAction) -> bool {
         let card = |id: u64| self.cards.iter().map(|e| &e.card).find(|c| c.task == id);
         match action {
+            HistoryAction::OpenFile(target) => self.local_file(target).is_some(),
             HistoryAction::LoadText(id) | HistoryAction::CopySelection { row: id, .. } => {
                 self.visible(id) && self.entry(id).is_some_and(|e| e.kind == "text")
             }
@@ -1152,6 +1239,7 @@ fn replace(list: &mut List, snapshot: HistoryList, revision: &mut u64) {
                         && old.entry.chars == entry.chars
                         && old.entry.size == entry.size
                         && old.entry.preview == entry.preview
+                        && old.entry.files == entry.files
                 })
                 .map_or_else(
                     || {

@@ -24,6 +24,8 @@ use crate::{
     tr,
 };
 
+pub mod local;
+
 const MIB: u64 = 1024 * 1024;
 /// The pasteboard reply carries a file as XPC data inside dictionaries and arrays, all
 /// with 32-bit lengths. The outermost one also holds keys, type tags, padding and the
@@ -408,7 +410,7 @@ pub fn received_exists(data_dir: &Path, location: &str) -> bool {
     })
 }
 
-fn received_path(data_dir: &Path, location: &str) -> io::Result<(PathBuf, PathBuf)> {
+pub(crate) fn received_path(data_dir: &Path, location: &str) -> io::Result<(PathBuf, PathBuf)> {
     let invalid = || io::Error::new(ErrorKind::InvalidInput, "invalid received location");
     let (title, name) = location.split_once('/').ok_or_else(invalid)?;
     let plain_title = !title.is_empty()

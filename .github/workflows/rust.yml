@@ -2,7 +2,8 @@ name: Rust CI
 
 on:
   pull_request:
-    branches: [main]
+    # Stacked PRs target the preceding feature branch until it lands on main.
+    branches: [main, 'codex/pr-*']
     paths:
       - 'copiago-rs/**'
       # Changes to this workflow must run it, or they reach main unverified.

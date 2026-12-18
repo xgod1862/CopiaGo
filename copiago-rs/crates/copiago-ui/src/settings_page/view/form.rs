@@ -4,7 +4,7 @@
 use copiago_core::settings::FILE_ASK_MB_CHOICES;
 
 use super::{super::SyncDirection, *};
-use crate::{components::ButtonStyle, composition::rgb};
+use crate::components::ButtonStyle;
 
 const ROW_HEIGHT: f32 = 48.0;
 const TEXT_X: f32 = PAD + 16.0;
@@ -28,6 +28,7 @@ enum Row {
 #[derive(Clone, Copy)]
 enum ChoiceRow {
     Language,
+    Theme,
     Content(SyncDirection),
     FileSize,
 }
@@ -90,6 +91,7 @@ const FORM: [(&str, &[Row]); 5] = [
                 "同步、断开和出错时提醒",
             ),
             Row::Switch(SettingSwitch::UpdateCheck, "启动时检查新版本", ""),
+            Row::Choices(ChoiceRow::Theme, "主题", ""),
             Row::Choices(ChoiceRow::Language, "语言", ""),
         ],
     ),
@@ -122,7 +124,7 @@ impl Builder<'_> {
             ButtonStyle::Neutral,
             '\u{E72B}',
             16.0,
-            &THEME,
+            self.scene.theme(),
         )?;
         self.add_button(
             back,
@@ -138,7 +140,7 @@ impl Builder<'_> {
             Rect::new(PAD + 44.0, 18.0, 135.0, 32.0),
             Font::Bold,
             20.0,
-            THEME.ink,
+            self.scene.theme().ink,
         )?;
         let status = self.state.connection_status();
         let pill = StatusPill::new(
@@ -151,7 +153,7 @@ impl Builder<'_> {
                 || pill_label(language, status).into_owned(),
                 |(_, text)| text,
             ),
-            &THEME,
+            self.scene.theme(),
         )?;
         self.target(false).Children()?.InsertAtTop(pill.visual())?;
         self.body.pill = Some(pill);
@@ -177,7 +179,7 @@ impl Builder<'_> {
                 Rect::new(PAD + 6.0, y, INNER - 12.0, 18.0),
                 Font::Semibold,
                 12.0,
-                THEME.muted,
+                self.scene.theme().muted,
             )?;
             y += 24.0;
             let top = y;
@@ -255,7 +257,7 @@ impl Builder<'_> {
             self.target(true),
             Rect::new(PAD + 16.0 + indent, y, INNER - 32.0 - indent, 1.0),
             0.0,
-            rgb(226, 231, 236),
+            self.scene.theme().divider,
         )
     }
 
@@ -277,7 +279,11 @@ impl Builder<'_> {
                 font: Font::Regular,
                 size: TITLE_SIZE,
                 max_width: width,
-                color: if enabled { THEME.ink } else { THEME.muted },
+                color: if enabled {
+                    self.scene.theme().ink
+                } else {
+                    self.scene.theme().muted
+                },
             },
             2,
         )?;
@@ -290,7 +296,7 @@ impl Builder<'_> {
                     font: Font::Regular,
                     size: NOTE_SIZE,
                     max_width: width,
-                    color: THEME.muted,
+                    color: self.scene.theme().muted,
                 },
                 2,
             )?)
@@ -337,16 +343,22 @@ impl Builder<'_> {
             self.target(true),
             Rect::new(PAD, y, INNER, height),
             16.0,
-            THEME.card,
+            self.scene.theme().card,
         )?;
-        background(scene, self.target(true), phone, 10.0, THEME.tint)?;
+        background(
+            scene,
+            self.target(true),
+            phone,
+            10.0,
+            self.scene.theme().tint,
+        )?;
         icon(
             scene,
             self.target(true),
             phone,
             '\u{E8EA}',
             18.0,
-            THEME.accent,
+            self.scene.theme().accent,
         )?;
         for (i, line) in title_lines.iter().enumerate() {
             label(
@@ -356,7 +368,7 @@ impl Builder<'_> {
                 Rect::new(text_x, y + 12.0 + i as f32 * 21.0, text_width, 21.0),
                 Font::Semibold,
                 13.5,
-                THEME.ink,
+                self.scene.theme().ink,
             )?;
         }
         for (i, line) in summary_lines.iter().enumerate() {
@@ -367,7 +379,7 @@ impl Builder<'_> {
                 Rect::new(text_x, summary_y + i as f32 * 18.0, text_width, 18.0),
                 Font::Regular,
                 12.0,
-                THEME.muted,
+                self.scene.theme().muted,
             )?;
         }
         if retry {
@@ -377,7 +389,7 @@ impl Builder<'_> {
                 Rect::new(PAD + 12.0, actions_y + 5.0, INNER - 24.0, 32.0),
                 ButtonStyle::Tinted,
                 &action,
-                &THEME,
+                self.scene.theme(),
             )?;
             self.add_button(
                 retry,
@@ -414,7 +426,7 @@ impl Builder<'_> {
             self.scene,
             Rect::new(row.x + 4.0, y + 4.0, row.width - 8.0, height - 8.0),
             12.0,
-            transparent(THEME.card_hover),
+            transparent(self.scene.theme().card_hover),
         )?;
         self.target(true)
             .Children()?
@@ -425,7 +437,7 @@ impl Builder<'_> {
             row,
             checked,
             enabled,
-            &THEME,
+            self.scene.theme(),
         )?;
         self.target(true).Children()?.InsertAtTop(toggle.visual())?;
         self.body.controls.push(Control {
@@ -500,7 +512,7 @@ impl Builder<'_> {
                 &choice,
                 selected,
                 single,
-                &THEME,
+                self.scene.theme(),
             )?;
             right = button.bounds().x - if single { 4.0 } else { 6.0 };
             let name = format!("{group} · {title} · {choice}");
@@ -549,7 +561,7 @@ impl Builder<'_> {
                 self.scene,
                 Rect::new(PAD + 4.0, top + 4.0, INNER - 8.0, height - 8.0),
                 12.0,
-                transparent(THEME.card_hover),
+                transparent(self.scene.theme().card_hover),
             )?;
             self.target(true)
                 .Children()?
@@ -596,9 +608,9 @@ impl Builder<'_> {
     fn radio(&self, bounds: Rect, selected: bool) -> Result<()> {
         let target = self.target(true);
         let ring = if selected {
-            THEME.accent
+            self.scene.theme().accent
         } else {
-            THEME.switch_off
+            self.scene.theme().switch_off
         };
         background(self.scene, target, bounds, bounds.width / 2.0, ring)?;
         let inset = if selected { 2.0 } else { 1.5 };
@@ -608,10 +620,16 @@ impl Builder<'_> {
             bounds.width - 2.0 * inset,
             bounds.height - 2.0 * inset,
         );
-        background(self.scene, target, inner, inner.width / 2.0, THEME.white)?;
+        background(
+            self.scene,
+            target,
+            inner,
+            inner.width / 2.0,
+            self.scene.theme().surface,
+        )?;
         if selected {
             let dot = Rect::new(bounds.x + 5.0, bounds.y + 5.0, 8.0, 8.0);
-            background(self.scene, target, dot, 4.0, THEME.accent)?;
+            background(self.scene, target, dot, 4.0, self.scene.theme().accent)?;
         }
         Ok(())
     }
@@ -637,7 +655,11 @@ impl Builder<'_> {
                         Font::Regular
                     },
                     12.,
-                    if line == 0 { THEME.ink } else { THEME.muted },
+                    if line == 0 {
+                        self.scene.theme().ink
+                    } else {
+                        self.scene.theme().muted
+                    },
                 )?;
             }
             let primary = SettingsAction::confirm_qr_shortcut();
@@ -673,7 +695,7 @@ impl Builder<'_> {
                     },
                     style,
                     &text,
-                    &THEME,
+                    self.scene.theme(),
                 )?;
                 self.add_button(button, text.into_owned(), action, true, ControlRole::Button)?;
             }
@@ -702,9 +724,15 @@ impl Builder<'_> {
             Rect::new(x, y - 4.0, button.x - x - 8.0, 28.0),
             Font::Regular,
             12.,
-            THEME.accent,
+            self.scene.theme().accent,
         )?;
-        let added = Button::text(scene, button, ButtonStyle::Tinted, &caption, &THEME)?;
+        let added = Button::text(
+            scene,
+            button,
+            ButtonStyle::Tinted,
+            &caption,
+            self.scene.theme(),
+        )?;
         self.add_button(
             added,
             tr!(language, "重新添加快捷指令").into_owned(),
@@ -737,7 +765,7 @@ impl Builder<'_> {
             ),
             ButtonStyle::Neutral,
             &caption,
-            &THEME,
+            self.scene.theme(),
         )?;
         self.add_button(
             button,
@@ -772,7 +800,7 @@ impl Builder<'_> {
             ),
             &caption,
             confirming,
-            &THEME,
+            self.scene.theme(),
         )?;
         let name = if confirming {
             caption.into_owned()
@@ -797,7 +825,7 @@ impl Builder<'_> {
             Rect::new(PAD + 4.0, bottom - 50.0, INNER - 8.0, 26.0),
             Font::Regular,
             12.0,
-            THEME.muted,
+            self.scene.theme().muted,
         )
     }
 }
@@ -806,6 +834,20 @@ impl ChoiceRow {
     fn options(self, state: &SettingsState) -> Vec<(SettingsAction, String, bool)> {
         let settings = state.settings();
         match self {
+            Self::Theme => [
+                (ThemePreference::System, "跟随系统"),
+                (ThemePreference::Light, "浅色"),
+                (ThemePreference::Dark, "深色"),
+            ]
+            .into_iter()
+            .map(|(theme, name)| {
+                (
+                    SettingsAction::ChooseTheme(theme),
+                    name.to_owned(),
+                    settings.theme == theme,
+                )
+            })
+            .collect(),
             Self::Language => [
                 (LanguagePreference::System, "跟随系统"),
                 (LanguagePreference::ZhCn, "简体中文"),

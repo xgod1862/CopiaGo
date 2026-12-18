@@ -44,3 +44,33 @@ fn reads_installed_python_settings() {
         "installed settings.json changed during verification"
     );
 }
+
+#[test]
+fn theme_defaults_to_system_and_round_trips_without_changing_legacy_data() {
+    let dir = TestDir::new();
+    let path = dir.path().join(FILE_NAME);
+    for input in [
+        r#"{"push":true}"#,
+        r#"{"theme":false}"#,
+        r#"{"theme":"future"}"#,
+    ] {
+        fs::write(&path, input).unwrap();
+        assert_eq!(
+            Settings::read(dir.path()).unwrap().theme,
+            ThemePreference::System
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    }
+    fs::write(&path, r#"{"push":true,"extra":[123]}"#).unwrap();
+    for theme in [
+        ThemePreference::Dark,
+        ThemePreference::Light,
+        ThemePreference::System,
+    ] {
+        let updated = Settings::update(dir.path(), SettingsChange::Theme(theme)).unwrap();
+        assert_eq!(updated.theme, theme);
+        assert!(updated.push);
+        assert_eq!(Settings::read(dir.path()).unwrap(), updated);
+        assert_eq!(read_document(&path).unwrap()["extra"].get(), "[123]");
+    }
+}

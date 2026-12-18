@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     animation::{Animator, Tween},
-    components::{Button, ButtonStyle, Interaction, LIGHT_THEME, Rect, Status, xy},
+    components::{Button, ButtonStyle, Interaction, Rect, Status, xy},
     composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
     history::{HistoryAction, HistoryPage, HistoryTarget},
     page_transition::{crossfade, slide_indicator},
@@ -62,6 +62,7 @@ pub(super) struct Chrome {
     status: Status,
     device: FadeLabel,
     segments: Vec<(Filter, Rect)>,
+    filter_hover: RoundedRectangle,
     indicator: ContainerVisual,
     marker: RoundedRectangle,
     filter: Filter,
@@ -104,7 +105,7 @@ impl Chrome {
 
         // Connection: a colored dot and the device name in a soft pill.
         let status = page.status().connection;
-        let colors = status.colors(&LIGHT_THEME);
+        let colors = status.colors(scene.theme());
         let label = status_label(page, language);
         let pill = shape(
             scene,
@@ -142,7 +143,7 @@ impl Chrome {
             ButtonStyle::Neutral,
             '\u{E713}',
             8.0,
-            &LIGHT_THEME,
+            scene.theme(),
         )?;
         root.Children()?.InsertAtTop(gear.visual())?;
         let gear = ChromeButton {
@@ -171,7 +172,7 @@ impl Chrome {
             &track,
             Rect::new(0.0, 0.0, total, SEGMENT_HEIGHT),
             9.0,
-            LIGHT_THEME.control,
+            scene.theme().control,
         )?;
         let mut x = 2.0;
         let mut segments = Vec::new();
@@ -186,6 +187,8 @@ impl Chrome {
             x += width;
             let _ = source;
         }
+        let filter_hover = shape(scene, &track, selected, 7.0, scene.theme().control_hover)?;
+        filter_hover.visual.SetIsVisible(false)?;
         let indicator = group(
             scene,
             &track,
@@ -196,7 +199,7 @@ impl Chrome {
             &indicator,
             Rect::new(0.0, 0.0, selected.width, selected.height),
             7.0,
-            LIGHT_THEME.white,
+            scene.theme().selected,
         )?;
         // Allow the animated geometry to grow past its initial segment.
         marker
@@ -209,7 +212,7 @@ impl Chrome {
                 Font::Regular,
                 12.5,
                 rect.width,
-                LIGHT_THEME.ink,
+                scene.theme().ink,
             )?;
             surface.visual.SetOffset(xy(
                 (rect.x - filters_left + (rect.width - surface.size.X) / 2.0).round(),
@@ -231,7 +234,7 @@ impl Chrome {
             &root,
             Rect::new(0.0, top, WIDTH, 1.0),
             0.0,
-            LIGHT_THEME.control_hover,
+            scene.theme().control_hover,
         )?;
         let caption = tr!(language, "发送文件").into_owned();
         let send_width = measure.width(&caption, Font::Semibold, 14.0)?.ceil() + 40.0;
@@ -240,7 +243,7 @@ impl Chrome {
             Rect::new(WIDTH - PAD - send_width, top + 12.0, send_width, 36.0),
             ButtonStyle::Primary,
             &caption,
-            &LIGHT_THEME,
+            scene.theme(),
         )?;
         root.Children()?.InsertAtTop(send.visual())?;
         let hint = FadeLabel::new(
@@ -251,7 +254,7 @@ impl Chrome {
             WIDTH - 3.0 * PAD - send_width,
             (Font::Regular, 12.0),
             "",
-            LIGHT_THEME.muted,
+            scene.theme().muted,
         )?;
         let mut chrome = Self {
             language,
@@ -261,6 +264,7 @@ impl Chrome {
             status,
             device,
             segments,
+            filter_hover,
             indicator,
             marker,
             filter,
@@ -302,7 +306,7 @@ impl Chrome {
         let status = page.status();
 
         // Connection pill.
-        let colors = status.connection.colors(&LIGHT_THEME);
+        let colors = status.connection.colors(scene.theme());
         let label = status_label(page, language);
         if status.connection != self.status {
             self.status = status.connection;
@@ -434,7 +438,7 @@ impl Chrome {
                 ),
                 ButtonStyle::Primary,
                 &caption,
-                &LIGHT_THEME,
+                scene.theme(),
             )?;
             self.root.Children()?.Remove(self.send.button.visual())?;
             self.root.Children()?.InsertAtTop(button.visual())?;
@@ -447,7 +451,7 @@ impl Chrome {
             self.hint.set_max_width(scene, WIDTH - 3.0 * PAD - width)?;
         }
         self.hint
-            .set(scene, animator, &hint, LIGHT_THEME.muted, !sending)?;
+            .set(scene, animator, &hint, scene.theme().muted, !sending)?;
         self.send.button.set_enabled(animator, enabled)?;
         Ok(())
     }
@@ -474,7 +478,7 @@ impl Chrome {
                     ButtonStyle::Neutral,
                     '\u{E74D}',
                     8.0,
-                    &LIGHT_THEME,
+                    scene.theme(),
                 )?,
                 tr!(self.language, "清空").into_owned(),
                 Some(TIP_CLEAR),
@@ -489,7 +493,7 @@ impl Chrome {
                         Rect::new(right - width, 14.0, width, 28.0),
                         ButtonStyle::Danger,
                         &caption,
-                        &LIGHT_THEME,
+                        scene.theme(),
                     )?,
                     caption,
                     None,
@@ -519,7 +523,7 @@ impl Chrome {
     ) -> Result<()> {
         let next = scene.compositor().CreateContainerVisual()?;
         next.SetSize(Vector2::new(WIDTH, BANNER))?;
-        let colors = Status::Disconnected.colors(&LIGHT_THEME);
+        let colors = Status::Disconnected.colors(scene.theme());
         shape(
             scene,
             &next,
@@ -545,7 +549,7 @@ impl Chrome {
                 Rect::new(WIDTH - PAD - 6.0 - width, 7.0, width, BANNER - 16.0),
                 ButtonStyle::Neutral,
                 &caption,
-                &LIGHT_THEME,
+                scene.theme(),
             )?;
             next.Children()?.InsertAtTop(button.visual())?;
             text_width -= width + 8.0;
@@ -634,6 +638,17 @@ impl Chrome {
         hovered: Option<HistoryTarget>,
         pressed: Option<HistoryTarget>,
     ) -> Result<()> {
+        let highlight = self.segments.iter().find(|(filter, _)| {
+            *filter != self.filter && hovered == Some(HistoryTarget::Filter(*filter))
+        });
+        self.filter_hover.visual.SetIsVisible(highlight.is_some())?;
+        if let Some((_, rect)) = highlight {
+            self.filter_hover
+                .visual
+                .SetOffset(xy(rect.x - self.filters_left, 2.0))?;
+            self.filter_hover.geometry.SetSize(rect.size())?;
+            self.filter_hover.visual.SetSize(rect.size())?;
+        }
         for button in self.buttons() {
             let interaction = if pressed == Some(button.target) {
                 Interaction::Pressed

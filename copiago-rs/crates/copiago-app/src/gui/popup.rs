@@ -1,5 +1,7 @@
 //! Present the live history, settings and pairing pages on the Win32 UI thread.
 
+mod theme;
+
 use std::{
     cell::OnceCell,
     time::{Duration, Instant},
@@ -87,6 +89,7 @@ pub(super) struct Popup<'a> {
     screen: Screen,
     viewport: Option<Rect>,
     policy: MotionPolicy,
+    appearance: theme::Appearance,
     pressed: Option<Target>,
     point: Option<Vector2>,
     hover_pending: bool,
@@ -110,6 +113,7 @@ impl<'a> Popup<'a> {
             screen: Screen::History,
             viewport: None,
             policy: MotionPolicy::system(),
+            appearance: theme::Appearance::default(),
             pressed: None,
             point: None,
             hover_pending: false,
@@ -165,6 +169,7 @@ impl<'a> Popup<'a> {
             return Ok(());
         }
         self.hide();
+        self.appearance.invalidate();
         self.screen = screen;
         self.policy = MotionPolicy::system();
         self.clear_pointer();
@@ -198,6 +203,7 @@ impl<'a> Popup<'a> {
                 Ok((layout.bounds(), layout))
             },
             |scene, layout| {
+                scene.set_dark(self.appearance.dark(models.settings.settings().theme))?;
                 self.viewport = layout.viewport();
                 self.height = layout.bounds().height;
                 self.view = Some(PageView::new(
@@ -254,16 +260,30 @@ impl<'a> Popup<'a> {
         let host = self.host.as_ref().unwrap();
         let scene = host.scene().unwrap();
         let view = self.view.as_mut().unwrap();
-        if self.viewport != layout.viewport() && !view.can_refresh(&layout) {
+        let recolor = scene.set_dark(self.appearance.dark(models.settings.settings().theme))?;
+        if recolor || (self.viewport != layout.viewport() && !view.can_refresh(&layout)) {
             let scroll = view.scroll_offset();
             let mut next = PageView::new(scene, self.screen, &layout, &models, self.policy, now)?;
-            next.restore_scroll(scroll, now)?;
-            crossfade(
-                &next.animator,
-                scene.content(),
-                view.visual(),
-                next.visual(),
-            )?;
+            if recolor
+                && let (Body::History(next), Body::History(previous)) = (&mut next.body, &view.body)
+            {
+                next.restore_after_theme_change(previous, now)?;
+            } else {
+                next.restore_scroll(scroll, now)?;
+            }
+            if recolor {
+                // Swap the entire retained tree in the same batch as the background.
+                // Crossfading would briefly put light labels on a light background.
+                attach(scene, &next)?;
+                scene.content().Children()?.Remove(view.visual())?;
+            } else {
+                crossfade(
+                    &next.animator,
+                    scene.content(),
+                    view.visual(),
+                    next.visual(),
+                )?;
+            }
             *view = next;
             self.viewport = layout.viewport();
         } else {
@@ -397,6 +417,7 @@ impl<'a> Popup<'a> {
         let mut rebuilt = false;
         if host.handle_message(&message, |scene| {
             rebuilt = true;
+            scene.set_dark(self.appearance.dark(models.settings.settings().theme))?;
             let layout = Layout::new(self.screen, &models, self.available_height)?;
             let scroll = view.as_ref().map_or(0.0, PageView::scroll_offset);
             let mut next = PageView::new(scene, self.screen, &layout, &models, self.policy, now)?;
@@ -456,6 +477,7 @@ impl<'a> Popup<'a> {
         }
         match message.message {
             POPUP_SETTINGS_CHANGED => {
+                self.appearance.invalidate();
                 self.refresh_work_area()?;
                 self.policy = MotionPolicy::system();
                 self.render(models, now)?;

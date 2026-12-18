@@ -6,6 +6,9 @@
 正在重连	Reconnecting
 等待 iPhone 连接	Waiting for iPhone to connect
 昨天 {time}	Yesterday {time}
+主题	Theme
+浅色	Light
+深色	Dark
 语言	Language
 跟随系统	System
 iPhone → 电脑	iPhone → PC
@@ -93,6 +96,7 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 无法保存历史设置	Could not save history settings.
 无法保存通知设置	Could not save notification settings.
 无法保存更新设置	Could not save update settings.
+无法保存主题设置	Could not save the theme preference.
 无法保存语言设置	Could not save the language preference.
 iPhone 未连接，无法发送	Connect your iPhone before sending items.
 无法读取这条历史	Could not read this history item.

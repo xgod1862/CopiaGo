@@ -164,9 +164,9 @@ impl Builder<'_> {
                 line,
                 (Font::Regular, 12.0),
                 if *warning {
-                    THEME.disconnected.text
+                    self.scene.theme().disconnected.text
                 } else {
-                    THEME.muted
+                    self.scene.theme().muted
                 },
             )?;
             self.body.live_lines.push(label);
@@ -179,7 +179,7 @@ impl Builder<'_> {
                 Rect::new(PAD + 2.0, y, INNER - 4.0, 18.0),
                 activity,
                 (Font::Regular, 12.0),
-                THEME.muted,
+                self.scene.theme().muted,
             )?;
             self.body.live_activity = Some(label);
             self.add_progress(y + 22.0, scrolled)?;

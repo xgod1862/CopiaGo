@@ -323,12 +323,12 @@ impl ListItem {
         children.InsertAtTop(&background.visual)?;
 
         let (glyph, tile_fill, tile_ink) = layout.kind.tile(theme);
-        // On the tinted selected card the tinted tile would vanish; lift it to white.
+        // On the tinted selected card the tinted tile would vanish; use the panel surface.
         let tile_fill = if layout.has_media() {
             // A neutral backdrop frames pictures, including ones close to the card colour.
             theme.control_hover
         } else if selected && tile_fill == theme.tint {
-            theme.white
+            theme.surface
         } else {
             tile_fill
         };

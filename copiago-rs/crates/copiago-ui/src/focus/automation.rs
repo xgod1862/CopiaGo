@@ -133,6 +133,12 @@ impl PopupInteraction {
         lock(&self.tree).focus_id()
     }
 
+    pub(crate) fn focus_bounds(&self) -> Option<crate::components::Rect> {
+        let tree = lock(&self.tree);
+        let target = tree.native_target().filter(|id| *id != ROOT)?;
+        tree.bounds(target)
+    }
+
     pub(crate) fn request_focus(&self, id: Option<FocusId>) -> bool {
         lock(&self.tree).requested_focus(id)
     }

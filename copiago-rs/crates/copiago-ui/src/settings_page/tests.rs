@@ -179,6 +179,10 @@ fn writes_each_json_setting_using_the_python_schema() {
             SettingsChange::FileAskMb(0),
         ),
         (
+            SettingsAction::ChooseTheme(ThemePreference::Dark),
+            SettingsChange::Theme(ThemePreference::Dark),
+        ),
+        (
             SettingsAction::ChooseLanguage(LanguagePreference::ZhCn),
             SettingsChange::Language(LanguagePreference::ZhCn),
         ),
@@ -193,6 +197,7 @@ fn writes_each_json_setting_using_the_python_schema() {
         state.settings(),
         &Settings {
             language: LanguagePreference::ZhCn,
+            theme: ThemePreference::Dark,
             history: true,
             pc_history: true,
             file_shortcut: false,
@@ -303,4 +308,84 @@ fn choosing_a_file_mode_goes_through_the_shortcut_setup() {
     assert_eq!(state.file_mode_action(true), None);
     assert!(state.activate(manual, now).is_some());
     assert!(!state.settings().file_shortcut);
+}
+
+#[test]
+fn failed_theme_write_keeps_previous_appearance_and_reports_error() {
+    let fixture = Fixture::new();
+    let blocked = fixture.path().join("blocked");
+    fs::write(&blocked, "").unwrap();
+    let mut state = SettingsState::load(blocked, "test");
+    assert_eq!(
+        state.activate(
+            SettingsAction::ChooseTheme(ThemePreference::Dark),
+            Instant::now()
+        ),
+        None
+    );
+    assert_eq!(state.settings().theme, ThemePreference::System);
+    assert_eq!(
+        state.notice().unwrap().render(Language::En),
+        "Could not save the theme preference."
+    );
+}
+
+#[test]
+fn appearance_choices_and_guide_render_in_both_palettes() -> windows::core::Result<()> {
+    use crate::{
+        animation::{Animator, MotionPolicy},
+        composition::{CompositionThread, PopupScene},
+    };
+    let fixture = Fixture::new();
+    let _thread = CompositionThread::new()?;
+    let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;
+    let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
+    let now = Instant::now();
+    let mut state = SettingsState::load(fixture.path(), "test");
+    state.activate(SettingsAction::ShowFileShortcut, now);
+    for (language, theme, caption) in [
+        (LanguagePreference::En, ThemePreference::Dark, "Dark"),
+        (LanguagePreference::ZhCn, ThemePreference::Light, "浅色"),
+    ] {
+        state.activate(SettingsAction::ChooseLanguage(language), now);
+        let action = SettingsAction::ChooseTheme(theme);
+        assert!(state.activate(action, now).is_some());
+        assert_eq!(state.activate(action, now), None);
+        scene.set_dark(theme == ThemePreference::Dark)?;
+        let mut view = SettingsView::new(&scene, &animator, &state, SettingsScreen::Settings, now)?;
+        assert!(
+            view.controls(now)
+                .any(|c| c.action == SettingsAction::confirm_qr_shortcut())
+        );
+        view.reveal(&animator, action, now)?;
+        let choices: Vec<_> = view
+            .controls(now)
+            .filter(|c| matches!(c.action, SettingsAction::ChooseTheme(_)))
+            .collect();
+        assert_eq!(choices.len(), 3);
+        for c in choices {
+            assert_eq!(
+                c.role,
+                ControlRole::Choice {
+                    selected: c.action == action
+                }
+            );
+            assert!(c.enabled);
+            if c.action == action {
+                assert!(c.label.ends_with(caption));
+            }
+            let rect = c.bounds.unwrap();
+            assert_eq!(
+                view.hit_test(
+                    windows_numerics::Vector2::new(rect.x + 4., rect.y + 4.),
+                    now
+                ),
+                Some(c.action)
+            );
+        }
+        let guide =
+            SettingsView::new(&scene, &animator, &state, SettingsScreen::PairingGuide, now)?;
+        assert!(guide.controls(now).any(|c| c.enabled && c.bounds.is_some()));
+    }
+    Ok(())
 }

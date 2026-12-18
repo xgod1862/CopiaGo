@@ -264,6 +264,10 @@ impl Host<'_> {
     }
 
     fn setting_changed(&mut self, change: SettingsChange, now: Instant) {
+        if matches!(change, SettingsChange::Theme(_)) {
+            // The normal redraw applies appearance changes without touching clipboard sync.
+            return;
+        }
         self.clipboard_sync.update_settings(
             self.settings.settings().clone(),
             self.clipboard.sequence_number(),

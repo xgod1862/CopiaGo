@@ -9,7 +9,7 @@ use copiago_core::{
 use windows::{
     UI::{
         Color,
-        Composition::{ContainerVisual, InsetClip},
+        Composition::{ContainerVisual, InsetClip, ShapeVisual},
     },
     core::{Interface, Result, h},
 };
@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     animation::{Animator, Tween},
-    components::{Button, ButtonStyle, LIGHT_THEME, Rect, holder, xy},
+    components::{Button, ButtonStyle, Rect, Theme, holder, xy},
     composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
     history::{
         FileHint, HistoryAction, HistoryOffer, HistoryPage, HistoryRowId, HistoryTarget, SendMark,
@@ -60,8 +60,27 @@ pub(super) struct ItemButton {
 /// A clickable text, such as "Show all". Bounds are relative to the item's root.
 pub(super) struct Link {
     pub(super) rect: Rect,
+    pub(super) underline: ShapeVisual,
     pub(super) target: HistoryTarget,
     pub(super) label: String,
+}
+
+fn underline(
+    scene: &PopupScene,
+    parent: &ContainerVisual,
+    x: f32,
+    y: f32,
+    width: f32,
+) -> Result<ShapeVisual> {
+    let line = shape(
+        scene,
+        parent,
+        Rect::new(x, y, width, 1.0),
+        0.5,
+        scene.theme().accent,
+    )?;
+    line.visual.SetIsVisible(false)?;
+    Ok(line.visual)
 }
 
 pub(super) struct Image {
@@ -201,7 +220,7 @@ fn time(ctx: &Context<'_>, at: chrono::NaiveDateTime) -> Result<ItemVisual> {
         Font::Regular,
         11.5,
         INNER,
-        LIGHT_THEME.muted,
+        ctx.scene.theme().muted,
     )?;
     surface.visual.SetOffset(crate::components::xy(
         ((WIDTH - surface.size.X) / 2.0).round(),
@@ -212,14 +231,14 @@ fn time(ctx: &Context<'_>, at: chrono::NaiveDateTime) -> Result<ItemVisual> {
     Ok(item)
 }
 
-fn tone_colors(tone: Tone) -> (char, Color, Color) {
+fn tone_colors(theme: &Theme, tone: Tone) -> (char, Color, Color) {
     match tone {
-        Tone::Info => ('\u{E946}', LIGHT_THEME.control, LIGHT_THEME.muted),
-        Tone::Success => ('\u{E73E}', LIGHT_THEME.tint, LIGHT_THEME.accent),
+        Tone::Info => ('\u{E946}', theme.control, theme.muted),
+        Tone::Success => ('\u{E73E}', theme.tint, theme.accent),
         Tone::Warning => (
             '\u{E7BA}',
-            LIGHT_THEME.disconnected.background,
-            LIGHT_THEME.disconnected.text,
+            theme.disconnected.background,
+            theme.disconnected.text,
         ),
     }
 }
@@ -232,7 +251,7 @@ fn tip(
     tone: Tone,
     action: Option<stream::TipAction>,
 ) -> Result<ItemVisual> {
-    let (icon, fill, ink) = tone_colors(tone);
+    let (icon, fill, ink) = tone_colors(ctx.scene.theme(), tone);
     let action_text = action.map(|action| action.label().render(ctx.language).into_owned());
     let action_width = match &action_text {
         Some(caption) => ctx.measure.width(caption, Font::Semibold, 12.0)?.ceil() + 12.0,
@@ -247,7 +266,7 @@ fn tip(
             font: Font::Regular,
             size: 12.0,
             max_width: max_text,
-            color: LIGHT_THEME.soft_ink,
+            color: ctx.scene.theme().soft_ink,
         },
         6,
     )?;
@@ -285,10 +304,17 @@ fn tip(
             action_width,
             &caption,
             (Font::Semibold, 12.0),
-            LIGHT_THEME.accent,
+            ctx.scene.theme().accent,
         )?;
         item.links.push(Link {
             rect: Rect::new(left - 4.0, 2.0, link.size.X + 8.0, pill_height),
+            underline: underline(
+                ctx.scene,
+                &item.root,
+                left,
+                2.0 + (pill_height + 17.0) / 2.0,
+                link.size.X,
+            )?,
             target: HistoryTarget::Tip(id),
             label: caption,
         });
@@ -316,15 +342,15 @@ fn device_glyph(ctx: &Context<'_>, parent: &ContainerVisual, source: Source, y: 
         Vector2::new(x, y),
         icon,
         13.0,
-        LIGHT_THEME.muted,
+        ctx.scene.theme().muted,
     )?;
     Ok(())
 }
 
-fn bubble_fill(source: Source) -> Color {
+fn bubble_fill(theme: &Theme, source: Source) -> Color {
     match source {
-        Source::Phone => LIGHT_THEME.card,
-        Source::Pc => LIGHT_THEME.tint,
+        Source::Phone => theme.card,
+        Source::Pc => theme.tint,
     }
 }
 
@@ -381,17 +407,17 @@ fn phone_file_metadata_shows_units_and_uses_the_exact_size() {
     }
 }
 
-fn mark_text(mark: SendMark) -> (&'static str, Color) {
+fn mark_text(theme: &Theme, mark: SendMark) -> (&'static str, Color) {
     match mark {
-        SendMark::Sending => ("正在发送到 iPhone…", LIGHT_THEME.muted),
-        SendMark::Sent => ("已发送到 iPhone", LIGHT_THEME.accent),
-        SendMark::ShortcutRequested => ("已请求自动保存", LIGHT_THEME.muted),
-        SendMark::Saved => ("已保存到 iPhone", LIGHT_THEME.accent),
-        SendMark::PartiallySaved => ("部分已保存，请核对后重试", LIGHT_THEME.disconnected.text),
-        SendMark::SaveFailed => ("已发送，iPhone 保存失败", LIGHT_THEME.danger),
-        SendMark::SaveUnconfirmed => ("已发送，保存未确认", LIGHT_THEME.disconnected.text),
-        SendMark::DeliveryUnconfirmed => ("发送结果未确认", LIGHT_THEME.disconnected.text),
-        SendMark::Failed => ("发送到 iPhone 失败", LIGHT_THEME.danger),
+        SendMark::Sending => ("正在发送到 iPhone…", theme.muted),
+        SendMark::Sent => ("已发送到 iPhone", theme.accent),
+        SendMark::ShortcutRequested => ("已请求自动保存", theme.muted),
+        SendMark::Saved => ("已保存到 iPhone", theme.accent),
+        SendMark::PartiallySaved => ("部分已保存，请核对后重试", theme.disconnected.text),
+        SendMark::SaveFailed => ("已发送，iPhone 保存失败", theme.danger),
+        SendMark::SaveUnconfirmed => ("已发送，保存未确认", theme.disconnected.text),
+        SendMark::DeliveryUnconfirmed => ("发送结果未确认", theme.disconnected.text),
+        SendMark::Failed => ("发送到 iPhone 失败", theme.danger),
     }
 }
 
@@ -426,9 +452,9 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                     size: TEXT_SIZE,
                     max_width: inner,
                     color: if *link {
-                        LIGHT_THEME.link_ink
+                        ctx.scene.theme().link_ink
                     } else {
-                        LIGHT_THEME.ink
+                        ctx.scene.theme().ink
                     },
                 },
                 fold.visible_lines.map_or(128, |n| n as u8),
@@ -476,10 +502,11 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                         inner,
                         &caption,
                         (Font::Semibold, 12.0),
-                        LIGHT_THEME.accent,
+                        ctx.scene.theme().accent,
                     )?;
                     width = width.max(left + link.size.X + BUBBLE_PAD);
                     item.links.push(Link {
+                        underline: underline(ctx.scene, &links, left, 17.0, link.size.X)?,
                         rect: Rect::new(left - 6.0, height - 8.0, link.size.X + 12.0, 24.0),
                         target,
                         label: caption,
@@ -500,7 +527,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
             let tile_width = 200.0;
             let tile_height = (tile_width / aspect).clamp(90.0, 220.0).round();
             let tile = Rect::new(6.0, 6.0, tile_width, tile_height);
-            shape(ctx.scene, &content, tile, 8.0, LIGHT_THEME.card_hover)?;
+            shape(ctx.scene, &content, tile, 8.0, ctx.scene.theme().card_hover)?;
             let holder = group(ctx.scene, &content, tile)?;
             let caption = format!("{} · {}", ctx.tr("图片"), human_size(entry.size));
             label(
@@ -511,7 +538,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                 tile_width,
                 &caption,
                 (Font::Regular, 11.5),
-                LIGHT_THEME.muted,
+                ctx.scene.theme().muted,
             )?;
             item.image = Some(Image {
                 tile,
@@ -542,7 +569,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                 Font::Bold,
                 8.5,
                 32.0,
-                LIGHT_THEME.white,
+                ctx.scene.theme().white,
             )?;
             badge.visual.SetOffset(crate::components::xy(
                 (26.0 - badge.size.X / 2.0).round(),
@@ -558,7 +585,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                 text_width,
                 name,
                 (Font::Semibold, 12.5),
-                LIGHT_THEME.ink,
+                ctx.scene.theme().ink,
             )?;
             label(
                 ctx.scene,
@@ -568,7 +595,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                 text_width,
                 meta,
                 (Font::Regular, 11.5),
-                LIGHT_THEME.muted,
+                ctx.scene.theme().muted,
             )?;
             item.name = name.clone();
             (width, 52.0)
@@ -576,7 +603,13 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
     };
     let x = bubble_x(source, bubble_width);
     let rect = Rect::new(x, 0.0, bubble_width, bubble_height);
-    let bubble_shape = shape(ctx.scene, &item.root, rect, 14.0, bubble_fill(source))?;
+    let bubble_shape = shape(
+        ctx.scene,
+        &item.root,
+        rect,
+        14.0,
+        bubble_fill(ctx.scene.theme(), source),
+    )?;
     content.SetOffset(crate::components::xy(x, 0.0))?;
     content.SetSize(Vector2::new(bubble_width, bubble_height))?;
     item.root.Children()?.InsertAtTop(&content)?;
@@ -631,7 +664,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
             style,
             if copied { '\u{E73E}' } else { icon },
             8.0,
-            &LIGHT_THEME,
+            ctx.scene.theme(),
         )?;
         let label = ctx.tr(TOOLTIPS[tooltip]);
         item.add_button(
@@ -651,9 +684,11 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
     let mut below = None;
     // One status line under the bubble: copy feedback or the send result.
     let status = if ctx.page.is_copied(id) {
-        Some(("已复制", LIGHT_THEME.accent))
+        Some(("已复制", ctx.scene.theme().accent))
     } else {
-        ctx.page.send_mark_for(id).map(mark_text)
+        ctx.page
+            .send_mark_for(id)
+            .map(|mark| mark_text(ctx.scene.theme(), mark))
     };
     if let Some((source_text, color)) = status {
         let value = ctx.tr(source_text);
@@ -693,7 +728,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         &item.root,
         Rect::new(edge, 4.0, 3.0, bubble_height - 8.0),
         1.5,
-        LIGHT_THEME.accent,
+        ctx.scene.theme().accent,
     )?;
     item.bubble = Some(BubbleParts {
         shape: bubble_shape,
@@ -857,9 +892,9 @@ fn hint_block(ctx: &Context<'_>, item: &mut ItemVisual, hint: FileHint, top: f32
     let height = if qr { 136.0 } else { 104.0 };
     let block = group(ctx.scene, &item.root, Rect::new(x, top, width, height))?;
     let fill = if hint == FileHint::BundleSent {
-        LIGHT_THEME.file_tint
+        ctx.scene.theme().file_tint
     } else {
-        LIGHT_THEME.tint
+        ctx.scene.theme().tint
     };
     shape(
         ctx.scene,
@@ -890,9 +925,9 @@ fn hint_block(ctx: &Context<'_>, item: &mut ItemVisual, hint: FileHint, top: f32
                 size: 12.0,
                 max_width: text_width,
                 color: if i == 0 {
-                    LIGHT_THEME.ink
+                    ctx.scene.theme().ink
                 } else {
-                    LIGHT_THEME.muted
+                    ctx.scene.theme().muted
                 },
             },
             1,
@@ -925,7 +960,7 @@ fn hint_block(ctx: &Context<'_>, item: &mut ItemVisual, hint: FileHint, top: f32
             Rect::new(x + right, top + button_y, button_width, 28.0),
             style,
             &caption,
-            &LIGHT_THEME,
+            ctx.scene.theme(),
         )?;
         right -= 8.0;
         item.add_button(
@@ -999,7 +1034,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
         &content,
         Rect::new(0.0, 0.0, width, height),
         14.0,
-        LIGHT_THEME.file_tint,
+        ctx.scene.theme().file_tint,
     )?;
     device_glyph(ctx, &item.root, Source::Phone, 14.0)?;
     let (extension, color) = file_badge(&offer.name);
@@ -1016,7 +1051,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
         Font::Bold,
         8.5,
         32.0,
-        LIGHT_THEME.white,
+        ctx.scene.theme().white,
     )?;
     badge.visual.SetOffset(crate::components::xy(
         (28.0 - badge.size.X / 2.0).round(),
@@ -1031,7 +1066,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
         width - 64.0,
         &offer.name,
         (Font::Semibold, 12.5),
-        LIGHT_THEME.ink,
+        ctx.scene.theme().ink,
     )?;
     label(
         ctx.scene,
@@ -1041,7 +1076,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
         width - 64.0,
         &offer.metadata,
         (Font::Regular, 11.5),
-        LIGHT_THEME.muted,
+        ctx.scene.theme().muted,
     )?;
     let bottom = height - 38.0;
     if offer.busy {
@@ -1053,14 +1088,14 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
             width - 24.0,
             (Font::Regular, 12.0),
             &reason,
-            LIGHT_THEME.soft_ink,
+            ctx.scene.theme().soft_ink,
         )?;
         let bar = Bar::new(
             ctx.scene,
             &content,
             Rect::new(12.0, bottom + 12.0, width - 80.0, 4.0),
-            LIGHT_THEME.control_hover,
-            LIGHT_THEME.accent,
+            ctx.scene.theme().control_hover,
+            ctx.scene.theme().accent,
         )?;
         let percent = FadeLabel::new(
             ctx.scene,
@@ -1070,7 +1105,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
             56.0,
             (Font::Semibold, 12.0),
             &offer.percent.map_or(String::new(), |p| format!("{p}%")),
-            LIGHT_THEME.ink,
+            ctx.scene.theme().ink,
         )?;
         let mut progress = OfferProgress {
             bar,
@@ -1086,7 +1121,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
                 font: Font::Regular,
                 size: 12.0,
                 max_width: width - 24.0,
-                color: LIGHT_THEME.soft_ink,
+                color: ctx.scene.theme().soft_ink,
             },
             2,
         )?;
@@ -1107,7 +1142,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
                 Rect::new(x + right, bottom + 2.0, button_width, 28.0),
                 style,
                 &caption,
-                &LIGHT_THEME,
+                ctx.scene.theme(),
             )?;
             right -= 8.0;
             let root = item.root.clone();
@@ -1143,14 +1178,14 @@ fn update_offer_progress(
         ctx.scene,
         ctx.animator,
         &offer.reason.render(ctx.language),
-        LIGHT_THEME.soft_ink,
+        ctx.scene.theme().soft_ink,
         false,
     )?;
     progress.percent.set(
         ctx.scene,
         ctx.animator,
         &offer.percent.map_or(String::new(), |p| format!("{p}%")),
-        LIGHT_THEME.ink,
+        ctx.scene.theme().ink,
         false,
     )
 }
@@ -1169,16 +1204,7 @@ fn file_badge(name: &str) -> (String, Color) {
         .map(|(_, ext)| ext.to_ascii_uppercase())
         .filter(|ext| !ext.is_empty() && ext.len() <= 4 && ext.is_ascii())
         .unwrap_or_else(|| "FILE".into());
-    let rgb = crate::composition::rgb;
-    let color = match extension.as_str() {
-        "PDF" => rgb(196, 64, 48),
-        "JPG" | "JPEG" | "PNG" | "HEIC" | "GIF" | "WEBP" => rgb(52, 116, 196),
-        "MP4" | "MOV" | "M4A" | "MP3" | "WAV" => rgb(124, 84, 184),
-        "DOC" | "DOCX" => rgb(43, 87, 154),
-        "XLS" | "XLSX" | "CSV" => rgb(30, 120, 72),
-        "ZIP" | "RAR" | "7Z" => rgb(150, 110, 40),
-        _ => LIGHT_THEME.soft_ink,
-    };
+    let color = Theme::file_badge_color(&extension);
     (extension, color)
 }
 
@@ -1226,7 +1252,7 @@ pub(super) fn disabled_source(ctx: &Context<'_>, source: Source) -> Result<ItemV
         &item.root,
         Rect::new(x, 0.0, width, 110.0),
         14.0,
-        LIGHT_THEME.card,
+        ctx.scene.theme().card,
     )?;
     let title = ctx.tr(title);
     let center = |surface: &crate::composition::TextSurface, y: f32| {
@@ -1241,7 +1267,7 @@ pub(super) fn disabled_source(ctx: &Context<'_>, source: Source) -> Result<ItemV
         Font::Semibold,
         13.0,
         width - 24.0,
-        LIGHT_THEME.ink,
+        ctx.scene.theme().ink,
     )?;
     center(&heading, 12.0)?;
     item.root.Children()?.InsertAtTop(&heading.visual)?;
@@ -1251,7 +1277,7 @@ pub(super) fn disabled_source(ctx: &Context<'_>, source: Source) -> Result<ItemV
             font: Font::Regular,
             size: 11.5,
             max_width: width - 32.0,
-            color: LIGHT_THEME.muted,
+            color: ctx.scene.theme().muted,
         },
         2,
     )?;
@@ -1269,7 +1295,7 @@ pub(super) fn disabled_source(ctx: &Context<'_>, source: Source) -> Result<ItemV
         ),
         ButtonStyle::Tinted,
         &caption,
-        &LIGHT_THEME,
+        ctx.scene.theme(),
     )?;
     let root = item.root.clone();
     item.add_button(

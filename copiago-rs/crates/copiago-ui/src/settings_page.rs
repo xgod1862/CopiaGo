@@ -11,7 +11,10 @@ use copiago_core::{
     DeviceInfo,
     ddi::{DdiStage, Progress},
     i18n::{Language, LanguagePreference, Message, message},
-    settings::{FILE_ASK_MB_CHOICES, PULL_TYPES, PUSH_TYPES, Settings, SettingsChange, SyncKind},
+    settings::{
+        FILE_ASK_MB_CHOICES, PULL_TYPES, PUSH_TYPES, Settings, SettingsChange, SyncKind,
+        ThemePreference,
+    },
 };
 
 use crate::components::Status;
@@ -71,6 +74,7 @@ pub enum SettingsAction {
     FileMode(bool),
     Toggle(SettingSwitch),
     ChooseLanguage(LanguagePreference),
+    ChooseTheme(ThemePreference),
     ToggleType(SyncDirection, SyncKind),
     ChooseFileAskMb(u8),
     RequestPair,
@@ -682,6 +686,13 @@ impl SettingsState {
                 };
                 return self.save(change);
             }
+            SettingsAction::ChooseTheme(value) => {
+                // Keep the selected theme in the tab order across a palette rebuild.
+                if value == self.settings.theme {
+                    return None;
+                }
+                return self.save(SettingsChange::Theme(value));
+            }
             SettingsAction::ChooseLanguage(value) => {
                 return self.save(SettingsChange::Language(value));
             }
@@ -795,6 +806,7 @@ impl SettingsState {
             }
             Err(_) => {
                 self.notice = Some(Message::new(match change {
+                    SettingsChange::Theme(_) => "无法保存主题设置",
                     SettingsChange::Language(_) => "无法保存语言设置",
                     SettingsChange::History(_) | SettingsChange::PcHistory(_) => "无法保存历史设置",
                     SettingsChange::Notifications(_) => "无法保存通知设置",

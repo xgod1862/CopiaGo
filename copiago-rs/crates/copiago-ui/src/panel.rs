@@ -23,8 +23,7 @@ use windows_numerics::Vector2;
 use crate::{
     animation::{Animator, MotionPolicy, Tween},
     components::{
-        Interaction, LIGHT_THEME, OffsetTransition, Rect, ScrollLayout, ScrollView, Tooltip,
-        holder, xy,
+        Interaction, OffsetTransition, Rect, ScrollLayout, ScrollView, Tooltip, holder, xy,
     },
     composition::{MAX_THUMBNAIL_SIDE, PopupBounds, PopupScene, TextMeasurer},
     history::{HistoryAction, HistoryPage, HistoryRowId, HistoryTarget},
@@ -168,7 +167,7 @@ impl PanelView {
         let scroll = ScrollView::new(
             scene,
             ScrollLayout::new(layout.viewport(), 1.0)?,
-            &LIGHT_THEME,
+            scene.theme(),
         )?;
         root.Children()?.InsertAtTop(scroll.visual())?;
         let chrome = Chrome::new(scene, &animator, &measure, &root, page, layout, now)?;
@@ -181,7 +180,7 @@ impl PanelView {
             scene,
             Rect::new(0.0, 0.0, WIDTH, layout.height),
             &labels,
-            &LIGHT_THEME,
+            scene.theme(),
         )?;
         root.Children()?.InsertAtTop(tooltip.visual())?;
         let mut view = Self {
@@ -593,6 +592,7 @@ impl PanelView {
         pressed: Option<HistoryTarget>,
         now: Instant,
     ) -> Result<()> {
+        let previous_hover = self.hovered;
         self.hovered = hovered;
         if pressed.is_some() {
             self.focused_action = None;
@@ -606,6 +606,11 @@ impl PanelView {
         let viewport = self.layout.viewport();
         for slot in &mut self.slots {
             let y = slot.bounds_at(now).y;
+            for link in &slot.item.links {
+                if previous_hover == Some(link.target) || hovered == Some(link.target) {
+                    link.underline.SetIsVisible(hovered == Some(link.target))?;
+                }
+            }
             for button in &mut slot.item.buttons {
                 let interaction = interaction(button.target, hovered, pressed);
                 button.button.set_interaction(&self.animator, interaction)?;
@@ -641,6 +646,14 @@ impl PanelView {
 
     pub fn scroll_offset(&self) -> f32 {
         self.scroll.target_offset()
+    }
+
+    /// Theme swaps replace retained visuals but keep keyboard actions and batch following.
+    pub fn restore_after_theme_change(&mut self, previous: &Self, now: Instant) -> Result<()> {
+        self.focused_action = previous.focused_action;
+        self.following = previous.following;
+        self.restore_scroll(previous.scroll_offset(), now)?;
+        self.show_actions(self.selected)
     }
 
     /// Restores a saved offset. Pass `f32::MAX` to show the newest item.

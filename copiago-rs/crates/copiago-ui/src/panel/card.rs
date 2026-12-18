@@ -11,7 +11,7 @@ use windows_numerics::Vector2;
 use super::widgets::{Align, Bar, FadeLabel, glyph, group, label, pulse, shape};
 use crate::{
     animation::{Animator, Tween},
-    components::{Button, ButtonStyle, Interaction, LIGHT_THEME, Rect, xy},
+    components::{Button, ButtonStyle, Interaction, Rect, Theme, xy},
     composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
     history::{HistoryAction, HistoryTarget},
     stream::batch::{Card, CardAction, RowState, Slot},
@@ -138,7 +138,7 @@ impl CardVisual {
             &root,
             Rect::new(0.0, 0.0, WIDTH, shape.height()),
             14.0,
-            LIGHT_THEME.tint,
+            scene.theme().tint,
         )?;
         let action = match shape.action {
             Some(action) => Some(action_button(scene, measure, &root, action, language)?),
@@ -152,7 +152,7 @@ impl CardVisual {
             header_width(action.as_ref()),
             (Font::Semibold, 13.0),
             &card.header().render(language),
-            LIGHT_THEME.ink,
+            scene.theme().ink,
         )?;
         let mut y = HEADER;
         let note = match &card.note {
@@ -271,7 +271,7 @@ impl CardVisual {
             scene,
             animator,
             &card.header().render(language),
-            LIGHT_THEME.ink,
+            scene.theme().ink,
             // The batch index and the pinned progress must change together.
             !card.per_item || card.finished,
         )?;
@@ -280,7 +280,7 @@ impl CardVisual {
                 scene,
                 animator,
                 &note.render(language),
-                LIGHT_THEME.muted,
+                scene.theme().muted,
                 true,
             )?;
         }
@@ -289,7 +289,7 @@ impl CardVisual {
                 scene,
                 animator,
                 &summary.render(language),
-                LIGHT_THEME.muted,
+                scene.theme().muted,
                 true,
             )?;
         }
@@ -365,7 +365,7 @@ fn action_button(
         Rect::new(WIDTH - PAD - width + 6.0, 8.0, width, 26.0),
         ButtonStyle::Neutral,
         &caption,
-        &LIGHT_THEME,
+        scene.theme(),
     )?;
     root.Children()?.InsertAtTop(button.visual())?;
     Ok(button)
@@ -405,7 +405,7 @@ fn wrapped_note(
             font: Font::Regular,
             size: 12.0,
             max_width: WIDTH - 2.0 * PAD,
-            color: LIGHT_THEME.muted,
+            color: scene.theme().muted,
         },
         6,
     )
@@ -417,16 +417,16 @@ fn shape_line(scene: &PopupScene, parent: &ContainerVisual, y: f32) -> Result<()
         parent,
         Rect::new(PAD, y, WIDTH - 2.0 * PAD, 1.0),
         0.0,
-        LIGHT_THEME.tint_hover,
+        scene.theme().tint_hover,
     )?;
     Ok(())
 }
 
-fn detail_color(state: RowState) -> Color {
+fn detail_color(scene: &PopupScene, state: RowState) -> Color {
     match state {
-        RowState::Failed | RowState::Rejected => LIGHT_THEME.danger,
-        RowState::Unconfirmed => LIGHT_THEME.disconnected.text,
-        _ => LIGHT_THEME.muted,
+        RowState::Failed | RowState::Rejected => scene.theme().danger,
+        RowState::Unconfirmed => scene.theme().disconnected.text,
+        _ => scene.theme().muted,
     }
 }
 
@@ -437,15 +437,7 @@ fn badge(name: &str) -> (String, Color) {
         .map(|(_, ext)| ext.to_ascii_uppercase())
         .filter(|ext| !ext.is_empty() && ext.len() <= 4)
         .unwrap_or_else(|| "FILE".into());
-    let color = match extension.as_str() {
-        "PDF" => crate::composition::rgb(196, 64, 48),
-        "JPG" | "JPEG" | "PNG" | "HEIC" | "GIF" | "WEBP" => crate::composition::rgb(52, 116, 196),
-        "MP4" | "MOV" | "M4A" | "MP3" | "WAV" => crate::composition::rgb(124, 84, 184),
-        "DOC" | "DOCX" => crate::composition::rgb(43, 87, 154),
-        "XLS" | "XLSX" | "CSV" => crate::composition::rgb(30, 120, 72),
-        "ZIP" | "RAR" | "7Z" => crate::composition::rgb(150, 110, 40),
-        _ => LIGHT_THEME.soft_ink,
-    };
+    let color = Theme::file_badge_color(&extension);
     (extension, color)
 }
 
@@ -486,7 +478,7 @@ impl RowVisual {
             text_width,
             &row.name,
             (Font::Semibold, 12.5),
-            LIGHT_THEME.ink,
+            scene.theme().ink,
         )?;
         let detail = FadeLabel::new(
             scene,
@@ -496,14 +488,14 @@ impl RowVisual {
             text_width,
             (Font::Regular, 11.5),
             &card.detail(row).render(language),
-            detail_color(row.state),
+            detail_color(scene, row.state),
         )?;
         let bar = Bar::new(
             scene,
             parent,
             Rect::new(text_x, top + ROW - 6.0, text_width, 3.0),
-            LIGHT_THEME.tint_hover,
-            LIGHT_THEME.accent,
+            scene.theme().tint_hover,
+            scene.theme().accent,
         )?;
         bar.visual.SetOpacity(0.0)?;
         let slot = group(
@@ -544,7 +536,7 @@ impl RowVisual {
             scene,
             animator,
             &card.detail(row).render(language),
-            detail_color(row.state),
+            detail_color(scene, row.state),
             !ticking,
         )?;
         self.paint_slot(scene, animator, card, index, row, language, true)?;
@@ -599,7 +591,7 @@ impl RowVisual {
                     scene,
                     animator,
                     &format!("{percent}%"),
-                    LIGHT_THEME.ink,
+                    scene.theme().ink,
                     false,
                 )?;
             }
@@ -608,9 +600,6 @@ impl RowVisual {
                     .row_action(index)
                     .is_some_and(|action| card.action_enabled(action));
                 button.set_enabled(animator, enabled)?;
-                button
-                    .visual()
-                    .SetOpacity(if enabled { 1.0 } else { 0.38 })?;
             }
             return Ok(());
         }
@@ -632,7 +621,7 @@ impl RowVisual {
                     SLOT,
                     (Font::Regular, 12.0),
                     &text.render(language),
-                    LIGHT_THEME.muted,
+                    scene.theme().muted,
                 )?;
             }
             Slot::Saved => {
@@ -644,7 +633,7 @@ impl RowVisual {
                     SLOT,
                     (Font::Semibold, 12.0),
                     &copiago_core::i18n::tr!(language, "已保存"),
-                    LIGHT_THEME.accent,
+                    scene.theme().accent,
                 )?;
                 glyph(
                     scene,
@@ -652,7 +641,7 @@ impl RowVisual {
                     Vector2::new(right - label.width() - 10.0, middle + 8.0),
                     '\u{E73E}',
                     12.0,
-                    LIGHT_THEME.accent,
+                    scene.theme().accent,
                 )?;
             }
             Slot::Percent(percent) => {
@@ -664,7 +653,7 @@ impl RowVisual {
                     SLOT,
                     (Font::Semibold, 12.0),
                     &format!("{percent}%"),
-                    LIGHT_THEME.ink,
+                    scene.theme().ink,
                 )?);
             }
             Slot::Busy(text) => {
@@ -679,7 +668,7 @@ impl RowVisual {
                     SLOT,
                     (Font::Regular, 12.0),
                     &text.render(language),
-                    LIGHT_THEME.muted,
+                    scene.theme().muted,
                 )?;
                 glyph(
                     scene,
@@ -687,7 +676,7 @@ impl RowVisual {
                     Vector2::new(right - label.width() - 10.0, middle + 8.0),
                     '\u{E823}',
                     12.0,
-                    LIGHT_THEME.muted,
+                    scene.theme().muted,
                 )?;
                 pulse(animator, &busy)?;
             }
@@ -707,13 +696,10 @@ impl RowVisual {
                     Rect::new(right - width, (height - 26.0) / 2.0, width, 26.0),
                     ButtonStyle::Neutral,
                     &caption,
-                    &LIGHT_THEME,
+                    scene.theme(),
                 )?
                 .with_enabled(enabled)?;
                 if card.row_action(index).is_some() {
-                    button
-                        .visual()
-                        .SetOpacity(if enabled { 1.0 } else { 0.38 })?;
                     next.Children()?.InsertAtTop(button.visual())?;
                     self.button = Some(button);
                 }
@@ -805,7 +791,8 @@ fn label_centered(
     y: f32,
     value: &str,
 ) -> Result<()> {
-    let surface = crate::components::text(scene, value, Font::Bold, 8.5, ICON, LIGHT_THEME.white)?;
+    let surface =
+        crate::components::text(scene, value, Font::Bold, 8.5, ICON, scene.theme().white)?;
     surface.visual.SetOffset(xy(
         (x - surface.size.X / 2.0).round(),
         (y - surface.size.Y / 2.0).round(),

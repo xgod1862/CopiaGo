@@ -12,7 +12,7 @@ pub use input::{Button, ButtonStyle, Interaction, Toggle};
 pub use item::{ItemAction, ItemActions, ItemContent, ItemKind, ItemLayout, ListItem, Removal};
 pub use scroll::{ItemHit, ScrollLayout, ScrollView};
 pub use status::{ProgressBar, ProgressState, StatusPill, Toast};
-pub use theme::{LIGHT_THEME, Status, StatusColors, Theme};
+pub use theme::{DARK_THEME, LIGHT_THEME, Status, StatusColors, Theme};
 pub use tooltip::Tooltip;
 
 use std::time::Instant;

@@ -40,7 +40,7 @@ impl Tooltip {
         let compositor = scene.compositor();
         let mut tips = Vec::with_capacity(labels.len());
         for label in labels {
-            let label = text(scene, label, Font::Regular, 12.0, 240.0, theme.white)?;
+            let label = text(scene, label, Font::Regular, 12.0, 240.0, theme.surface)?;
             let width = (label.size.X + PAD_X * 2.0).ceil();
             let tip = holder(scene, Rect::new(0.0, 0.0, width, HEIGHT))?;
             let background = rounded_rectangle(

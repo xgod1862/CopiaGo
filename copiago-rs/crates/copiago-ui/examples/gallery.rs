@@ -1,4 +1,4 @@
-//! CopiaGo components with synthetic data.
+//! CopiaGo components with synthetic data. Use --dark for the dark theme.
 //! Click the status button to cycle connection and progress states. Scroll
 //! the rows, insert/delete an item, and click the copy or feedback button.
 //! --probe plays the interactions automatically without activating the window.
@@ -21,7 +21,7 @@ mod gallery {
         animation::{Animator, MotionPolicy},
         components::{
             Button, ButtonStyle, Interaction, ItemAction, ItemActions, ItemContent, ItemHit,
-            ItemKind, ItemLayout, LIGHT_THEME, ListItem, ProgressBar, ProgressState, Rect, Removal,
+            ItemKind, ItemLayout, ListItem, ProgressBar, ProgressState, Rect, Removal,
             ScrollLayout, ScrollView, Status, StatusPill, Toast, Toggle,
         },
         composition::{
@@ -104,7 +104,7 @@ mod gallery {
 
     impl Gallery {
         fn build(scene: &PopupScene, policy: MotionPolicy) -> Result<Self> {
-            let theme = &LIGHT_THEME;
+            let theme = scene.theme();
             let animator = Animator::new(scene.compositor(), policy)?;
             label(
                 scene,
@@ -556,7 +556,7 @@ mod gallery {
                 emphasized_detail: false,
                 copied: false,
             },
-            &LIGHT_THEME,
+            scene.theme(),
         )
     }
 
@@ -575,7 +575,7 @@ mod gallery {
                 font,
                 size,
                 max_width: width,
-                color: LIGHT_THEME.ink,
+                color: scene.theme().ink,
             },
         )?;
         label.visual.SetOffset(Vector3::new(x, y, 0.0))?;
@@ -585,6 +585,7 @@ mod gallery {
     struct Options {
         position: POINT,
         probe: bool,
+        dark: bool,
         reduced: bool,
     }
 
@@ -593,18 +594,20 @@ mod gallery {
             let mut options = Self {
                 position: POINT { x: 72, y: 72 },
                 probe: false,
+                dark: false,
                 reduced: false,
             };
             let invalid = || {
                 Error::new(
                     E_INVALIDARG,
-                    "Usage: gallery [--position X Y] [--probe] [--reduced-motion]",
+                    "Usage: gallery [--position X Y] [--probe] [--dark] [--reduced-motion]",
                 )
             };
             let mut args = env::args().skip(1);
             while let Some(argument) = args.next() {
                 match argument.as_str() {
                     "--probe" => options.probe = true,
+                    "--dark" => options.dark = true,
                     "--reduced-motion" => options.reduced = true,
                     "--position" => {
                         let mut coord = || {
@@ -648,6 +651,7 @@ mod gallery {
         let foreground = unsafe { GetForegroundWindow() };
         let mut gallery = None;
         popup.show(options.position, CARD, false, |scene| {
+            scene.set_dark(options.dark)?;
             gallery = Some(Gallery::build(scene, options.policy())?);
             Ok(())
         })?;
@@ -676,6 +680,7 @@ mod gallery {
                 _ => {}
             }
             if popup.handle_message(&message, |scene| {
+                scene.set_dark(options.dark)?;
                 gallery = Some(Gallery::build(scene, options.policy())?);
                 Ok(())
             })? {

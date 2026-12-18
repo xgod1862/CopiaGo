@@ -43,10 +43,29 @@ impl SyncKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 /// The effective settings after defaults have been applied to missing or invalid values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub language: LanguagePreference,
+    pub theme: ThemePreference,
     pub history: bool,
     pub pc_history: bool,
     pub file_shortcut: bool,
@@ -76,6 +95,7 @@ impl Default for Settings {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SettingsChange {
     Language(LanguagePreference),
+    Theme(ThemePreference),
     History(bool),
     PcHistory(bool),
     FileShortcut(bool),
@@ -147,6 +167,11 @@ impl Settings {
         let file_shortcut = read_bool(document, "merged_file_shortcut_confirmed", false);
         Self {
             language: LanguagePreference::from_setting(&language),
+            theme: match serde_json::from_str::<String>(raw_setting(document, "theme")).as_deref() {
+                Ok("dark") => ThemePreference::Dark,
+                Ok("light") => ThemePreference::Light,
+                _ => ThemePreference::System,
+            },
             history: read_bool(document, "history", false),
             pc_history: read_bool(document, "pc_history", false),
             // The legacy ZIP-only shortcut cannot accept a download URL. Confirm the merged one separately.
@@ -170,6 +195,7 @@ impl SettingsChange {
     fn into_entry(self) -> io::Result<(&'static str, Box<RawValue>)> {
         let (key, value) = match self {
             Self::Language(value) => ("language", to_raw_value(value.as_str())),
+            Self::Theme(value) => ("theme", to_raw_value(value.as_str())),
             Self::History(value) => ("history", to_raw_value(&value)),
             Self::PcHistory(value) => ("pc_history", to_raw_value(&value)),
             Self::FileShortcut(value) => ("merged_file_shortcut_confirmed", to_raw_value(&value)),

@@ -57,15 +57,15 @@ pub enum ButtonStyle {
 impl ButtonStyle {
     fn colors(self, theme: &Theme) -> ButtonColors {
         let (idle, hover, ink) = match self {
-            Self::Primary => (theme.accent, theme.accent_hover, theme.white),
+            Self::Primary => (theme.accent, theme.accent_hover, theme.on_accent),
             Self::Neutral => (theme.control, theme.control_hover, theme.soft_ink),
             Self::Danger => (theme.control, theme.danger_tint, theme.danger),
             Self::Tinted => (theme.tint, theme.tint_hover, theme.accent),
         };
         let disabled = if self == Self::Primary {
-            with_alpha(idle, 120)
+            theme.disabled_primary
         } else {
-            idle
+            with_alpha(theme.switch_off, 45)
         };
         ButtonColors {
             idle,
@@ -124,17 +124,17 @@ impl Button {
     ) -> Result<Self> {
         let colors = if selected {
             ButtonColors {
-                idle: theme.tint,
+                idle: theme.selected,
                 hover: theme.tint_hover,
                 ink: theme.connected.text,
-                disabled: theme.tint,
+                disabled: theme.selected,
             }
         } else {
             ButtonColors {
-                idle: theme.white,
+                idle: theme.surface,
                 hover: theme.control_hover,
                 ink: theme.muted,
-                disabled: theme.white,
+                disabled: theme.surface,
             }
         };
         let font = if selected {
@@ -160,13 +160,13 @@ impl Button {
         let idle = if confirming {
             theme.danger_tint
         } else {
-            theme.white
+            theme.surface
         };
         let colors = ButtonColors {
             idle,
             hover: theme.danger_tint,
             ink: theme.danger,
-            disabled: idle,
+            disabled: with_alpha(theme.switch_off, 45),
         };
         let surface = text(
             scene,
@@ -240,6 +240,7 @@ impl Button {
         self.enabled = enabled;
         if !enabled {
             self.fill.brush.SetColor(self.colors.disabled)?;
+            self.update_label_opacity()?;
         }
         Ok(self)
     }
@@ -247,6 +248,7 @@ impl Button {
     pub fn set_enabled(&mut self, animator: &Animator, enabled: bool) -> Result<()> {
         if self.enabled != enabled {
             self.enabled = enabled;
+            self.update_label_opacity()?;
             self.policy = None;
             self.set_interaction(animator, Interaction::Idle)?;
         }
@@ -292,7 +294,14 @@ impl Button {
         children.InsertAtTop(&surface.visual)?;
         children.Remove(&self.label)?;
         self.label = surface.visual;
-        Ok(())
+        self.update_label_opacity()
+    }
+
+    fn update_label_opacity(&self) -> Result<()> {
+        // Secondary actions have translucent disabled fills. Keep primary labels
+        // and selected options at full contrast on their opaque backgrounds.
+        let dim = !self.enabled && self.colors.disabled.A < 255;
+        self.label.SetOpacity(if dim { 0.75 } else { 1.0 })
     }
 }
 
@@ -346,7 +355,7 @@ impl Toggle {
             scene.compositor(),
             Vector2::new(20.0, 20.0),
             10.0,
-            theme.white,
+            theme.on_accent,
         )?;
         knob.Children()?.InsertAtTop(&face.visual)?;
         visual.Children()?.InsertAtBottom(&track.visual)?;
@@ -419,4 +428,36 @@ fn track_color(colors: (Color, Color), checked: bool, enabled: bool) -> Color {
 
 fn enabled_hit(bounds: Rect, enabled: bool, point: Vector2) -> bool {
     enabled && bounds.contains(point)
+}
+
+#[test]
+fn hover_and_disabled_states_follow_both_palettes() -> Result<()> {
+    use crate::composition::{CompositionThread, PopupBounds};
+    let _thread = CompositionThread::new()?;
+    let scene = PopupScene::offscreen(PopupBounds::new(480., 700., 24.))?;
+    let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
+    let rect = Rect::new(0., 0., 100., 30.);
+    for dark in [false, true] {
+        scene.set_dark(dark)?;
+        for style in [
+            ButtonStyle::Primary,
+            ButtonStyle::Neutral,
+            ButtonStyle::Danger,
+            ButtonStyle::Tinted,
+        ] {
+            let mut button = Button::text(&scene, rect, style, "Test", scene.theme())?;
+            let idle = button.fill.brush.Color()?;
+            button.set_interaction(&animator, Interaction::Hovered)?;
+            assert_ne!(button.fill.brush.Color()?, idle);
+            button.set_enabled(&animator, false)?;
+            button.set_interaction(&animator, Interaction::Hovered)?;
+            assert_eq!(button.fill.brush.Color()?, button.colors.disabled);
+            assert_ne!(button.fill.brush.Color()?, idle);
+            assert!(!button.hit_test(Vector2::new(5., 5.)));
+            button.set_enabled(&animator, true)?;
+            assert_eq!(button.fill.brush.Color()?, idle);
+            assert_eq!(button.label.Opacity()?, 1.);
+        }
+    }
+    Ok(())
 }

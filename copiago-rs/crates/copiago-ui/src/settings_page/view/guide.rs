@@ -61,7 +61,7 @@ impl Builder<'_> {
             Rect::new(PAD, 18.0, INNER - 90.0, 32.0),
             Font::Bold,
             20.0,
-            THEME.ink,
+            self.scene.theme().ink,
         )?;
         for (position, glyph, source, action) in [
             (
@@ -83,7 +83,7 @@ impl Builder<'_> {
                 ButtonStyle::Neutral,
                 glyph,
                 16.0,
-                &THEME,
+                self.scene.theme(),
             )?;
             self.add_button(
                 button,
@@ -121,7 +121,7 @@ impl Builder<'_> {
             Rect::new(PAD, footer_bottom - 67.0, INNER, 44.0),
             ButtonStyle::Primary,
             &title,
-            &THEME,
+            self.scene.theme(),
         )?;
         self.add_button(primary, title, action, false, ControlRole::Button)?;
         let version = scene.text(
@@ -130,7 +130,7 @@ impl Builder<'_> {
                 font: Font::Regular,
                 size: 12.0,
                 max_width: INNER,
-                color: THEME.muted,
+                color: self.scene.theme().muted,
             },
         )?;
         center(&version, Rect::new(PAD, footer_bottom - 21.0, INNER, 19.0))?;
@@ -186,7 +186,7 @@ impl Builder<'_> {
             self.target(true),
             Rect::new(PAD, start + 2.0, INNER, card_height),
             16.0,
-            THEME.card,
+            self.scene.theme().card,
         )?;
         let mut y = start + 8.0;
         for (index, (titles, font, base_height)) in steps.into_iter().enumerate() {
@@ -198,7 +198,7 @@ impl Builder<'_> {
                     self.target(true),
                     Rect::new(PAD + 6.0, y, INNER - 12.0, height),
                     12.0,
-                    THEME.white,
+                    self.scene.theme().surface,
                 )?;
             }
             self.step_number(index, current, y)?;
@@ -212,9 +212,9 @@ impl Builder<'_> {
                     font,
                     13.5,
                     if index < current {
-                        THEME.muted
+                        self.scene.theme().muted
                     } else {
-                        THEME.ink
+                        self.scene.theme().ink
                     },
                 )?;
             }
@@ -232,7 +232,7 @@ impl Builder<'_> {
                         ),
                         Font::Regular,
                         12.0,
-                        THEME.muted,
+                        self.scene.theme().muted,
                     )?;
                 }
             }
@@ -257,7 +257,7 @@ impl Builder<'_> {
                 Rect::new(PAD + index as f32 * (width + 8.0), y, width, 32.0),
                 ButtonStyle::Neutral,
                 &name,
-                &THEME,
+                self.scene.theme(),
             )?;
             self.add_button(button, name, action, scrolled, ControlRole::Button)?;
         }
@@ -268,8 +268,15 @@ impl Builder<'_> {
         let (scene, target) = (self.scene, self.target(true));
         let bounds = Rect::new(PAD + 18.0, y + 11.0, 24.0, 24.0);
         if index < current {
-            background(scene, target, bounds, 12.0, THEME.accent)?;
-            return icon(scene, target, bounds, '\u{E73E}', 14.0, THEME.white);
+            background(scene, target, bounds, 12.0, self.scene.theme().accent)?;
+            return icon(
+                scene,
+                target,
+                bounds,
+                '\u{E73E}',
+                14.0,
+                self.scene.theme().on_accent,
+            );
         }
         let active = index == current;
         if active {
@@ -278,13 +285,13 @@ impl Builder<'_> {
                 target,
                 Rect::new(bounds.x - 5.0, bounds.y - 5.0, 34.0, 34.0),
                 17.0,
-                THEME.tint,
+                self.scene.theme().tint,
             )?;
         }
         let border = if active {
-            THEME.accent
+            self.scene.theme().accent
         } else {
-            THEME.switch_off
+            self.scene.theme().switch_off
         };
         background(scene, target, bounds, 12.0, border)?;
         let inset = if active { 2.0 } else { 1.5 };
@@ -298,7 +305,11 @@ impl Builder<'_> {
                 24.0 - 2.0 * inset,
             ),
             12.0 - inset,
-            if active { THEME.white } else { THEME.card },
+            if active {
+                self.scene.theme().surface
+            } else {
+                self.scene.theme().card
+            },
         )?;
         let surface = scene.text(
             &(index + 1).to_string(),
@@ -310,7 +321,11 @@ impl Builder<'_> {
                 },
                 size: 12.0,
                 max_width: bounds.width,
-                color: if active { THEME.accent } else { THEME.muted },
+                color: if active {
+                    self.scene.theme().accent
+                } else {
+                    self.scene.theme().muted
+                },
             },
         )?;
         center(&surface, bounds)?;
@@ -340,7 +355,7 @@ impl Builder<'_> {
             Rect::new(PAD, buttons_y, (INNER - 8.0) / 2.0, 32.0),
             ButtonStyle::Neutral,
             &name,
-            &THEME,
+            self.scene.theme(),
         )?;
         self.add_button(
             install,
@@ -369,7 +384,7 @@ impl Builder<'_> {
                 ),
                 ButtonStyle::Neutral,
                 &name,
-                &THEME,
+                self.scene.theme(),
             )?;
             self.add_button(
                 store,
@@ -385,14 +400,20 @@ impl Builder<'_> {
     fn guide_done(&mut self, start: f32) -> Result<f32> {
         let (scene, language) = (self.scene, self.language);
         let check = Rect::new((WIDTH - 72.0) / 2.0, start + 22.0, 72.0, 72.0);
-        background(scene, self.target(true), check, 36.0, THEME.tint)?;
+        background(
+            scene,
+            self.target(true),
+            check,
+            36.0,
+            self.scene.theme().tint,
+        )?;
         icon(
             scene,
             self.target(true),
             check,
             '\u{E73E}',
             34.0,
-            THEME.accent,
+            self.scene.theme().accent,
         )?;
         let title = scene.text(
             &tr!(language, "现在可以拔掉数据线"),
@@ -400,7 +421,7 @@ impl Builder<'_> {
                 font: Font::Bold,
                 size: 16.0,
                 max_width: INNER,
-                color: THEME.ink,
+                color: self.scene.theme().ink,
             },
         )?;
         center(&title, Rect::new(PAD, start + 111.0, INNER, 30.0))?;
@@ -423,7 +444,7 @@ impl Builder<'_> {
                     font: Font::Regular,
                     size: 12.0,
                     max_width: hint_width,
-                    color: THEME.muted,
+                    color: self.scene.theme().muted,
                 },
             )?;
             center(&surface, Rect::new(PAD + 12.0, y, hint_width, 18.0))?;

@@ -2,6 +2,7 @@
 
 mod drawing;
 mod position;
+mod ring;
 mod thread;
 mod window;
 
@@ -10,14 +11,14 @@ pub use thread::CompositionThread;
 pub use window::POPUP_SETTINGS_CHANGED;
 
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use crate::{
     animation::MotionPolicy,
-    components::Rect,
+    components::{DARK_THEME, LIGHT_THEME, Rect, Theme},
     focus::{Card, FocusElement, FocusEvent, FocusId},
 };
 use drawing::Drawing;
@@ -36,7 +37,7 @@ use windows::{
         System::WinRT::Composition::ICompositorDesktopInterop,
         UI::{
             Input::KeyboardAndMouse::VK_ESCAPE,
-            WindowsAndMessaging::{MSG, WM_KEYDOWN},
+            WindowsAndMessaging::{MSG, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN},
         },
     },
     core::{Error, Interface, Result},
@@ -423,6 +424,16 @@ impl<'ui> PopupHost<'ui> {
         if message.hwnd != self.hwnd() || self.visible.is_none() {
             return Ok(None);
         }
+        if let Some(scene) = self.scene() {
+            match message.message {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    scene.pointer_focus.set(true);
+                    self.refresh_focus()?;
+                }
+                WM_KEYDOWN if scene.pointer_focus.replace(false) => self.refresh_focus()?,
+                _ => {}
+            }
+        }
         let event = self.windows.interaction().handle_message(message);
         if matches!(event, Some(FocusEvent::Changed(_))) {
             self.refresh_focus()?;
@@ -446,6 +457,12 @@ impl<'ui> PopupHost<'ui> {
 
     fn refresh_focus(&self) -> Result<()> {
         let interaction = self.windows.interaction();
+        if let Some(scene) = self.scene() {
+            let bounds = interaction
+                .focus_bounds()
+                .filter(|_| !scene.pointer_focus.get());
+            scene.focus_ring.update(bounds, scene.content.Size()?)?;
+        }
         interaction.announce_focus(self.hwnd());
         Ok(())
     }
@@ -466,6 +483,9 @@ pub struct PopupScene {
     motion_root: ContainerVisual,
     content: ContainerVisual,
     background: RoundedRectangle,
+    dark: Cell<bool>,
+    focus_ring: ring::FocusRing,
+    pointer_focus: Cell<bool>,
     dpi: u32,
 }
 
@@ -496,10 +516,11 @@ impl PopupScene {
 
         let content = compositor.CreateContainerVisual()?;
         content.SetSize(size)?;
-        let background = rounded_rectangle(compositor, size, bounds.radius, rgb(255, 255, 255))?;
+        let background = rounded_rectangle(compositor, size, bounds.radius, LIGHT_THEME.surface)?;
         content.Children()?.InsertAtBottom(&background.visual)?;
         content.SetClip(&compositor.CreateInsetClip()?)?;
         motion_root.Children()?.InsertAtTop(&content)?;
+        let focus_ring = ring::FocusRing::new(compositor, &motion_root)?;
 
         Ok(Self {
             compositor: compositor.clone(),
@@ -508,6 +529,9 @@ impl PopupScene {
             motion_root,
             content,
             background,
+            dark: Cell::new(false),
+            focus_ring,
+            pointer_focus: Cell::new(false),
             dpi: placement.dpi,
         })
     }
@@ -524,6 +548,26 @@ impl PopupScene {
         rect.geometry
             .SetCornerRadius(Vector2::new(radius, radius))?;
         Ok(())
+    }
+
+    pub fn theme(&self) -> &'static Theme {
+        if self.dark.get() {
+            &DARK_THEME
+        } else {
+            &LIGHT_THEME
+        }
+    }
+
+    /// Returns true when retained visuals need rebuilding in the new palette.
+    pub fn set_dark(&self, dark: bool) -> Result<bool> {
+        if self.dark.get() == dark {
+            return Ok(false);
+        }
+        let theme = if dark { &DARK_THEME } else { &LIGHT_THEME };
+        self.background.brush.SetColor(theme.surface)?;
+        self.focus_ring.brush.SetColor(theme.accent)?;
+        self.dark.set(dark);
+        Ok(true)
     }
 
     pub fn compositor(&self) -> &Compositor {

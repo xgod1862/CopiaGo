@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use copiago_core::{
     DeviceInfo,
     i18n::{Language, LanguagePreference, tr},
-    settings::SyncKind,
+    settings::{SyncKind, ThemePreference},
 };
 use windows::{
     UI::{
@@ -21,8 +21,8 @@ use super::{
 use crate::{
     animation::{Animator, MotionPolicy, Tween},
     components::{
-        Button, Interaction, LIGHT_THEME as THEME, LiveLabel, ProgressBar, ProgressState, Rect,
-        ScrollLayout, ScrollView, Status, StatusPill, Toggle, center, holder, xy,
+        Button, Interaction, LiveLabel, ProgressBar, ProgressState, Rect, ScrollLayout, ScrollView,
+        Status, StatusPill, Toggle, center, holder, xy,
     },
     composition::{Font, PopupBounds, PopupScene, RoundedRectangle, TextStyle, rounded_rectangle},
 };
@@ -317,7 +317,7 @@ impl SettingsView {
             } else {
                 Interaction::Idle
             };
-            control.set_interaction(animator, interaction)?;
+            control.set_interaction(animator, interaction, self.body.hover_color)?;
         }
         Ok(())
     }
@@ -367,6 +367,7 @@ enum ContentKey {
         forget_enabled: bool,
         startup_available: bool,
         language_choice: LanguagePreference,
+        theme_choice: ThemePreference,
         pull_types: Vec<SyncKind>,
         push_types: Vec<SyncKind>,
         file_ask_mb: u8,
@@ -394,6 +395,7 @@ impl LayoutKey {
                 forget_enabled: state.can_activate(SettingsAction::ForgetDevice),
                 startup_available: state.startup() != StartupState::Unavailable,
                 language_choice: settings.language,
+                theme_choice: settings.theme,
                 pull_types: settings.pull_types.clone(),
                 push_types: settings.push_types.clone(),
                 file_ask_mb: settings.file_ask_mb,
@@ -418,6 +420,7 @@ impl LayoutKey {
 struct Body {
     visual: ContainerVisual,
     scroll: ScrollView,
+    hover_color: Color,
     controls: Vec<Control>,
     height: f32,
     scroll_all: bool,
@@ -457,7 +460,8 @@ impl Body {
         let viewport = geometry.viewport;
         let mut body = Self {
             visual: holder(scene, Rect::new(0.0, 0.0, WIDTH, geometry.height))?,
-            scroll: ScrollView::new(scene, ScrollLayout::new(viewport, 0.0)?, &THEME)?,
+            scroll: ScrollView::new(scene, ScrollLayout::new(viewport, 0.0)?, scene.theme())?,
+            hover_color: scene.theme().card_hover,
             controls: Vec::new(),
             height: geometry.height,
             scroll_all: geometry.scroll_all,
@@ -546,7 +550,7 @@ impl Builder<'_> {
     /// A group background behind rows already drawn, as its own block.
     fn group_card(&mut self, key: String, bounds: Rect) -> Result<()> {
         self.end();
-        let card = shape(self.scene, bounds, 16.0, THEME.card)?;
+        let card = shape(self.scene, bounds, 16.0, self.scene.theme().card)?;
         self.body
             .scroll
             .content()
@@ -588,7 +592,7 @@ impl Builder<'_> {
             self.scene,
             Vector2::new(PAD + 12.0, y),
             INNER - 24.0,
-            &THEME,
+            self.scene.theme(),
         )?;
         self.target(scrolled)
             .Children()?
@@ -665,7 +669,12 @@ impl Control {
         }
     }
 
-    fn set_interaction(&mut self, animator: &Animator, interaction: Interaction) -> Result<()> {
+    fn set_interaction(
+        &mut self,
+        animator: &Animator,
+        interaction: Interaction,
+        hover_color: Color,
+    ) -> Result<()> {
         match &mut self.input {
             Input::Button { button, .. } => button.set_interaction(animator, interaction),
             Input::Toggle {
@@ -677,9 +686,9 @@ impl Control {
                 let active = toggle.enabled() && interaction != Interaction::Idle;
                 if active != *hovered || animator.policy() != *policy {
                     let color = if active {
-                        THEME.card_hover
+                        hover_color
                     } else {
-                        transparent(THEME.card_hover)
+                        transparent(hover_color)
                     };
                     let timing = Tween::new(if active { 120 } else { 180 });
                     animator.animate_color(&hover.brush, color, timing)?;
@@ -698,9 +707,9 @@ impl Control {
                 let active = !*selected && interaction != Interaction::Idle;
                 if active != *hovered {
                     let color = if active {
-                        THEME.card_hover
+                        hover_color
                     } else {
-                        transparent(THEME.card_hover)
+                        transparent(hover_color)
                     };
                     let timing = Tween::new(if active { 120 } else { 180 });
                     animator.animate_color(&hover.brush, color, timing)?;

@@ -328,3 +328,34 @@ fn pc_file_uses_the_same_hover_actions_as_text() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn recoloring_history_preserves_scroll_and_access_to_focused_actions() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let page = sample();
+    let layout = PanelLayout::new(&page, 440.);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let now = Instant::now();
+    let build = || PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now);
+    let mut original = build()?;
+    let target = HistoryTarget::Action(HistoryAction::Copy(pc(8)));
+    original.reveal_control(target, now)?;
+    let rect = bounds(&original, now, target);
+    let point = Vector2::new(rect.x + 5., rect.y + 5.);
+    assert_eq!(original.hit(point, now), Some(target));
+    scene.set_dark(true)?;
+    let mut dark = build()?;
+    dark.restore_after_theme_change(&original, now)?;
+    assert_eq!(dark.scroll_offset(), original.scroll_offset());
+    assert_eq!(dark.hit(point, now), Some(target));
+    let bubble = dark
+        .slots
+        .iter()
+        .find_map(|s| s.item.bubble.as_ref())
+        .unwrap();
+    assert_eq!(
+        bubble.selection.brush.Color()?,
+        crate::components::DARK_THEME.accent
+    );
+    Ok(())
+}

@@ -46,11 +46,18 @@ impl Builder<'_> {
             &parent,
             Rect::new(PAD, y, INNER, height),
             16.0,
-            THEME.card,
+            self.scene.theme().card,
         )?;
         let badge = Rect::new(PAD + 12.0, y + 14.0, 36.0, 36.0);
-        background(scene, &parent, badge, 10.0, THEME.tint)?;
-        icon(scene, &parent, badge, '\u{E896}', 18.0, THEME.accent)?;
+        background(scene, &parent, badge, 10.0, self.scene.theme().tint)?;
+        icon(
+            scene,
+            &parent,
+            badge,
+            '\u{E896}',
+            18.0,
+            self.scene.theme().accent,
+        )?;
         label(
             scene,
             &parent,
@@ -58,7 +65,7 @@ impl Builder<'_> {
             Rect::new(text_x, y + 12.0, text_width, 21.0),
             Font::Semibold,
             13.5,
-            THEME.ink,
+            self.scene.theme().ink,
         )?;
         if downloading {
             self.body.update_detail = Some(LiveLabel::new(
@@ -67,10 +74,14 @@ impl Builder<'_> {
                 Rect::new(text_x, detail_y, text_width, 18.0),
                 &detail,
                 (Font::Regular, 12.0),
-                THEME.muted,
+                self.scene.theme().muted,
             )?);
-            let mut bar =
-                ProgressBar::new(scene, Vector2::new(text_x, progress_y), text_width, &THEME)?;
+            let mut bar = ProgressBar::new(
+                scene,
+                Vector2::new(text_x, progress_y),
+                text_width,
+                self.scene.theme(),
+            )?;
             let progress = update
                 .progress()
                 .map_or(ProgressState::Indeterminate, ProgressState::Determinate);
@@ -79,9 +90,9 @@ impl Builder<'_> {
             self.body.update_progress = Some(bar);
         } else {
             let color = if matches!(update.stage, UpdateStage::Failed(_)) {
-                THEME.danger
+                self.scene.theme().danger
             } else {
-                THEME.muted
+                self.scene.theme().muted
             };
             for (index, line) in lines.iter().enumerate() {
                 label(
@@ -106,7 +117,7 @@ impl Builder<'_> {
                 width,
                 BUTTON_HEIGHT,
             );
-            let button = Button::text(scene, bounds, style, &text, &THEME)?;
+            let button = Button::text(scene, bounds, style, &text, self.scene.theme())?;
             self.add_button(button, text, action, true, ControlRole::Button)?;
         }
         Ok(y + height)

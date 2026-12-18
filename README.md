@@ -6,7 +6,9 @@ Copy on your iPhone and paste directly into Windows apps. Pair once over USB, th
 
 **[Download the Windows x64 installer or portable ZIP](https://github.com/xgod1862/CopiaGo/releases/latest)**
 
-In 1.4.1, both devices share a clipboard timeline. Hover over text, an image or a file to copy or delete it. You can also send items from your PC to your iPhone. Select **Send files** to transfer files even with history turned off. If your iPhone is already paired, CopiaGo reconnects after an upgrade without a cable.
+**1.4.2** fixes a sync issue with text copied from Safari and Shortcuts. Filter clipboard history by source and content type, copy part of a text entry, preview an image, or locate a file in File Explorer. CopiaGo can follow the Windows theme or use your choice of light or dark mode.
+
+Select **Send files** to transfer files to your iPhone even with history turned off. If your iPhone is already paired, CopiaGo reconnects after an upgrade without a cable.
 
 | Clipboard history | Sync settings | First-time pairing |
 | --- | --- | --- |

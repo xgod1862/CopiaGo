@@ -7,6 +7,7 @@ mod network;
 mod open_file;
 mod popup;
 mod report;
+mod reveal_file;
 mod status;
 mod sync;
 mod updater;
@@ -145,6 +146,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         offer: FileUi::default(),
         pushes: PushTracker::default(),
         sender: file_send::FileSender::new(window.waker()),
+        reveal_file: reveal_file::RevealFile::new(window.waker()),
         last_alert: None,
         copy_hide_at: None,
         activate: launch.activate,
@@ -188,6 +190,7 @@ struct Host<'a> {
     offer: FileUi,
     pushes: PushTracker,
     sender: file_send::FileSender,
+    reveal_file: reveal_file::RevealFile,
     driver_install: Option<DriverInstall>,
     history_notice: Option<(Message, StatusTone)>,
     last_alert: Option<Message>,
@@ -425,7 +428,7 @@ impl Host<'_> {
     fn deadline(&self) -> Option<Instant> {
         [
             self.popup.deadline(),
-            self.preparation_pending()
+            (self.preparation_pending() || self.reveal_file.pending())
                 .then(|| Instant::now() + std::time::Duration::from_millis(250)),
             self.settings.confirmation_deadline(),
             self.history_page.clear_deadline(),
@@ -452,6 +455,10 @@ impl Host<'_> {
             | self.history_page.expire_confirmation(now)
             | (self.popup.visible() && self.history_page.banner_changed(now))
             | self.connection_tick(now);
+        if let Some(notice) = self.reveal_file.poll() {
+            self.set_status(notice, StatusTone::Warning);
+            changed = true;
+        }
         if let Some((state, notice)) = self.driver_install.as_mut().and_then(|job| job.poll(now)) {
             if state == copiago_ui::settings_page::DriverState::Installing {
                 self.settings.set_notice(Some(notice));

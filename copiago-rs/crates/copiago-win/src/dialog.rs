@@ -1,4 +1,7 @@
-//! File dialogs, run on dedicated STA threads so the host's message loop keeps running.
+//! Shell operations, run on dedicated STA threads so the host's message loop keeps running.
+
+mod reveal_file;
+pub use reveal_file::reveal_files;
 
 use std::io;
 use std::path::PathBuf;

@@ -150,6 +150,7 @@ impl Host<'_> {
                 }
             }
             HistoryAction::Send(id) => self.send_from_history(id),
+            HistoryAction::RevealFile(id) => self.reveal_file(id),
             HistoryAction::Delete(id) => {
                 if self.history.remove(id.id).is_err() {
                     self.set_status(message!("无法删除这条历史"), StatusTone::Warning);

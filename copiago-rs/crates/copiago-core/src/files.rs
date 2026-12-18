@@ -404,10 +404,17 @@ pub fn open_received(data_dir: &Path, location: &str) -> io::Result<ReceivedFile
 
 /// Whether a kept transfer is still present, without changing its retention.
 pub fn received_exists(data_dir: &Path, location: &str) -> bool {
-    received_path(data_dir, location).is_ok_and(|(_, path)| {
-        fs::symlink_metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && !is_reparse(&metadata))
-    })
+    received_file_path(data_dir, location).is_ok()
+}
+
+/// Resolve a kept transfer without extending its lifetime or restoring a copy.
+pub fn received_file_path(data_dir: &Path, location: &str) -> io::Result<PathBuf> {
+    let (_, path) = received_path(data_dir, location)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(ErrorKind::NotFound.into());
+    }
+    Ok(path)
 }
 
 pub(crate) fn received_path(data_dir: &Path, location: &str) -> io::Result<(PathBuf, PathBuf)> {

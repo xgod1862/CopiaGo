@@ -160,6 +160,7 @@ fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
     let entries = history.entries(Source::Phone).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].kind, "file");
+    assert_eq!(entries[0].files.len(), 1);
     assert_eq!(entries[0].preview, format!("原名.bin\n{size}").as_bytes());
     assert_eq!(entries[0].size, size as u64);
     entries[0].files[0]
@@ -172,6 +173,10 @@ fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
     let Some(StoredClip::Received { location }) = history.get(id).unwrap() else {
         panic!("expected a located file");
     };
+    assert_eq!(
+        files::received_file_path(&data_dir, &location).unwrap(),
+        path
+    );
     let reopened = files::open_received(&data_dir, &location).unwrap();
     assert_eq!(reopened.path(), path);
     assert_eq!(reopened.bytes(), size as u64);
@@ -184,7 +189,9 @@ fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
         Source::Phone,
         &file("empty.bin", Some(Vec::new()))
     ));
-    assert_eq!(history.entries(Source::Phone).unwrap().len(), 2);
+    let entries = history.entries(Source::Phone).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].files.is_empty());
 
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let entries = history.entries(Source::Phone).unwrap();

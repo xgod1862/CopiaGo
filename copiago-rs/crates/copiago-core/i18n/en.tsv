@@ -28,6 +28,8 @@ iPhone → 电脑	iPhone → PC
 文字	Text
 文本	text
 图片	Image
+图片预览	Image preview
+无法读取原图，预览失败。	Could not load the original image for preview.
 文件	File
 不询问	Never
 电脑	PC

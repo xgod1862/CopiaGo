@@ -34,6 +34,19 @@ fn anchor(work: RECT, bar: Option<RECT>, icon: Option<RECT>) -> TrayPlacement {
 }
 
 #[test]
+fn preview_work_area_respects_side_taskbar_negative_origin_and_fractional_dpi() {
+    let bar = rect(-2560, -1440, -2460, 0);
+    let tray = anchor(DISPLAY, Some(bar), None);
+    for dpi in [96, 120, 144, 168, 192] {
+        let bounds = PopupBounds::new(tray.available_width(dpi), tray.available_height(dpi), 24.);
+        let placed = card_box(tray.place(bounds, dpi).unwrap());
+        let margin = (12. * dpi as f32 / 96.).round() as i32;
+        assert!(placed.left >= bar.right + margin && placed.right <= DISPLAY.right - margin);
+        assert!(placed.top >= DISPLAY.top + margin && placed.bottom <= DISPLAY.bottom - margin);
+    }
+}
+
+#[test]
 fn all_taskbar_edges_anchor_inside_the_correct_monitor_at_each_dpi() {
     for (edge, bar, work, icon, offset, pivot) in [
         (

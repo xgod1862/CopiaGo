@@ -159,6 +159,22 @@ impl<'ui> PopupHost<'ui> {
         Ok(tray.available_height(self.windows.dpi_at(tray.dpi_sample())?))
     }
 
+    /// Usable DIPs on the visible card's monitor, using the same margins as resize_at_tray.
+    pub fn tray_size(&self) -> Result<Vector2> {
+        let visible = self
+            .visible
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "The popup is hidden"))?;
+        let tray = visible
+            .tray
+            .ok_or_else(|| Error::new(E_INVALIDARG, "The popup has no tray anchor"))?;
+        let dpi = visible.placement.dpi;
+        Ok(Vector2::new(
+            tray.available_width(dpi),
+            tray.available_height(dpi),
+        ))
+    }
+
     /// Place a card in the work-area corner next to the tray monitor's taskbar.
     /// Pass the current shell icon rectangle in physical screen pixels when
     /// available. Otherwise use the monitor of the given screen point or cursor.

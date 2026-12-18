@@ -173,20 +173,41 @@ pub fn decode(encoded: &[u8]) -> Result<BgraImage> {
 /// Only the target-sized BGRA buffer is materialized here. The WIC decoder's
 /// scratch memory depends on the encoded input (including progressive JPEG scans).
 pub fn decode_scaled(encoded: &[u8], max_width: u32, max_height: u32) -> Result<BgraImage> {
+    decode_to(encoded, max_width, max_height, true)
+}
+
+/// Fit the original frame into the viewing area. Never substitute a potentially
+/// cropped or stale EXIF thumbnail if the decoder cannot stay within budget.
+pub fn decode_preview(encoded: &[u8], max_width: u32, max_height: u32) -> Result<BgraImage> {
+    decode_to(encoded, max_width, max_height, false)
+}
+
+fn decode_to(
+    encoded: &[u8],
+    max_width: u32,
+    max_height: u32,
+    allow_thumbnail: bool,
+) -> Result<BgraImage> {
     if max_width == 0 || max_height == 0 {
         return Err(ImageError::InvalidImage);
     }
-    decode_to(encoded, |size| size.fit_within(max_width, max_height))
-}
-
-fn decode_to(encoded: &[u8], target: impl FnOnce(ImageSize) -> ImageSize) -> Result<BgraImage> {
     let input = EncodedImage::new(encoded)?;
     input.with_frame(|factory, source, size| {
-        let target = target(size);
+        let target = size.fit_within(max_width, max_height);
         if target == size {
             return read_bgra(factory, source, size);
         }
-        // A decoder that cannot shrink while decoding (progressive JPEG, PNG, TIFF…)
+        // WIC streams non-interlaced PNG rows into the scaler, which lets
+        // the viewer handle long screenshots. Bound scanline storage too.
+        // png_payload has already validated the IHDR (byte 28 is interlace).
+        if !allow_thumbnail
+            && input.format == GUID_ContainerFormatPng
+            && input.bytes[28] == 0
+            && size.width <= 32_768
+        {
+            return scale_to(factory, source, target);
+        }
+        // A decoder that cannot shrink while decoding (progressive JPEG, interlaced PNG, TIFF…)
         // materializes the whole image before the scaler sees a row: a 48 MP
         // progressive JPEG peaked at ~146 MB. Above the budget, use the preview
         // embedded in the file, or fail so the caller shows its generic icon.
@@ -198,6 +219,9 @@ fn decode_to(encoded: &[u8], target: impl FnOnce(ImageSize) -> ImageSize) -> Res
             native_decode_pixels(source, target).unwrap_or(size.pixels())
         };
         if native > MAX_FULL_DECODE_PIXELS {
+            if !allow_thumbnail {
+                return Err(ImageError::ImageTooLarge);
+            }
             return embedded_thumbnail(factory, source, target.width, target.height);
         }
         scale_to(factory, source, target)

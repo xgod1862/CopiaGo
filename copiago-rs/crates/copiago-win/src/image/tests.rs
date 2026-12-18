@@ -14,6 +14,32 @@ const JPEG_HEIGHT: u32 = 6_000;
 const PEAK_LIMIT_BYTES: usize = 30_000_000;
 
 #[test]
+fn long_png_preview_streams_the_original() -> Result<()> {
+    let size = ImageSize::checked(1200, 20000)?;
+    let png = with_factory(|factory| {
+        encode_png_with(factory, size, |frame| {
+            let rows = vec![255; size.stride() as usize * 20];
+            for _ in 0..1000 {
+                // SAFETY: rows contains twenty complete BGRA rows.
+                unsafe { frame.WritePixels(20, size.stride(), &rows)? };
+            }
+            Ok(())
+        })
+    })?;
+    let image = decode_preview(&png, 1600, 1600)?;
+    assert_eq!(image.dimensions(), (96, 1600));
+    Ok(())
+}
+
+#[test]
+fn preview_scales_large_jpeg_from_the_original() -> Result<()> {
+    let jpeg = synthetic_jpeg()?;
+    let image = decode_preview(&jpeg, 1600, 1600)?;
+    assert_eq!(image.dimensions(), (1600, 1200));
+    Ok(())
+}
+
+#[test]
 fn jpeg_thumbnail_uses_bounded_memory() {
     if std::env::var_os(THUMBNAIL_CHILD).is_some() {
         measure_thumbnail();

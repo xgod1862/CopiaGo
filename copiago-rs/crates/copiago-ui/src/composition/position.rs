@@ -104,9 +104,17 @@ impl TrayPlacement {
     }
 
     pub(super) fn available_height(self, dpi: u32) -> f32 {
+        Self::available_span(self.work.top, self.work.bottom, dpi)
+    }
+
+    pub(super) fn available_width(self, dpi: u32) -> f32 {
+        Self::available_span(self.work.left, self.work.right, dpi)
+    }
+
+    fn available_span(start: i32, end: i32, dpi: u32) -> f32 {
         let scale = dpi as f32 / super::DEFAULT_DPI as f32;
         let margin = (GAP_DIPS * scale).round() as i64;
-        ((span(self.work.top, self.work.bottom) - 2 * margin).max(1) as f32 / scale)
+        ((span(start, end) - 2 * margin).max(1) as f32 / scale)
             .floor()
             .max(1.0)
     }

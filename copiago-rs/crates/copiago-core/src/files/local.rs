@@ -17,6 +17,18 @@ pub struct LocalFile {
     identity: Identity,
 }
 
+/// A revalidated local path whose file cannot be renamed or replaced while pinned.
+pub struct PinnedPath {
+    path: PathBuf,
+    _guard: File,
+}
+
+impl PinnedPath {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl std::fmt::Debug for LocalFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LocalFile")
@@ -38,11 +50,25 @@ impl LocalFile {
 
     /// Deny deletion/replacement until the shell has consumed the checked path.
     pub fn with_path<T>(&self, use_path: impl FnOnce(&Path) -> T) -> io::Result<T> {
-        let (_guard, identity) = checked_file(&self.path)?;
+        let _guard = self.checked_handle()?;
+        Ok(use_path(&self.path))
+    }
+
+    /// Keep the identity check valid across a batch of Shell operations.
+    pub fn pin(self) -> io::Result<PinnedPath> {
+        let guard = self.checked_handle()?;
+        Ok(PinnedPath {
+            path: self.path,
+            _guard: guard,
+        })
+    }
+
+    fn checked_handle(&self) -> io::Result<File> {
+        let (guard, identity) = checked_file(&self.path)?;
         if identity != self.identity {
             return Err(io::ErrorKind::NotFound.into());
         }
-        Ok(use_path(&self.path))
+        Ok(guard)
     }
 }
 

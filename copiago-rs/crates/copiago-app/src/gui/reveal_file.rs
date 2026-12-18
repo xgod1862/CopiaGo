@@ -3,15 +3,11 @@
 use super::Host;
 use crate::window::WindowWaker;
 use copiago_core::{
-    files::local::LocalFile,
+    files::local::{LocalFile, PinnedPath},
     i18n::{Message, message},
 };
 use copiago_ui::history::{HistoryRowId, StatusTone};
-use std::{
-    path::{Path, PathBuf},
-    sync::mpsc,
-    thread,
-};
+use std::{sync::mpsc, thread};
 
 pub(super) struct RevealFile {
     wake: WindowWaker,
@@ -88,7 +84,7 @@ fn unavailable() -> Message {
 }
 
 struct Selection {
-    files: Vec<PathBuf>,
+    files: Vec<PinnedPath>,
     skipped: bool,
 }
 
@@ -96,12 +92,12 @@ struct Selection {
 // available siblings of the first usable file, in history order.
 fn select_local_files(paths: Vec<Option<LocalFile>>) -> Result<Selection, Message> {
     let total = paths.len();
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<PinnedPath> = Vec::new();
     for file in paths.into_iter().flatten() {
-        if let Ok(path) = file.with_path(Path::to_path_buf)
+        if let Ok(path) = file.pin()
             && files
                 .first()
-                .is_none_or(|first| first.parent() == path.parent())
+                .is_none_or(|first| first.path().parent() == path.path().parent())
         {
             files.push(path);
         }
@@ -122,7 +118,10 @@ mod tests {
         files,
         history::{History, Source},
     };
-    use std::fs;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     #[test]
     fn reveal_file_poll_releases_the_slot_even_without_a_wakeup() {
@@ -158,6 +157,32 @@ mod tests {
         ] {
             assert!(LocalFile::capture(Path::new(path)).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn reveal_file_keeps_each_sibling_pinned_until_shell_selection_finishes() {
+        let root =
+            std::env::temp_dir().join(format!("copiago-reveal-guard-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let paths = [root.join("first.txt"), root.join("last.txt")];
+        let files = paths
+            .iter()
+            .map(|path| {
+                fs::write(path, b"original").unwrap();
+                LocalFile::capture(path)
+            })
+            .collect();
+        let selection = select_local_files(files).unwrap();
+        assert!(!selection.skipped);
+        for path in &paths {
+            let err = fs::rename(path, path.with_extension("moved")).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+        }
+        drop(selection);
+        for path in &paths {
+            fs::rename(path, path.with_extension("moved")).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -197,7 +222,15 @@ mod tests {
         let stored = read(Source::Pc);
         let selection = select_local_files(stored.clone()).unwrap();
         assert!(selection.skipped);
-        assert_eq!(selection.files, [first.clone(), last.clone()]);
+        assert_eq!(
+            selection
+                .files
+                .iter()
+                .map(PinnedPath::path)
+                .collect::<Vec<_>>(),
+            [&first, &last]
+        );
+        drop(selection);
         assert!(
             !select_local_files(vec![stored[2].clone(), stored[4].clone()])
                 .unwrap()
@@ -212,7 +245,9 @@ mod tests {
             .add_received("小文件.txt".into(), &received)
             .unwrap();
         let phone = select_local_files(read(Source::Phone)).unwrap();
-        assert_eq!(phone.files, [received.path()]);
+        assert_eq!(phone.files.len(), 1);
+        assert_eq!(phone.files[0].path(), received.path());
+        drop(phone);
         drop(received);
         fs::remove_dir_all(root).unwrap();
     }

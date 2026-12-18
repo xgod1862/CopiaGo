@@ -1,6 +1,7 @@
 //! Select files in Explorer without invoking their default verb.
 
-use std::path::{Path, PathBuf};
+use copiago_core::files::local::PinnedPath;
+use std::path::Path;
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, HWND},
@@ -30,7 +31,7 @@ struct Selection {
 }
 
 impl Selection {
-    fn parse(directory: &Path, paths: &[PathBuf]) -> Result<Self> {
+    fn parse(directory: &Path, paths: &[&Path]) -> Result<Self> {
         if paths.is_empty() {
             return Err(E_INVALIDARG.into());
         }
@@ -72,13 +73,14 @@ impl Selection {
 }
 
 /// Run on a worker thread with validated local files in a single directory.
-pub fn reveal_files(paths: &[PathBuf]) -> Result<()> {
+pub fn reveal_files(files: &[PinnedPath]) -> Result<()> {
     let _apartment = Apartment::initialize()?;
+    let paths: Vec<_> = files.iter().map(PinnedPath::path).collect();
     let directory = paths
         .first()
         .and_then(|path| path.parent())
         .ok_or(E_INVALIDARG)?;
-    let selection = Selection::parse(directory, paths)?;
+    let selection = Selection::parse(directory, &paths)?;
     let children: Vec<_> = selection
         .children
         .iter()
@@ -108,7 +110,7 @@ fn reveal_file_shell_ids_round_trip_long_unicode_names_without_launching_explore
         fs::write(path, []).unwrap();
     }
     let result = (|| -> Result<Vec<String>> {
-        let selection = Selection::parse(&directory, &paths)?;
+        let selection = Selection::parse(&directory, &paths.each_ref().map(|p| p.as_path()))?;
         selection
             .children
             .iter()

@@ -59,11 +59,20 @@ pub enum HistoryAction {
     RetryItem(u64, usize),
     FileHint(FileHintAction),
     Copy(HistoryRowId),
+    /// DirectWrite UTF-16 boundaries within the visible preview or expanded page.
+    CopySelection {
+        row: HistoryRowId,
+        start: u32,
+        end: u32,
+    },
     Send(HistoryRowId),
     Delete(HistoryRowId),
     Clear(Source),
     Enable(Source),
-    RespondToOffer { id: u64, accept: bool },
+    RespondToOffer {
+        id: u64,
+        accept: bool,
+    },
     Retry,
     CancelUpload(u64),
     OpenSettings,
@@ -731,6 +740,42 @@ impl HistoryPage {
         self.copied.is_some_and(|(copied, _)| copied == id)
     }
 
+    /// Expanded pages already contain exact source text. Only reload the
+    /// original for a preview, which has normalized whitespace.
+    pub fn selection_text(
+        &self,
+        row: HistoryRowId,
+        start: u32,
+        end: u32,
+        load: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        let page = self.text_page(row);
+        let text = match page {
+            Some((page, ..)) => page,
+            None => std::str::from_utf8(&self.entry(row)?.preview).ok()?,
+        };
+        // DirectWrite counts UTF-16 units. Reject invalid boundaries instead
+        // of splitting a surrogate pair or falling back to the entire row.
+        let boundary = |position: u32| {
+            let mut units = 0;
+            for (i, ch) in text.char_indices() {
+                if units == position {
+                    return Some(i);
+                }
+                units += ch.len_utf16() as u32;
+            }
+            (units == position).then_some(text.len())
+        };
+        let range = boundary(start)?..boundary(end)?;
+        if range.is_empty() {
+            return None;
+        }
+        if page.is_some() {
+            return Some(text[range].to_owned());
+        }
+        copiago_core::history::preview_selection(&load()?, text, range).map(str::to_owned)
+    }
+
     pub fn send_mark_for(&self, id: HistoryRowId) -> Option<SendMark> {
         let record = self.record(id)?;
         self.send_mark(id, record.revision)
@@ -989,7 +1034,7 @@ impl HistoryPage {
     fn can_activate(&self, action: HistoryAction) -> bool {
         let card = |id: u64| self.cards.iter().map(|e| &e.card).find(|c| c.task == id);
         match action {
-            HistoryAction::LoadText(id) => {
+            HistoryAction::LoadText(id) | HistoryAction::CopySelection { row: id, .. } => {
                 self.visible(id) && self.entry(id).is_some_and(|e| e.kind == "text")
             }
             HistoryAction::Copy(id) | HistoryAction::Delete(id) => self.visible(id),

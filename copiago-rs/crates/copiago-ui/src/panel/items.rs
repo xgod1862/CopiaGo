@@ -18,6 +18,7 @@ use windows_numerics::Vector2;
 use super::{
     INNER, MOVE, PAD, WIDTH,
     card::{self, CardVisual},
+    selection::TextBody,
     widgets::{Align, Bar, FadeLabel, glyph, group, label, shape},
 };
 use crate::{
@@ -106,6 +107,7 @@ pub(super) struct ItemVisual {
     pub(super) actions: Option<ContainerVisual>,
     pub(super) actions_shown: bool,
     pub(super) image: Option<Image>,
+    pub(super) text: Option<TextBody>,
     pub(super) card: Option<CardVisual>,
     pub(super) offer: Option<OfferProgress>,
     pub(super) bubble: Option<BubbleParts>,
@@ -152,6 +154,7 @@ impl ItemVisual {
             actions: None,
             actions_shown: false,
             image: None,
+            text: None,
             card: None,
             offer: None,
             bubble: None,
@@ -463,6 +466,14 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                 .visual
                 .SetOffset(crate::components::xy(BUBBLE_PAD, BUBBLE_PAD - 2.0))?;
             content.Children()?.InsertAtTop(&surface.visual)?;
+            if entry.kind == "text" {
+                item.text = Some(TextBody::new(
+                    &content,
+                    &surface,
+                    ctx.scene.scale(),
+                    ctx.scene.theme().accent,
+                )?);
+            }
             let mut height = surface.size.Y + 2.0 * BUBBLE_PAD - 4.0;
             let mut width = surface.size.X + 2.0 * BUBBLE_PAD;
             if let Some(toggle) = fold.toggle {
@@ -602,6 +613,9 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         }
     };
     let x = bubble_x(source, bubble_width);
+    if let Some(text) = &mut item.text {
+        text.bounds.x += x;
+    }
     let rect = Rect::new(x, 0.0, bubble_width, bubble_height);
     let bubble_shape = shape(
         ctx.scene,

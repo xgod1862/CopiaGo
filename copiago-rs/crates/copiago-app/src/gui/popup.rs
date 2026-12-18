@@ -1,6 +1,8 @@
 //! Present the live history, settings and pairing pages on the Win32 UI thread.
 
+mod text_drag;
 mod theme;
+use text_drag::TextDrag;
 
 use std::{
     cell::OnceCell,
@@ -91,6 +93,7 @@ pub(super) struct Popup<'a> {
     policy: MotionPolicy,
     appearance: theme::Appearance,
     pressed: Option<Target>,
+    text_drag: Option<TextDrag>,
     point: Option<Vector2>,
     hover_pending: bool,
     targets: Vec<(FocusId, Target)>,
@@ -115,6 +118,7 @@ impl<'a> Popup<'a> {
             policy: MotionPolicy::system(),
             appearance: theme::Appearance::default(),
             pressed: None,
+            text_drag: None,
             point: None,
             hover_pending: false,
             targets: Vec::new(),
@@ -130,6 +134,18 @@ impl<'a> Popup<'a> {
 
     pub fn visible(&self) -> bool {
         self.view.is_some() && self.closing_until().is_none()
+    }
+
+    pub(super) fn feedback(&mut self, text: &str) -> Result<()> {
+        if let Some(scene) = self.host.as_ref().and_then(|h| h.scene())
+            && let Some(PageView {
+                body: Body::History(panel),
+                ..
+            }) = &mut self.view
+        {
+            panel.show_feedback(scene, text)?;
+        }
+        Ok(())
     }
 
     pub fn screen(&self) -> Screen {
@@ -157,6 +173,9 @@ impl<'a> Popup<'a> {
             if self.screen == screen {
                 self.clear_pointer();
                 if let Some(view) = &mut self.view {
+                    if let Body::History(panel) = &mut view.body {
+                        panel.clear_text_selection()?;
+                    }
                     view.scroll_to_start(now)?;
                 }
                 self.render(models, now)?;
@@ -330,6 +349,7 @@ impl<'a> Popup<'a> {
     }
 
     pub fn close(&mut self, now: Instant) -> Result<()> {
+        self.clear_pointer();
         if let Some(host) = &mut self.host {
             host.request_hide(now)?;
             if host.scene().is_none() {
@@ -426,6 +446,9 @@ impl<'a> Popup<'a> {
             *view = Some(next);
             Ok(())
         })? {
+            if self.text_drag.take().is_some() {
+                self.pressed = None;
+            }
             if host.scene().is_none() {
                 self.hide();
             } else if rebuilt {
@@ -439,8 +462,11 @@ impl<'a> Popup<'a> {
         if !self.visible() {
             return Ok(Input::Dispatch);
         }
-        if message.message == WM_KEYDOWN {
-            self.clear_pointer();
+        self.check_text_drag()?;
+        if message.message == WM_KEYDOWN
+            && let Some(input) = self.selection_key(&message)?
+        {
+            return Ok(input);
         }
         let host = self.host.as_ref().unwrap();
         let view = self.view.as_mut().unwrap();
@@ -494,6 +520,10 @@ impl<'a> Popup<'a> {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                 self.handle_pointer_message(&message, now)
             }
+            WM_MOUSELEAVE if self.text_drag.is_some() => {
+                self.point = None;
+                Ok(Input::Handled)
+            }
             WM_MOUSELEAVE => {
                 self.clear_pointer();
                 self.update_pointer(now)?;
@@ -505,7 +535,6 @@ impl<'a> Popup<'a> {
 
     fn handle_pointer_message(&mut self, message: &MSG, now: Instant) -> Result<Input> {
         let host = self.host.as_ref().unwrap();
-        let view = self.view.as_ref().unwrap();
         if self.point.is_none() {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -522,7 +551,8 @@ impl<'a> Popup<'a> {
         });
         self.point = Some(point);
         self.hover_pending = message.message == WM_MOUSEMOVE && self.pressed.is_none();
-        let target = view.hit(point, now);
+        let target = self.view.as_ref().unwrap().hit(point, now);
+        self.selection_pointer(message, target, point, now)?;
         let action = match message.message {
             WM_LBUTTONDBLCLK if matches!(target, Some(Target::History(HistoryTarget::Row(_)))) => {
                 let Some(Target::History(HistoryTarget::Row(id))) = target else {
@@ -550,6 +580,7 @@ impl<'a> Popup<'a> {
                 .find(|(_, target)| *target == action)
                 .map(|(id, _)| *id);
             if let Some(id) = focus {
+                let host = self.host.as_ref().unwrap();
                 host.set_focused_element(Some(id))?;
                 host.notify_invoked(id);
             }
@@ -585,6 +616,7 @@ impl<'a> Popup<'a> {
     }
 
     fn clear_pointer(&mut self) {
+        self.text_drag = None;
         self.point = None;
         self.pressed = None;
         self.hover_pending = true;
@@ -651,6 +683,7 @@ impl<'a> Popup<'a> {
     }
 
     fn publish_and_decode(&mut self, models: Models<'_>, now: Instant) -> Result<()> {
+        self.check_text_drag()?;
         let host = self.host.as_ref().unwrap();
         let scene = host.scene().unwrap();
         let view = self.view.as_mut().unwrap();
@@ -686,6 +719,11 @@ impl<'a> Popup<'a> {
                 }
             }
             Body::History(view) => {
+                if self.text_drag.is_some()
+                    && let Some(point) = self.point
+                {
+                    view.extend_text_selection(point, now)?;
+                }
                 view.refresh_thumbnails(scene, models.history, now, |request| {
                     thumbnail(models.store, request)
                 })?;
@@ -752,7 +790,7 @@ fn key_input(message: &MSG, screen: Screen, models: &Models<'_>) -> Input {
                 .history
                 .selected()
                 .map(|id| HistoryTarget::Action(HistoryAction::Delete(id))),
-            key if key == VK_RETURN.0 || (key == u16::from(b'C') && control_down()) => models
+            key if key == VK_RETURN.0 => models
                 .history
                 .selected()
                 .map(|id| HistoryTarget::Action(HistoryAction::Copy(id))),

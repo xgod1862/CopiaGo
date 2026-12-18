@@ -9,6 +9,7 @@
 mod card;
 mod chrome;
 mod items;
+mod selection;
 #[cfg(test)]
 mod tests;
 mod widgets;
@@ -23,7 +24,7 @@ use windows_numerics::Vector2;
 use crate::{
     animation::{Animator, MotionPolicy, Tween},
     components::{
-        Interaction, OffsetTransition, Rect, ScrollLayout, ScrollView, Tooltip, holder, xy,
+        Interaction, OffsetTransition, Rect, ScrollLayout, ScrollView, Toast, Tooltip, holder, xy,
     },
     composition::{MAX_THUMBNAIL_SIDE, PopupBounds, PopupScene, TextMeasurer},
     history::{HistoryAction, HistoryPage, HistoryRowId, HistoryTarget},
@@ -138,6 +139,7 @@ pub struct PanelView {
     chrome: Chrome,
     scroll: ScrollView,
     tooltip: Tooltip,
+    feedback: Toast,
     stream: Vec<stream::Item>,
     slots: Vec<Slot>,
     /// Empty-state blocks for sources whose history is off.
@@ -150,6 +152,20 @@ pub struct PanelView {
     /// Where an oversized running batch opens. Manual scrolling opts out.
     batch_offset: Option<f32>,
     following: bool,
+}
+
+/// Feedback belongs to the current layer. It must not reflow history or
+/// discard the active text selection when the user copies an excerpt.
+fn feedback(scene: &PopupScene, root: &ContainerVisual) -> Result<Toast> {
+    let size = root.Size()?;
+    let toast = Toast::new(
+        scene,
+        Vector2::new(size.X / 2.0, (size.Y - Toast::HEIGHT - PAD).max(0.0)),
+        (size.X - 2.0 * PAD).clamp(64.0, 460.0),
+        scene.theme(),
+    )?;
+    root.Children()?.InsertAtTop(toast.visual())?;
+    Ok(toast)
 }
 
 impl PanelView {
@@ -184,6 +200,7 @@ impl PanelView {
         )?;
         root.Children()?.InsertAtTop(tooltip.visual())?;
         let mut view = Self {
+            feedback: feedback(scene, &root)?,
             root,
             animator,
             measure,
@@ -208,6 +225,10 @@ impl PanelView {
 
     pub fn visual(&self) -> &ContainerVisual {
         &self.root
+    }
+
+    pub fn show_feedback(&mut self, scene: &PopupScene, text: &str) -> Result<()> {
+        self.feedback.show(scene, &self.animator, text, None)
     }
 
     pub fn set_motion_policy(&mut self, policy: MotionPolicy) {

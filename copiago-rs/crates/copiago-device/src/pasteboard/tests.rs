@@ -10,6 +10,8 @@ use super::content::{RESOLVE_TIMEOUT, Snapshot};
 use super::file_offer::FILE_DESCRIPTOR;
 use super::*;
 
+mod text;
+
 const TEXT: &str = "public.utf8-plain-text";
 const PNG: &str = "public.png";
 const JPEG: &str = "public.jpeg";

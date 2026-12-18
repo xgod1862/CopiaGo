@@ -1,5 +1,6 @@
 //! Present the live history, settings and pairing pages on the Win32 UI thread.
 
+mod preview;
 mod text_drag;
 mod theme;
 use text_drag::TextDrag;
@@ -77,6 +78,7 @@ pub(super) enum Input {
     MoveSelection(isize),
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Models<'a> {
     pub history: &'a HistoryPage,
     /// The encrypted store, for decoding full-size history images.
@@ -88,6 +90,7 @@ pub(super) struct Popup<'a> {
     thread: &'a OnceCell<CompositionThread>,
     host: Option<PopupHost<'a>>,
     view: Option<PageView>,
+    preview: Option<preview::ImagePreview>,
     screen: Screen,
     viewport: Option<Rect>,
     policy: MotionPolicy,
@@ -113,6 +116,7 @@ impl<'a> Popup<'a> {
             thread,
             host: None,
             view: None,
+            preview: None,
             screen: Screen::History,
             viewport: None,
             policy: MotionPolicy::system(),
@@ -134,18 +138,6 @@ impl<'a> Popup<'a> {
 
     pub fn visible(&self) -> bool {
         self.view.is_some() && self.closing_until().is_none()
-    }
-
-    pub(super) fn feedback(&mut self, text: &str) -> Result<()> {
-        if let Some(scene) = self.host.as_ref().and_then(|h| h.scene())
-            && let Some(PageView {
-                body: Body::History(panel),
-                ..
-            }) = &mut self.view
-        {
-            panel.show_feedback(scene, text)?;
-        }
-        Ok(())
     }
 
     pub fn screen(&self) -> Screen {
@@ -170,6 +162,7 @@ impl<'a> Popup<'a> {
         now: Instant,
     ) -> Result<()> {
         if self.visible() {
+            self.dismiss_preview(models, now)?;
             if self.screen == screen {
                 self.clear_pointer();
                 if let Some(view) = &mut self.view {
@@ -243,6 +236,7 @@ impl<'a> Popup<'a> {
         if !self.visible() || self.screen == screen {
             return Ok(());
         }
+        self.dismiss_preview(models, now)?;
         let direction = if screen == Screen::Settings {
             PageDirection::Forward
         } else {
@@ -273,6 +267,12 @@ impl<'a> Popup<'a> {
     pub fn render(&mut self, models: Models<'_>, now: Instant) -> Result<()> {
         if !self.visible() {
             return Ok(());
+        }
+        if let Some(preview) = &self.preview {
+            if preview.current(models.history) {
+                return Ok(());
+            }
+            return self.dismiss_preview(models, now);
         }
         let layout = Layout::new(self.screen, &models, self.available_height)?;
         self.resize_to(layout.bounds(), now)?;
@@ -360,6 +360,7 @@ impl<'a> Popup<'a> {
     }
 
     pub fn hide(&mut self) {
+        self.preview = None;
         self.view = None;
         self.targets.clear();
         self.sample_until = None;
@@ -414,6 +415,21 @@ impl<'a> Popup<'a> {
         models: Models<'_>,
         now: Instant,
     ) -> Result<Input> {
+        match self.route_message(message, models, now)? {
+            Input::Target(Target::History(HistoryTarget::Preview(row))) => {
+                self.open_preview(row, models, now)?;
+                Ok(Input::Handled)
+            }
+            input => Ok(input),
+        }
+    }
+
+    fn route_message(
+        &mut self,
+        message: &windows_sys::Win32::UI::WindowsAndMessaging::MSG,
+        models: Models<'_>,
+        now: Instant,
+    ) -> Result<Input> {
         // Do not borrow the view or initialize Composition for unrelated messages.
         let Some(host) = self
             .host
@@ -433,6 +449,11 @@ impl<'a> Popup<'a> {
             },
             time: message.time,
         };
+        // Escape must return to the history before PopupHost can dismiss the window.
+        if self.preview.is_some() && preview::escape(&message) {
+            self.dismiss_preview(models, now)?;
+            return Ok(Input::Handled);
+        }
         let view = &mut self.view;
         let mut rebuilt = false;
         if host.handle_message(&message, |scene| {
@@ -453,7 +474,11 @@ impl<'a> Popup<'a> {
                 self.hide();
             } else if rebuilt {
                 self.refresh_work_area()?;
-                self.render(models, now)?;
+                if let Some(previous) = self.preview.take() {
+                    self.open_preview(previous.row, models, now)?;
+                } else {
+                    self.render(models, now)?;
+                }
             } else if host.closing_until().is_none() {
                 self.publish_and_decode(models, now)?;
             }
@@ -461,6 +486,9 @@ impl<'a> Popup<'a> {
         }
         if !self.visible() {
             return Ok(Input::Dispatch);
+        }
+        if self.preview.is_some() {
+            return self.preview_input(&message, models, now);
         }
         self.check_text_drag()?;
         if message.message == WM_KEYDOWN
@@ -533,7 +561,7 @@ impl<'a> Popup<'a> {
         }
     }
 
-    fn handle_pointer_message(&mut self, message: &MSG, now: Instant) -> Result<Input> {
+    fn pointer_position(&mut self, message: &MSG) -> Vector2 {
         let host = self.host.as_ref().unwrap();
         if self.point.is_none() {
             let mut track = TRACKMOUSEEVENT {
@@ -550,6 +578,11 @@ impl<'a> Popup<'a> {
             y: i32::from((message.lParam.0 >> 16) as i16),
         });
         self.point = Some(point);
+        point
+    }
+
+    fn handle_pointer_message(&mut self, message: &MSG, now: Instant) -> Result<Input> {
+        let point = self.pointer_position(message);
         self.hover_pending = message.message == WM_MOUSEMOVE && self.pressed.is_none();
         let target = self.view.as_ref().unwrap().hit(point, now);
         self.selection_pointer(message, target, point, now)?;
@@ -625,6 +658,9 @@ impl<'a> Popup<'a> {
     /// Only actual pointer changes and animation frames need a hit test. Keep
     /// the pressed row's actions stable until the corresponding mouse-up.
     pub(super) fn update_hover(&mut self, page: &mut HistoryPage, now: Instant) -> bool {
+        if self.preview.is_some() {
+            return false;
+        }
         if !std::mem::take(&mut self.hover_pending) || self.pressed.is_some() {
             return false;
         }
@@ -683,6 +719,9 @@ impl<'a> Popup<'a> {
     }
 
     fn publish_and_decode(&mut self, models: Models<'_>, now: Instant) -> Result<()> {
+        if self.preview.is_some() {
+            return Ok(());
+        }
         self.check_text_drag()?;
         let host = self.host.as_ref().unwrap();
         let scene = host.scene().unwrap();

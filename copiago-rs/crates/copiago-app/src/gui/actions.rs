@@ -12,8 +12,8 @@ use super::{Host, Screen, driver, popup::Target};
 
 const COPY_HIDE_DELAY: Duration = Duration::from_millis(450);
 
-fn hide_after_copy(action: HistoryAction) -> bool {
-    matches!(action, HistoryAction::Copy(_))
+fn hide_after_copy(action: HistoryAction, previewing: bool) -> bool {
+    matches!(action, HistoryAction::Copy(_)) && !previewing
 }
 
 impl Host<'_> {
@@ -133,7 +133,7 @@ impl Host<'_> {
                 } else {
                     self.copy_from_history(id).is_ok()
                 };
-                let hide = hide_after_copy(action);
+                let hide = hide_after_copy(action, self.popup.preview_row().is_some());
                 self.copy_hide_at = (copied && hide).then_some(now + COPY_HIDE_DELAY);
                 if copied && hide {
                     self.history_page.copied(id);
@@ -542,12 +542,16 @@ mod copy_tests {
     fn only_copying_a_whole_history_row_hides_the_panel() {
         for source in [Source::Pc, Source::Phone] {
             let row = HistoryRowId { source, id: 1 };
-            assert!(hide_after_copy(HistoryAction::Copy(row)));
-            assert!(!hide_after_copy(HistoryAction::CopySelection {
-                row,
-                start: 0,
-                end: 2
-            }));
+            assert!(hide_after_copy(HistoryAction::Copy(row), false));
+            assert!(!hide_after_copy(HistoryAction::Copy(row), true));
+            assert!(!hide_after_copy(
+                HistoryAction::CopySelection {
+                    row,
+                    start: 0,
+                    end: 2
+                },
+                false
+            ));
         }
     }
 }

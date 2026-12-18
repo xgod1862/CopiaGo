@@ -51,6 +51,107 @@ fn bounds(view: &PanelView, now: Instant, target: HistoryTarget) -> Rect {
 }
 
 #[test]
+fn preview_targets_only_image_tiles_and_leaves_actions_and_selection_alone() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let list = |id| HistoryList {
+        enabled: true,
+        entries: vec![Entry {
+            id,
+            created: format!("2026-12-17T12:{id:02}"),
+            kind: "image".into(),
+            ..Default::default()
+        }],
+    };
+    page.set_entries(list(1), list(2));
+    let now = Instant::now();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+    let phone = HistoryRowId {
+        source: Source::Phone,
+        id: 1,
+    };
+    for row in [phone, pc(2)] {
+        let target = HistoryTarget::Preview(row);
+        let tile = bounds(&view, now, target);
+        let point = Vector2::new(tile.x + 20.0, tile.y + 20.0);
+        assert_eq!(view.hit(point, now), Some(target));
+        assert_eq!(
+            view.hit(Vector2::new(point.X, tile.bottom() + 4.0), now),
+            Some(HistoryTarget::Row(row))
+        );
+        let selected = page.selected();
+        assert!(page.hover(Some(target)));
+        assert_eq!(page.hovered(), Some(row));
+        assert_eq!(page.activate(target, now), None);
+        assert_eq!(page.selected(), selected);
+        view.set_interaction(Some(target), None, now)?;
+        let actions: Vec<_> = view
+            .controls(now)
+            .into_iter()
+            .filter(|c| c.row == Some(row) && matches!(c.target, HistoryTarget::Action(_)))
+            .collect();
+        assert_eq!(actions.len(), if row == phone { 2 } else { 3 });
+        for control in actions {
+            let b = control.bounds.unwrap();
+            assert_eq!(
+                view.hit(Vector2::new(b.x + 14.0, b.y + 14.0), now),
+                Some(control.target)
+            );
+        }
+    }
+    let old = page.image_revision(pc(2)).unwrap();
+    page.set_entries(list(1), list(2));
+    assert_eq!(page.image_revision(pc(2)), Some(old));
+    page.set_entries(list(1), HistoryList::default());
+    assert_eq!(page.image_revision(pc(2)), None);
+    page.set_entries(list(1), list(2));
+    assert_ne!(page.image_revision(pc(2)), Some(old));
+    Ok(())
+}
+
+#[test]
+fn preview_and_read_error_layers_leave_scrolled_history_in_place() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let page = sample();
+    let now = Instant::now();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Full, now)?;
+    view.restore_scroll(110.0, now)?;
+    view.scroll_wheel(-120, now)?;
+    let now = now + Duration::from_millis(20);
+    let offset = view.scroll.offset_at(now);
+    assert!(offset > 110.0 && offset < view.scroll_offset());
+    view.pause_scroll(now)?;
+    let children = scene.content().Children()?;
+    children.InsertAtTop(view.visual())?;
+    for image in [Some((2, 1, &[255_u8; 8][..])), None] {
+        let layer = preview::Preview::new(
+            &scene,
+            Vector2::new(1024., 720.),
+            Language::En,
+            Source::Phone,
+            image,
+        )?;
+        view.visual().SetIsVisible(false)?;
+        children.InsertAtTop(&layer.root)?;
+        let close = layer.buttons.last().unwrap();
+        assert_eq!(close.label, "Close");
+        assert_eq!(
+            layer.hit(close.button.bounds().origin()),
+            Some(preview::PreviewAction::Close)
+        );
+        children.Remove(&layer.root)?;
+        view.visual().SetIsVisible(true)?;
+        view.refresh(&scene, &page, &layout, now)?;
+        assert_eq!(view.scroll_offset(), offset);
+    }
+    Ok(())
+}
+
+#[test]
 fn history_upload_has_a_cancel_control_only_for_the_current_task() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let mut page = sample();

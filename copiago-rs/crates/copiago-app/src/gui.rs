@@ -461,7 +461,10 @@ impl Host<'_> {
             changed = true;
         }
         if self.copy_hide_at.is_some_and(|deadline| now >= deadline) {
-            self.close_popup(now);
+            self.copy_hide_at = None;
+            if self.popup.preview_row().is_none() {
+                self.close_popup(now);
+            }
         }
         if changed {
             self.redraw(now);

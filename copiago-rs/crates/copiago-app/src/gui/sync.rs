@@ -324,10 +324,9 @@ impl Host<'_> {
                 }
                 // Text arrives at once; announce only what the user may wait for.
                 if kind != SyncKind::File && (row.is_some() || kind != SyncKind::Text) {
-                    self.set_status(
-                        message!("正在发送{kind}到 iPhone…", kind = kind_name(kind)),
-                        StatusTone::Muted,
-                    );
+                    let notice = message!("正在发送{kind}到 iPhone…", kind = kind_name(kind));
+                    self.preview_send_feedback(row, &notice);
+                    self.set_status(notice, StatusTone::Muted);
                 }
             }
             Ok(false) => {}
@@ -354,6 +353,7 @@ impl Host<'_> {
                         self.fail_file(id, notice, Some(crate::file_task::Retry::Same));
                     } else if let Some(row) = row {
                         self.history_page.send_failed(row);
+                        self.preview_send_feedback(Some(row), &notice);
                         self.report_send(notice);
                     }
                 }
@@ -369,7 +369,9 @@ impl Host<'_> {
             diagnostic::event(format_args!(
                 "event=history_send_failed stage=preflight reason=disconnected"
             ));
-            self.report_send(message!("iPhone 未连接，无法发送"));
+            let notice = message!("iPhone 未连接，无法发送");
+            self.preview_send_feedback(Some(row), &notice);
+            self.report_send(notice);
             return;
         }
         let clip = match self.history.get(row.id) {
@@ -404,8 +406,15 @@ impl Host<'_> {
                 diagnostic::event(format_args!(
                     "event=history_send_failed stage=load_or_convert"
                 ));
+                self.preview_send_feedback(Some(row), &notice);
                 self.report_send(notice);
             }
+        }
+    }
+
+    fn preview_send_feedback(&mut self, row: Option<HistoryRowId>, notice: &Message) {
+        if row.is_some() && self.popup.preview_row() == row {
+            self.show_feedback(notice);
         }
     }
 
@@ -472,6 +481,7 @@ impl Host<'_> {
                 }
                 self.invalidate_paste();
                 let notice = message!("已发送{kind}到 iPhone", kind = kind_name(kind));
+                self.preview_send_feedback(row, &notice);
                 if let Some(id) = row {
                     self.history_page.sent(id);
                     if !self.popup.visible() {
@@ -519,6 +529,7 @@ impl Host<'_> {
                     self.history_page.send_failed(id);
                 }
                 let notice = push_error(error, kind);
+                self.preview_send_feedback(row, &notice);
                 self.notify(&notice, true, NotificationKind::Standard);
                 self.set_status(notice, StatusTone::Warning);
             }

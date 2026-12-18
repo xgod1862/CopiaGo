@@ -191,6 +191,8 @@ impl FileHint {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryTarget {
     Row(HistoryRowId),
+    /// A read-only target handled by the popup, independent of row activation.
+    Preview(HistoryRowId),
     /// Fold or unfold a long text.
     Expand(HistoryRowId),
     /// Change pages without re-reading or copying a large clipboard entry.
@@ -715,6 +717,12 @@ impl HistoryPage {
         self.record(id).map(|record| &record.entry)
     }
 
+    /// Stable across status changes, invalidated by removal or replacement.
+    pub fn image_revision(&self, id: HistoryRowId) -> Option<u64> {
+        let record = self.record(id)?;
+        (record.entry.kind == "image" && self.visible(id)).then_some(record.revision)
+    }
+
     pub fn show_text(&mut self, id: HistoryRowId, text: String) {
         if let Some(record) = self.record_mut(id)
             && record.entry.kind == "text"
@@ -831,6 +839,7 @@ impl HistoryPage {
         let next = match target {
             Some(
                 HistoryTarget::Row(id)
+                | HistoryTarget::Preview(id)
                 | HistoryTarget::Expand(id)
                 | HistoryTarget::TextPage { row: id, .. }
                 | HistoryTarget::Action(

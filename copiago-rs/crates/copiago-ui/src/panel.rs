@@ -9,6 +9,7 @@
 mod card;
 mod chrome;
 mod items;
+pub mod preview;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -669,6 +670,11 @@ impl PanelView {
         self.scroll.target_offset()
     }
 
+    /// Stop a wheel animation at the offset used to hit-test the image.
+    pub fn pause_scroll(&mut self, now: Instant) -> Result<()> {
+        self.scroll.jump_to(self.scroll.offset_at(now), now)
+    }
+
     /// Theme swaps replace retained visuals but keep keyboard actions and batch following.
     pub fn restore_after_theme_change(&mut self, previous: &Self, now: Instant) -> Result<()> {
         self.focused_action = previous.focused_action;
@@ -725,6 +731,15 @@ impl PanelView {
                     enabled: true,
                     row: None,
                 });
+                if let Some(image) = &item.image {
+                    controls.push(PanelControl {
+                        target: HistoryTarget::Preview(row),
+                        label: copiago_core::tr!(self.language, "图片预览").into_owned(),
+                        bounds: visible(image.tile.translated(Vector2::new(0.0, y))),
+                        enabled: true,
+                        row: Some(row),
+                    });
+                }
             }
             for link in &item.links {
                 controls.push(PanelControl {
@@ -793,6 +808,11 @@ impl PanelView {
         let found = items.find_map(|(y, item)| {
             let local = if item.row.is_some_and(|id| target == HistoryTarget::Row(id)) {
                 Rect::new(0.0, 0.0, WIDTH, item.height)
+            } else if item
+                .row
+                .is_some_and(|id| target == HistoryTarget::Preview(id))
+            {
+                item.image.as_ref()?.tile
             } else if let Some(button) = item.buttons.iter().find(|b| b.target == target) {
                 button.button.bounds()
             } else if let Some(link) = item.links.iter().find(|l| l.target == target) {
@@ -933,6 +953,7 @@ fn interaction(
 fn row_of(target: HistoryTarget) -> Option<HistoryRowId> {
     match target {
         HistoryTarget::Row(id)
+        | HistoryTarget::Preview(id)
         | HistoryTarget::Expand(id)
         | HistoryTarget::TextPage { row: id, .. } => Some(id),
         HistoryTarget::Action(
@@ -955,6 +976,11 @@ fn item_hit(
         if (actions || !button.hover) && button.button.hit_test(local) {
             return Some(button.target);
         }
+    }
+    if let Some(image) = &item.image
+        && image.tile.contains(local)
+    {
+        return item.row.map(HistoryTarget::Preview);
     }
     for link in &item.links {
         if link

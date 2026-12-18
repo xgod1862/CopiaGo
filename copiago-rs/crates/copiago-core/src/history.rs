@@ -422,10 +422,43 @@ fn dpapi_overhead() -> u64 {
     })
 }
 
-fn text_preview(text: &str) -> Vec<u8> {
+fn preview_separator(ch: char) -> bool {
     // Python str.split() also treats the four information separators as whitespace.
+    ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}')
+}
+
+/// Map a byte range in a folded preview back to the original text. Each
+/// displayed space represents the entire run of separators between words.
+pub fn preview_selection<'a>(
+    text: &'a str,
+    preview: &str,
+    range: std::ops::Range<usize>,
+) -> Option<&'a str> {
+    preview.get(range.clone())?;
+    if range.is_empty() {
+        return None;
+    }
+    let mut rest = text.trim_start_matches(preview_separator);
+    let mut start = None;
+    for (i, ch) in preview.char_indices() {
+        if i == range.start {
+            start = Some(text.len() - rest.len());
+        }
+        if i == range.end {
+            break;
+        }
+        rest = if ch == ' ' && rest.starts_with(preview_separator) {
+            rest.trim_start_matches(preview_separator)
+        } else {
+            rest.strip_prefix(ch)?
+        };
+    }
+    text.get(start?..text.len() - rest.len())
+}
+
+fn text_preview(text: &str) -> Vec<u8> {
     let mut words = text
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}'))
+        .split(preview_separator)
         .filter(|word| !word.is_empty());
     let first = words.next().unwrap_or_default();
     first

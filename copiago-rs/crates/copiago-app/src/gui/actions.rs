@@ -12,6 +12,10 @@ use super::{Host, Screen, driver, popup::Target};
 
 const COPY_HIDE_DELAY: Duration = Duration::from_millis(450);
 
+fn hide_after_copy(action: HistoryAction) -> bool {
+    matches!(action, HistoryAction::Copy(_))
+}
+
 impl Host<'_> {
     pub(super) fn activate_target(&mut self, target: Target, now: Instant) {
         match target {
@@ -116,13 +120,34 @@ impl Host<'_> {
                     }
                 }
             }
-            HistoryAction::Copy(id) => match self.copy_from_history(id) {
-                Ok(()) => {
+            HistoryAction::Copy(id) | HistoryAction::CopySelection { row: id, .. } => {
+                let copied = if let HistoryAction::CopySelection { start, end, .. } = action {
+                    self.history_page
+                        .selection_text(id, start, end, || {
+                            match self.history.get(id.id).ok()?? {
+                                copiago_core::history::StoredClip::Text(text) => Some(text),
+                                _ => None,
+                            }
+                        })
+                        .is_some_and(|text| self.write_local_text(text).is_ok())
+                } else {
+                    self.copy_from_history(id).is_ok()
+                };
+                let hide = hide_after_copy(action);
+                self.copy_hide_at = (copied && hide).then_some(now + COPY_HIDE_DELAY);
+                if copied && hide {
                     self.history_page.copied(id);
-                    self.copy_hide_at = Some(now + COPY_HIDE_DELAY);
+                } else if copied {
+                    // Repainting the row to show a checkmark would discard its selection.
+                    self.show_feedback(&message!("已复制"));
+                } else {
+                    let notice = message!("无法复制这条历史");
+                    if !hide {
+                        self.show_feedback(&notice);
+                    }
+                    self.set_status(notice, StatusTone::Warning);
                 }
-                Err(_) => self.set_status(message!("无法复制这条历史"), StatusTone::Warning),
-            },
+            }
             HistoryAction::Send(id) => self.send_from_history(id),
             HistoryAction::Delete(id) => {
                 if self.history.remove(id.id).is_err() {
@@ -504,6 +529,25 @@ impl Host<'_> {
             let warning = message!("无法打开浏览器");
             self.settings.set_notice(Some(warning.clone()));
             self.set_status(warning, StatusTone::Warning);
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use copiago_ui::history::HistoryRowId;
+
+    #[test]
+    fn only_copying_a_whole_history_row_hides_the_panel() {
+        for source in [Source::Pc, Source::Phone] {
+            let row = HistoryRowId { source, id: 1 };
+            assert!(hide_after_copy(HistoryAction::Copy(row)));
+            assert!(!hide_after_copy(HistoryAction::CopySelection {
+                row,
+                start: 0,
+                end: 2
+            }));
         }
     }
 }

@@ -31,6 +31,7 @@ use windows::{
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
                 DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
                 DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+                IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Dxgi::IDXGIDevice,
@@ -75,6 +76,8 @@ pub struct TextStyle {
 /// A premultiplied BGRA drawing surface displayed by this sprite.
 pub struct TextSurface {
     pub visual: SpriteVisual,
+    /// The exact pixel layout used for DrawTextLayout, before its (1, 1) inset.
+    pub(crate) layout: IDWriteTextLayout,
     /// The sprite size in DIPs, including a small antialiasing margin.
     pub size: Vector2,
 }
@@ -486,6 +489,10 @@ impl Drawing {
         let visual = compositor.CreateSpriteVisual()?;
         visual.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
         visual.SetSize(size)?;
-        Ok(TextSurface { visual, size })
+        Ok(TextSurface {
+            visual,
+            size,
+            layout,
+        })
     }
 }

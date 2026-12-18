@@ -20,6 +20,25 @@ fn add_text(history: &History, source: Source, text: &str) -> bool {
     add(history, source, &Clip::Text(text.to_owned()))
 }
 
+#[test]
+fn preview_ranges_restore_only_the_corresponding_source_separators() {
+    let text = "\t🦀 \r\n\u{1c}\t  42  中文  ";
+    let preview = String::from_utf8(text_preview(text)).unwrap();
+    assert_eq!(preview, "🦀 42 中文");
+    assert_eq!(
+        preview_selection(text, &preview, 4..5),
+        Some(" \r\n\u{1c}\t  ")
+    );
+    assert_eq!(preview_selection(text, &preview, 5..7), Some("42"));
+    assert_eq!(
+        preview_selection(text, &preview, 5..preview.len()),
+        Some("42  中文")
+    );
+    assert_eq!(preview_selection(text, &preview, 0..1), None);
+    assert_eq!(preview_selection(text, &preview, 5..99), None);
+    assert_eq!(preview_selection("other", &preview, 5..7), None);
+}
+
 fn file(name: &str, data: Option<Vec<u8>>) -> Clip {
     Clip::File(FileOffer {
         name: name.into(),

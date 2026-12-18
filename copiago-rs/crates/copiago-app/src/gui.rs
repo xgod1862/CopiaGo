@@ -496,6 +496,18 @@ impl Host<'_> {
         }
     }
 
+    fn show_feedback(&mut self, message: &Message) {
+        if let Err(error) = self
+            .popup
+            .feedback(&message.render(self.history_page.language()))
+        {
+            diagnostic::event(format_args!(
+                "event=feedback_error code={:#010x}",
+                error.code().0
+            ));
+        }
+    }
+
     /// Records the latest notice for the tray tooltip. Warnings also appear
     /// as tips in the panel's stream; other notices are already visible there
     /// as connection tips, new entries or file cards.

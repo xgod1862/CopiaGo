@@ -26,6 +26,10 @@ fn sample() -> HistoryPage {
         .collect();
     entries[1].kind = "pc_files".into();
     entries[1].preview = b"notes.txt".to_vec();
+    entries[1].files.push(copiago_core::history::FileItem {
+        name: "notes.txt".into(),
+        local: copiago_core::files::local::LocalFile::capture(&std::env::current_exe().unwrap()),
+    });
     entries[2].preview = "文".repeat(96).into_bytes();
     entries[2].chars = Some(226);
     page.set_entries(
@@ -364,6 +368,7 @@ fn keyboard_actions_remain_visible_during_refresh_until_focus_moves() -> Result<
     let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
     let id = pc(15);
     for action in [
+        HistoryAction::RevealFile(id),
         HistoryAction::Copy(id),
         HistoryAction::Send(id),
         HistoryAction::Delete(id),
@@ -469,6 +474,7 @@ fn open_file_hits_only_the_icon_or_title_and_keeps_actions_separate() -> Result<
     }
     view.set_interaction(Some(controls[0].target), None, now)?;
     for action in [
+        HistoryAction::RevealFile(id),
         HistoryAction::Copy(id),
         HistoryAction::Send(id),
         HistoryAction::Delete(id),
@@ -517,7 +523,7 @@ fn open_file_hits_only_the_icon_or_title_and_keeps_actions_separate() -> Result<
 }
 
 #[test]
-fn pc_file_uses_the_same_hover_actions_as_text() -> Result<()> {
+fn reveal_file_keeps_existing_actions_and_bubble_clear_on_hover() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let page = sample();
     let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
@@ -537,29 +543,96 @@ fn pc_file_uses_the_same_hover_actions_as_text() -> Result<()> {
         let actions: Vec<_> = view
             .controls(now)
             .into_iter()
-            .filter(|c| c.row == Some(id))
+            .filter(|c| {
+                c.row == Some(id)
+                    && !matches!(c.target, HistoryTarget::Action(HistoryAction::OpenFile(_)))
+            })
             .collect();
-        assert_eq!(actions.len(), 3);
-        view.set_interaction(Some(row), None, now)?;
-        let mut right = 0.0;
-        for (control, action) in actions.iter().zip([
+        let original = bounds(&view, now, row);
+        let mut expected = vec![
             HistoryAction::Copy(id),
             HistoryAction::Send(id),
             HistoryAction::Delete(id),
-        ]) {
+        ];
+        if id == pc(15) {
+            expected.insert(0, HistoryAction::RevealFile(id));
+            assert_eq!(actions[0].label, "在文件资源管理器中显示");
+        }
+        assert_eq!(actions.len(), expected.len());
+        view.set_interaction(Some(row), None, now)?;
+        let mut right = 0.0;
+        for (control, action) in actions.iter().zip(expected) {
             let rect = control.bounds.unwrap();
             assert!(rect.x > right);
             right = rect.right();
             let point = Vector2::new(rect.x + 14.0, rect.y + 14.0);
+            view.set_interaction(Some(control.target), None, now)?;
             assert_eq!(view.hit(point, now), Some(HistoryTarget::Action(action)));
         }
+        if id == pc(15) {
+            assert!(right < WIDTH - PAD - 28.0 - 300.0);
+        }
+        assert_eq!(bounds(&view, now, row), original);
         view.set_interaction(None, None, now)?;
-        let send = actions[1].bounds.unwrap();
+        let send = bounds(&view, now, send);
         assert_eq!(
             view.hit(Vector2::new(send.x + 14.0, send.y + 14.0), now),
             Some(row)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn reveal_file_phone_button_is_named_and_outside_the_bubble() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let mut page = HistoryPage::new(Language::En);
+    let row = HistoryRowId {
+        source: Source::Phone,
+        id: 1,
+    };
+    let entry = Entry {
+        id: row.id,
+        created: "2026-12-17T12:15".into(),
+        kind: "file".into(),
+        files: vec![copiago_core::history::FileItem {
+            name: "notes.txt".into(),
+            local: copiago_core::files::local::LocalFile::capture(
+                &std::env::current_exe().unwrap(),
+            ),
+        }],
+        preview: format!("{}.txt\n40000000", "中文 ".repeat(50)).into_bytes(),
+        ..Default::default()
+    };
+    page.set_entries(
+        HistoryList {
+            enabled: true,
+            entries: vec![entry],
+        },
+        HistoryList {
+            enabled: true,
+            entries: vec![],
+        },
+    );
+    let now = Instant::now();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+    let target = HistoryTarget::Action(HistoryAction::RevealFile(row));
+    view.reveal_control(target, now)?;
+    let button = view
+        .controls(now)
+        .into_iter()
+        .find(|c| c.target == target)
+        .unwrap();
+    assert_eq!(button.label, "Show in File Explorer");
+    assert!(button.enabled && button.row == Some(row));
+    let rect = button.bounds.unwrap();
+    assert!(rect.x > PAD + 28.0 + 260.0 && rect.right() <= WIDTH);
+    assert_eq!(
+        view.hit(Vector2::new(rect.x + 14.0, rect.y + 14.0), now),
+        Some(target)
+    );
     Ok(())
 }
 

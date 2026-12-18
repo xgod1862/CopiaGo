@@ -103,6 +103,60 @@ fn hovering_reveals_actions_without_moving_the_keyboard_row() {
 }
 
 #[test]
+fn reveal_file_requires_a_visible_disk_reference_and_never_fires_on_the_row() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut phone = history(&[3, 2, 1], true);
+    for entry in &mut phone.entries[..2] {
+        entry.kind = "file".into();
+    }
+    phone.entries[0]
+        .files
+        .push(copiago_core::history::FileItem {
+            name: "notes.txt".into(),
+            local: copiago_core::files::local::LocalFile::capture(
+                &std::env::current_exe().unwrap(),
+            ),
+        });
+    let mut pc = history(&[5, 4], true);
+    pc.entries[0].kind = "pc_files".into();
+    pc.entries[0].preview = "×2 · 示例.txt".into();
+    pc.entries[0].files.push(copiago_core::history::FileItem {
+        name: "notes.txt".into(),
+        local: copiago_core::files::local::LocalFile::capture(&std::env::current_exe().unwrap()),
+    });
+    pc.entries[1].kind = "image".into();
+    page.set_entries(phone, pc);
+    let now = Instant::now();
+    for (source, id, available) in [
+        (Source::Phone, 1, false),
+        (Source::Phone, 2, false),
+        (Source::Phone, 3, true),
+        (Source::Pc, 4, false),
+        (Source::Pc, 5, true),
+    ] {
+        let row = HistoryRowId { source, id };
+        let action = HistoryAction::RevealFile(row);
+        let button = HistoryTarget::Action(action);
+        assert_eq!(page.activate(HistoryTarget::Row(row), now), None);
+        assert_eq!(page.activate(button, now), available.then_some(action));
+        if available {
+            page.hover(Some(HistoryTarget::Row(row)));
+            assert!(!page.hover(Some(button)));
+            assert_eq!(page.hovered(), Some(row));
+        }
+    }
+    let pc_button = HistoryTarget::Action(HistoryAction::RevealFile(HistoryRowId {
+        source: Source::Pc,
+        id: 5,
+    }));
+    page.activate(HistoryTarget::Filter(Filter::Phone), now);
+    assert_eq!(page.activate(pc_button, now), None);
+    page.activate(HistoryTarget::Filter(Filter::All), now);
+    page.set_entries(history(&[], true), history(&[], true));
+    assert_eq!(page.activate(pc_button, now), None);
+}
+
+#[test]
 fn expand_requests_the_original_text_instead_of_unfolding_the_preview() {
     let mut page = HistoryPage::new(Language::ZhCn);
     let id = HistoryRowId {

@@ -73,6 +73,7 @@ pub enum HistoryAction {
     RetryItem(u64, usize),
     FileHint(FileHintAction),
     Copy(HistoryRowId),
+    RevealFile(HistoryRowId),
     /// DirectWrite UTF-16 boundaries within the visible preview or expanded page.
     CopySelection {
         row: HistoryRowId,
@@ -800,6 +801,11 @@ impl HistoryPage {
         self.record(id).map(|record| &record.entry)
     }
 
+    pub(crate) fn can_reveal_file(&self, id: HistoryRowId) -> bool {
+        self.entry(id)
+            .is_some_and(|entry| entry.files.iter().any(|file| file.local.is_some()))
+    }
+
     /// Stable across status changes, invalidated by removal or replacement.
     pub fn image_revision(&self, id: HistoryRowId) -> Option<u64> {
         let record = self.record(id)?;
@@ -929,7 +935,8 @@ impl HistoryPage {
                     HistoryAction::OpenFile(FileTarget::History { row: id, .. })
                     | HistoryAction::Copy(id)
                     | HistoryAction::Send(id)
-                    | HistoryAction::Delete(id),
+                    | HistoryAction::Delete(id)
+                    | HistoryAction::RevealFile(id),
                 ),
             ) if self.visible(id) => Some(id),
             _ => None,
@@ -1134,6 +1141,7 @@ impl HistoryPage {
                 self.visible(id) && self.entry(id).is_some_and(|e| e.kind == "text")
             }
             HistoryAction::Copy(id) | HistoryAction::Delete(id) => self.visible(id),
+            HistoryAction::RevealFile(id) => self.visible(id) && self.can_reveal_file(id),
             // A second click while the phone has not answered would queue a duplicate.
             HistoryAction::Send(id) => {
                 id.source == Source::Pc

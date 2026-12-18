@@ -960,7 +960,8 @@ fn row_of(target: HistoryTarget) -> Option<HistoryRowId> {
             HistoryAction::OpenFile(FileTarget::History { row: id, .. })
             | HistoryAction::Copy(id)
             | HistoryAction::Send(id)
-            | HistoryAction::Delete(id),
+            | HistoryAction::Delete(id)
+            | HistoryAction::RevealFile(id),
         ) => Some(id),
         _ => None,
     }

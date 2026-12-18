@@ -45,8 +45,16 @@ pub(super) const TIP_SEND: usize = 1;
 pub(super) const TIP_DELETE: usize = 2;
 pub(super) const TIP_SETTINGS: usize = 3;
 pub(super) const TIP_CLEAR: usize = 4;
+const TIP_REVEAL_FILE: usize = 5;
 /// Tooltip labels, indexed by the constants above.
-pub(super) const TOOLTIPS: [&str; 5] = ["复制", "发到 iPhone", "删除", "设置", "清空"];
+pub(super) const TOOLTIPS: [&str; 6] = [
+    "复制",
+    "发到 iPhone",
+    "删除",
+    "设置",
+    "清空",
+    "在文件资源管理器中显示",
+];
 
 /// A button inside an item. Bounds are relative to the item's root.
 pub(super) struct ItemButton {
@@ -714,6 +722,23 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         TIP_DELETE,
         ButtonStyle::Danger,
     ));
+    if ctx.page.can_reveal_file(id) {
+        // Grow away from the bubble so existing buttons keep their positions.
+        let index = if source == Source::Pc {
+            0
+        } else {
+            actions.len()
+        };
+        actions.insert(
+            index,
+            (
+                HistoryAction::RevealFile(id),
+                '\u{E838}',
+                TIP_REVEAL_FILE,
+                ButtonStyle::Neutral,
+            ),
+        );
+    }
     let span = actions.len() as f32 * (ACTION + 2.0) - 2.0;
     let left = match source {
         Source::Phone => x + bubble_width + 6.0,

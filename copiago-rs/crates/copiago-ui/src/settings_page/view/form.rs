@@ -33,6 +33,8 @@ enum ChoiceRow {
     FileSize,
 }
 
+const FILE_SECTION: (&str, &[Row]) = ("文件怎么存到 iPhone", &[Row::FileModes]);
+
 const FORM: [(&str, &[Row]); 7] = [
     (
         "自动同步",
@@ -98,7 +100,7 @@ const FORM: [(&str, &[Row]); 7] = [
             ),
         ],
     ),
-    ("文件怎么存到 iPhone", &[Row::FileModes]),
+    FILE_SECTION,
     (
         "通用",
         &[
@@ -275,6 +277,7 @@ impl Builder<'_> {
                 )?;
                 y += 68.;
                 if expanded {
+                    y = self.form_section(FILE_SECTION, y + 6., confirming)? + 2.;
                     self.begin(
                         format!("manage:{}", phone.key),
                         format!("{confirming}{}", state.can_activate(SettingsAction::Retry)),
@@ -296,74 +299,17 @@ impl Builder<'_> {
         } else if let Some(device) = &self.state.connection().device {
             y = self.device_card(device, y)? + 14.0;
         }
-        let paired = self.state.connection().device.is_some() && state.phones.is_empty();
-        for (section, rows) in FORM {
-            if matches!(rows, [Row::FileModes])
-                && (state.phones.len() > 1
+        for group in FORM {
+            // Expanded phones own their file controls. Keep the original section
+            // for a single phone when its device card is collapsed.
+            if matches!(group.1, [Row::FileModes])
+                && (state.managing.is_some()
+                    || state.phones.len() > 1
                     || (!state.phones.is_empty() && state.connection().device.is_none()))
-                && state.managing.is_none()
             {
                 continue;
             }
-            self.begin(
-                format!("title:{section}"),
-                if matches!(rows, [Row::FileModes]) {
-                    format!("{:?}", state.managing)
-                } else {
-                    String::new()
-                },
-                y,
-            )?;
-            label(
-                scene,
-                self.target(true),
-                &if matches!(rows, [Row::FileModes])
-                    && let Some(view) = state.phones.iter().find(|p| Some(p.key) == state.managing)
-                {
-                    format!("{} · {}", tr!(language, section), view.title)
-                } else {
-                    tr!(language, section).into_owned()
-                },
-                Rect::new(PAD + 6.0, y, INNER - 12.0, 18.0),
-                Font::Semibold,
-                12.0,
-                self.scene.theme().muted,
-            )?;
-            y += 24.0;
-            let top = y;
-            for (index, row) in rows
-                .iter()
-                .filter(|row| paired || !matches!(row, Row::Forget))
-                .enumerate()
-            {
-                // The file modes split themselves into blocks.
-                if !matches!(row, Row::FileModes) {
-                    let sig = self.row_sig(row, confirming);
-                    self.begin(format!("row:{section}:{index}"), sig, y)?;
-                }
-                if index > 0 {
-                    self.divider(y, 0.0)?;
-                }
-                y += match *row {
-                    Row::Switch(setting, title, note) => {
-                        self.switch_row(setting, title, note, y, 0.0)?
-                    }
-                    Row::Choices(kind, title, note) => {
-                        self.choice_row(kind, section, title, note, y)?
-                    }
-                    Row::FileModes => self.file_modes(y)?,
-                    Row::Command(action, title, note, caption) => {
-                        self.command_row(action, title, note, caption, y)?
-                    }
-                    Row::Forget => self.forget_row(confirming, y)?,
-                };
-            }
-            // Behind every row of the group, drawn once its height is known.
-            self.group_card(
-                format!("card:{section}"),
-                Rect::new(PAD, top, INNER, y - top),
-            )?;
-            y += 14.0;
+            y = self.form_section(group, y, confirming)? + 14.0;
         }
         let bottom = y - 14.0;
         let footer_bottom = if self.body.scroll_all {
@@ -379,6 +325,61 @@ impl Builder<'_> {
         } else {
             bottom
         })
+    }
+
+    fn form_section(
+        &mut self,
+        (section, rows): (&str, &[Row]),
+        mut y: f32,
+        confirming: bool,
+    ) -> Result<f32> {
+        let paired = self.state.connection().device.is_some() && self.state.phones.is_empty();
+        self.begin(format!("title:{section}"), String::new(), y)?;
+        label(
+            self.scene,
+            self.target(true),
+            &tr!(self.language, section),
+            Rect::new(PAD + 6.0, y, INNER - 12.0, 18.0),
+            Font::Semibold,
+            12.0,
+            self.scene.theme().muted,
+        )?;
+        y += 24.0;
+        let top = y;
+        for (index, row) in rows
+            .iter()
+            .filter(|row| paired || !matches!(row, Row::Forget))
+            .enumerate()
+        {
+            // The file modes split themselves into blocks.
+            if !matches!(row, Row::FileModes) {
+                let sig = self.row_sig(row, confirming);
+                self.begin(format!("row:{section}:{index}"), sig, y)?;
+            }
+            if index > 0 {
+                self.divider(y, 0.0)?;
+            }
+            y += match *row {
+                Row::Switch(setting, title, note) => {
+                    self.switch_row(setting, title, note, y, 0.0)?
+                }
+                Row::Choices(kind, title, note) => {
+                    self.choice_row(kind, section, title, note, y)?
+                }
+                Row::FileModes => self.file_modes(y)?,
+                Row::Command(action, title, note, caption) => {
+                    self.command_row(action, title, note, caption, y)?
+                }
+                Row::Forget => self.forget_row(confirming, y)?,
+            };
+        }
+        // Behind every row of the group, drawn once its height is known.
+        self.group_card(
+            format!("card:{section}"),
+            Rect::new(PAD, top, INNER, y - top),
+        )?;
+
+        Ok(y)
     }
 
     /// Everything a row draws that can change while the page stays open.
@@ -753,10 +754,14 @@ impl Builder<'_> {
                     self.switch_row(
                         SettingSwitch::ZipSingleFile,
                         "单个文件也打包成 ZIP",
-                        "关掉后，iPhone 可能改文件名",
-                        top - 8.0,
+                        if self.state.phones.len() > 1 {
+                            "所有手机共用，关闭后文件名可能改变"
+                        } else {
+                            "关掉后，iPhone 可能改文件名"
+                        },
+                        top,
                         RADIO_INDENT,
-                    )? - 8.0
+                    )?
                 };
             }
         }

@@ -449,13 +449,14 @@ fn multi_device_controls_separate_shortcut_confirmation_from_shared_sync()
     );
     for managing in [None, Some(1)] {
         a.managing = managing;
-        let view = SettingsView::new(&scene, &animator, &a, SettingsScreen::Settings, now)?;
+        let mut view = SettingsView::new(&scene, &animator, &a, SettingsScreen::Settings, now)?;
         for target in [
             SettingsAction::AddPhone,
             SettingsAction::ManagePhone(1),
             SettingsAction::ManagePhone(2),
             SettingsAction::Toggle(SettingSwitch::Relay),
         ] {
+            view.reveal(&animator, target, now)?;
             let control = view.controls(now).find(|c| c.action == target).unwrap();
             assert!(control.enabled);
             let bounds = control.bounds.unwrap();
@@ -466,6 +467,82 @@ fn multi_device_controls_separate_shortcut_confirmation_from_shared_sync()
                 .any(|c| c.action == SettingsAction::ForgetDevice),
             managing.is_some()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_device_file_settings_open_under_the_selected_phone() -> windows::core::Result<()> {
+    use crate::{
+        animation::{Animator, MotionPolicy},
+        composition::{CompositionThread, PopupScene},
+    };
+    let fixture = Fixture::new();
+    let _thread = CompositionThread::new()?;
+    let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;
+    let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
+    let now = Instant::now();
+    let mut state = SettingsState::load(fixture.path(), "test");
+    state.set_connection(ConnectionState {
+        phase: ConnectionPhase::Connected { wireless: true },
+        device: Some(Default::default()),
+        ..Default::default()
+    });
+    state.phones = (1..=2)
+        .map(|key| PhoneView {
+            key,
+            title: format!("iPhone {key}"),
+            detail: "Wi-Fi".into(),
+            online: true,
+            file_busy: false,
+        })
+        .collect();
+    let manual = SettingsAction::FileMode(false);
+    let zip = SettingsAction::Toggle(SettingSwitch::ZipSingleFile);
+    let mut view = SettingsView::new(&scene, &animator, &state, SettingsScreen::Settings, now)?;
+    assert!(!view.controls(now).any(|c| c.action == zip));
+    for key in [1, 2] {
+        state.managing = Some(key);
+        view.update(&scene, &animator, &state, now)?;
+        let actions: Vec<_> = view.controls(now).map(|c| c.action).collect();
+        let index = |action| actions.iter().position(|a| *a == action).unwrap();
+        let phone = SettingsAction::ManagePhone(key);
+        assert!(index(phone) < index(manual));
+        assert!(index(manual) < index(zip));
+        assert!(index(zip) < index(SettingsAction::ForgetDevice));
+        if key == 1 {
+            assert!(index(zip) < index(SettingsAction::ManagePhone(2)));
+        }
+        assert_eq!(actions.iter().filter(|a| **a == zip).count(), 1);
+        for action in [phone, manual, zip] {
+            let bounds = view
+                .controls(now)
+                .find(|c| c.action == action)
+                .unwrap()
+                .bounds
+                .unwrap();
+            assert_eq!(view.hit_test(bounds.origin(), now), Some(action));
+        }
+    }
+    state.managing = None;
+    view.update(&scene, &animator, &state, now)?;
+    assert!(!view.controls(now).any(|c| c.action == manual));
+    let short = PopupScene::offscreen(crate::composition::PopupBounds::new(480., 460., 24.))?;
+    let reduced = Animator::new(short.compositor(), MotionPolicy::Reduced)?;
+    let mut compact = SettingsView::new(&short, &reduced, &state, SettingsScreen::Settings, now)?;
+    state.managing = Some(2);
+    compact.update(&short, &reduced, &state, now)?;
+    for action in [SettingsAction::ManagePhone(2), zip] {
+        let control = compact.controls(now).find(|c| c.action == action).unwrap();
+        let rect = control.bounds.unwrap();
+        assert!(rect.height >= 34.);
+        assert_eq!(compact.hit_test(rect.origin(), now), Some(action));
+    }
+    state.phones.pop();
+    for managing in [None, Some(1)] {
+        state.managing = managing;
+        view.update(&scene, &animator, &state, now)?;
+        assert_eq!(view.controls(now).filter(|c| c.action == zip).count(), 1);
     }
     Ok(())
 }

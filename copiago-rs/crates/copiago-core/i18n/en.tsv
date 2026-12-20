@@ -405,6 +405,7 @@ CopiaGo 新版本下载失败	Could not download the new version of CopiaGo.
 放进 iPhone 剪贴板，在「文件」里长按粘贴	Put on the iPhone clipboard; touch and hold in Files to paste
 单个文件也打包成 ZIP	Zip single files too
 关掉后，iPhone 可能改文件名	When off, iPhone may rename the file
+所有手机共用，关闭后文件名可能改变	Applies to all phones. When off, filenames may change.
 重新添加	Add again
 快捷指令已添加 · 逐项保存和回执	Shortcut added · saves each file and confirms
 快捷指令已添加 · 旧版兼容模式	Shortcut added · legacy mode

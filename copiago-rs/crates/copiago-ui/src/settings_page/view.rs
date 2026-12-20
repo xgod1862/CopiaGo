@@ -222,6 +222,16 @@ impl SettingsView {
                     ..
                 }
             );
+            let expanding = match (&self.layout.content, &next_layout.content) {
+                (
+                    ContentKey::Settings { managing: old, .. },
+                    ContentKey::Settings {
+                        managing: Some(key),
+                        ..
+                    },
+                ) if *old != Some(*key) => Some(*key),
+                _ => None,
+            };
             self.layout = next_layout;
             if opening {
                 let bottom = if SettingsAction::confirm_qr_shortcut()
@@ -232,6 +242,24 @@ impl SettingsView {
                     SettingsAction::ConfirmFileShortcut
                 };
                 self.reveal(animator, bottom, now)?;
+            } else if let Some(key) = expanding {
+                // Keep the phone header and its save options together when a
+                // previously expanded phone above the new one collapses.
+                let bounds = |action| {
+                    self.body
+                        .controls
+                        .iter()
+                        .find(|c| c.action == action)
+                        .map(Control::bounds)
+                };
+                if let Some(phone) = bounds(SettingsAction::ManagePhone(key))
+                    && let Some(last) = bounds(SettingsAction::Toggle(SettingSwitch::ZipSingleFile))
+                        .or_else(|| bounds(SettingsAction::FileMode(false)))
+                {
+                    let top = phone.y - 14.;
+                    let area = Rect::new(0., top, WIDTH, last.bottom() - top);
+                    self.body.scroll.reveal(animator, area, now)?;
+                }
             }
         }
         if self.policy != animator.policy() && !animator.policy().allows_motion() {

@@ -162,6 +162,8 @@ impl Host<'_> {
                 } else {
                     if source == Source::Pc {
                         self.remove_file_history(None);
+                    } else {
+                        self.images.cancel(Operation::HeldHistory);
                     }
                     self.refresh_entries();
                 }
@@ -315,6 +317,7 @@ impl Host<'_> {
             return;
         }
         match &change {
+            SettingsChange::History(false) => self.images.cancel(Operation::HeldHistory),
             SettingsChange::Pull(_) | SettingsChange::PullTypes(_) => {
                 self.images.cancel(Operation::Phone)
             }

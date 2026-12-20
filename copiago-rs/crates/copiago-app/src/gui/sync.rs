@@ -619,23 +619,28 @@ impl Host<'_> {
                 self.explain(filtered_to_pc(kind));
             }
             PhoneClip::Hold(kind) => {
-                if let Some(Clip::Image { bytes, .. }) = self.clipboard_sync.pending()
+                let held = self.clipboard_sync.pending().unwrap();
+                if let Clip::Image { bytes, uti } = held
                     && self.settings.settings().history
                     && bytes.len() <= history::MAX_ITEM_BYTES
                 {
-                    // The original stays available to the tray while the preview is made.
-                    let bytes = bytes.clone();
+                    // The tray can consume the pending copy before its thumbnail is ready.
+                    // Return the worker's copy so recording never depends on that slot.
+                    let (bytes, uti) = (bytes.clone(), uti.clone());
                     self.images.submit(
-                        Operation::Phone,
-                        move || prepare_thumbnail(&bytes, true),
-                        move |host, thumbnail, _| {
-                            if host.clipboard_sync.has_pending() {
-                                host.finish_hold(kind, stale, thumbnail);
-                            }
+                        Operation::HeldHistory,
+                        move || {
+                            let thumbnail = prepare_thumbnail(&bytes, true);
+                            (Clip::Image { bytes, uti }, thumbnail)
+                        },
+                        move |host, (clip, thumbnail), _| {
+                            let note = host.record_clip(Source::Phone, &clip, thumbnail);
+                            host.finish_hold(kind, stale, note);
                         },
                     );
                 } else {
-                    self.finish_hold(kind, stale, Ok(Vec::new()));
+                    let note = self.record_clip(Source::Phone, held, Ok(Vec::new()));
+                    self.finish_hold(kind, stale, note);
                 }
             }
             PhoneClip::Write(clip @ Clip::Image { .. }, _) => {
@@ -712,10 +717,15 @@ impl Host<'_> {
         );
     }
 
-    fn finish_hold(&mut self, kind: SyncKind, stale: bool, thumbnail: Thumbnail) {
-        let pending = self.clipboard_sync.pending().unwrap();
+    fn finish_hold(&mut self, kind: SyncKind, stale: bool, note: Message) {
+        if self.popup.visible() {
+            self.refresh_entries();
+        }
+        // "Use latest" has already taken the copy. Do not advertise it again.
+        let Some(pending) = self.clipboard_sync.pending() else {
+            return;
+        };
         let bytes = payload_bytes(pending);
-        let note = self.record_clip(Source::Phone, pending, thumbnail);
         diagnostic::event(format_args!(
             "event=pull_held kind={} bytes={bytes} while_disconnected={stale}",
             kind.as_str()
@@ -739,9 +749,6 @@ impl Host<'_> {
             )
         };
         self.set_status(notice, StatusTone::Success);
-        if self.popup.visible() {
-            self.refresh_entries();
-        }
     }
 
     fn finish_pull(

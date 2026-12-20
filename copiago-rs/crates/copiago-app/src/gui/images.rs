@@ -8,6 +8,7 @@ use crate::window::WindowWaker;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
     Phone,
+    HeldHistory,
     CopyHistory,
     ReadWindows,
     SendHistory,
@@ -99,6 +100,7 @@ impl Images {
 
     pub(super) fn phone_changed(&mut self) {
         self.cancel(Operation::Phone);
+        self.cancel(Operation::HeldHistory);
         // A slow PC conversion must not send the previous image back over a
         // newer phone copy, even before that copy reaches the Windows clipboard.
         self.cancel(Operation::ReadWindows);
@@ -177,10 +179,40 @@ mod tests {
     }
 
     #[test]
+    fn using_latest_keeps_the_held_image_history_job_exactly_once() {
+        for stage in 0..=2 {
+            let mut queue = Queue::new(WindowWaker::default());
+            let (release, wait) = mpsc::channel();
+            queue.push(
+                Operation::HeldHistory,
+                Box::new(move || {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    "history"
+                }),
+            );
+            if stage > 0 {
+                assert_eq!(queue.poll().unwrap(), None);
+            }
+            if stage == 2 {
+                release.send(()).unwrap();
+                assert_eq!(next(&mut queue), "history");
+            }
+            queue.push(Operation::Phone, Box::new(|| "publish"));
+            if stage < 2 {
+                release.send(()).unwrap();
+                assert_eq!(next(&mut queue), "history");
+            }
+            assert_eq!(next(&mut queue), "publish");
+            assert!(!queue.pending());
+        }
+    }
+
+    #[test]
     fn a_new_phone_copy_prevents_an_older_windows_image_from_being_pushed_back() {
         let mut queue = Images::new(WindowWaker::default());
         queue.submit(Operation::ReadWindows, || (), |_, _, _| {});
         queue.submit(Operation::Phone, || (), |_, _, _| {});
+        queue.submit(Operation::HeldHistory, || (), |_, _, _| {});
         queue.phone_changed();
         assert!(!queue.pending());
     }
@@ -190,6 +222,7 @@ mod tests {
         let mut queue = Images::new(WindowWaker::default());
         for op in [
             Operation::Phone,
+            Operation::HeldHistory,
             Operation::ReadWindows,
             Operation::SendHistory,
             Operation::CopyHistory,

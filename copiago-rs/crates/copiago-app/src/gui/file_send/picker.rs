@@ -2,26 +2,56 @@
 use super::*;
 use copiago_core::i18n::tr;
 
-pub(super) struct Picker {
+pub(in crate::gui) struct Picker {
     rx: mpsc::Receiver<Result<Vec<PathBuf>, i32>>,
     started: Instant,
     invalidated: bool,
+    targets: Vec<i64>,
 }
 
 impl Picker {
-    pub(super) fn invalidate(&mut self) {
-        // A dialog that outlives a device or mode change must not submit to a new target.
-        self.invalidated = true;
+    fn poll(&self) -> Option<Result<Vec<PathBuf>, Option<i32>>> {
+        match self.rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(None)),
+            Ok(answer) => Some(answer.map_err(Some)),
+        }
     }
 }
 
 impl Host<'_> {
+    pub(in crate::gui) fn invalidate_picker(&mut self) {
+        // Keep the receiver alive until the dialog closes, even after its
+        // original target has been forgotten and its worker has exited.
+        if let Some(picker) = &mut self.picker {
+            picker.invalidated = true;
+        }
+    }
+
     pub(in crate::gui) fn choose_files(&mut self) {
+        if self.picker.is_some() {
+            self.report_send(message!("请先完成文件选择"));
+            return;
+        }
+        // The Windows dialog belongs to the desktop, not a preferred phone.
+        let key = self
+            .phones()
+            .filter(|p| p.online())
+            .min_by_key(|p| p.file_busy())
+            .map(|p| p.key);
+        if let Some(key) = key {
+            self.with_phone(key, |h| h.open_picker());
+        } else {
+            self.report_send(message!("iPhone 未连接，无法发送"));
+        }
+    }
+
+    fn open_picker(&mut self) {
         if !self.can_start_file() {
             return;
         }
-        let language = self.settings.language();
-        let wake = self.sender.wake;
+        let language = self.phone.settings.language();
+        let wake = self.waker;
         let (tx, rx) = mpsc::channel();
         let started = Instant::now();
         let worker = thread::Builder::new()
@@ -44,27 +74,26 @@ impl Host<'_> {
             self.report_send(message!("无法打开文件选择窗口，请重试"));
             return;
         }
-        self.sender.picker = Some(Picker {
+        self.picker = Some(Picker {
             rx,
             started,
             invalidated: false,
+            targets: self.online_keys(),
         });
         self.popup.hold_open(true);
         diagnostic::event(format_args!("event=file_picker stage=open"));
     }
 
-    pub(super) fn poll_picker(&mut self, now: Instant) {
-        let Some(picker) = &self.sender.picker else {
+    pub(in crate::gui) fn poll_picker(&mut self, now: Instant) {
+        let Some(picker) = &self.picker else {
             return;
         };
-        let answer = match picker.rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err(None),
-            Ok(answer) => answer.map_err(Some),
+        let Some(answer) = picker.poll() else {
+            return;
         };
         let ms = picker.started.elapsed().as_millis();
-        let invalidated = picker.invalidated;
-        self.sender.picker = None;
+        let invalidated = picker.invalidated || picker.targets != self.online_keys();
+        self.picker = None;
         if self
             .history_notice
             .as_ref()
@@ -102,5 +131,24 @@ impl Host<'_> {
             }
         }
         self.redraw(now);
+    }
+}
+
+#[test]
+fn invalidated_dialog_still_reports_completion_or_thread_exit() {
+    for closed in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        let picker = Picker {
+            rx,
+            started: Instant::now(),
+            invalidated: true,
+            targets: vec![1, 2],
+        };
+        assert!(picker.poll().is_none());
+        if !closed {
+            tx.send(Ok(vec![])).unwrap();
+        }
+        drop(tx);
+        assert_eq!(picker.poll().unwrap().is_err(), closed);
     }
 }

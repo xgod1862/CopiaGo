@@ -173,8 +173,10 @@ impl Context<'_> {
 
 impl ItemVisual {
     fn empty(scene: &PopupScene, height: f32) -> Result<Self> {
+        let root = holder(scene, Rect::new(0.0, 0.0, WIDTH, height.max(1.0)))?;
+        root.SetClip(&scene.compositor().CreateInsetClip()?)?;
         Ok(Self {
-            root: holder(scene, Rect::new(0.0, 0.0, WIDTH, height.max(1.0)))?,
+            root,
             height,
             row: None,
             name: String::new(),
@@ -427,6 +429,7 @@ fn phone_file_metadata_shows_units_and_uses_the_exact_size() {
         ("a.txt", "22 B"),
     ] {
         let entry = copiago_core::history::Entry {
+            device_key: 0,
             kind: "file".into(),
             size: 22,
             preview: preview.into(),
@@ -674,10 +677,41 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         }
     };
     let x = bubble_x(source, bubble_width);
+    let top = if ctx.page.phones.len() > 1 || ctx.page.device_filter().is_some() {
+        let title = if source == Source::Pc {
+            ctx.tr("电脑")
+        } else {
+            ctx.page
+                .phone_title(entry.device_key)
+                .map(str::to_owned)
+                .unwrap_or_else(|| ctx.tr("历史 iPhone"))
+        };
+        let width = (ctx.measure.width(&title, Font::Regular, 11.5)?.ceil() + 4.).min(BUBBLE_MAX);
+        let left = if source == Source::Pc {
+            WIDTH - PAD - GUTTER - width
+        } else {
+            x
+        };
+        label(
+            ctx.scene,
+            &item.root,
+            left,
+            1.,
+            width,
+            &title,
+            (Font::Regular, 11.5),
+            ctx.scene.theme().muted,
+        )?;
+        item.name = format!("{title} · {}", item.name);
+        21.
+    } else {
+        0.
+    };
     if let Some(text) = &mut item.text {
         text.bounds.x += x;
+        text.bounds.y += top;
     }
-    let rect = Rect::new(x, 0.0, bubble_width, bubble_height);
+    let rect = Rect::new(x, top, bubble_width, bubble_height);
     let bubble_shape = shape(
         ctx.scene,
         &item.root,
@@ -685,20 +719,20 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         14.0,
         bubble_fill(ctx.scene.theme(), source),
     )?;
-    content.SetOffset(crate::components::xy(x, 0.0))?;
+    content.SetOffset(crate::components::xy(x, top))?;
     content.SetSize(Vector2::new(bubble_width, bubble_height))?;
     item.root.Children()?.InsertAtTop(&content)?;
     if let Some(links) = &footer {
-        links.SetOffset(xy(x, bubble_height - FOOTER_OFFSET))?;
+        links.SetOffset(xy(x, top + bubble_height - FOOTER_OFFSET))?;
         item.root.Children()?.InsertAtTop(links)?;
     }
     // Inline links were laid out relative to the bubble.
     for link in &mut item.links {
-        link.rect = link.rect.translated(Vector2::new(x, 0.0));
+        link.rect = link.rect.translated(Vector2::new(x, top));
     }
-    device_glyph(ctx, &item.root, source, 14.0)?;
+    device_glyph(ctx, &item.root, source, if top > 0. { 9. } else { 14. })?;
     if let Some(image) = &mut item.image {
-        image.tile = image.tile.translated(Vector2::new(x, 0.0));
+        image.tile = image.tile.translated(Vector2::new(x, top));
     }
 
     // Hover actions sit beside the bubble, on the side away from the edge.
@@ -708,7 +742,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         TIP_COPY,
         ButtonStyle::Neutral,
     )];
-    if source == Source::Pc {
+    if ctx.page.can_send(id) {
         actions.push((
             HistoryAction::Send(id),
             '\u{E724}',
@@ -752,7 +786,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         let copied = matches!(action, HistoryAction::Copy(_)) && ctx.page.is_copied(id);
         let button = Button::icon(
             ctx.scene,
-            Rect::new(left + index as f32 * (ACTION + 2.0), 0.0, ACTION, ACTION),
+            Rect::new(left + index as f32 * (ACTION + 2.0), top, ACTION, ACTION),
             style,
             if copied { '\u{E73E}' } else { icon },
             8.0,
@@ -772,7 +806,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
     }
     item.actions = Some(layer);
 
-    let mut height = bubble_height;
+    let mut height = top + bubble_height;
     let mut below = None;
     // One status line under the bubble: copy feedback or the send result.
     let status = if ctx.page.is_copied(id) {
@@ -818,7 +852,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
     let selection = shape(
         ctx.scene,
         &item.root,
-        Rect::new(edge, 4.0, 3.0, bubble_height - 8.0),
+        Rect::new(edge, top + 4.0, 3.0, bubble_height - 8.0),
         1.5,
         ctx.scene.theme().accent,
     )?;
@@ -879,8 +913,8 @@ pub(super) fn resize_bubble(
     })?;
     animator.offset(visual, xy(b.x, b.y), MOVE)?;
     if let Some(links) = &to.footer {
-        links.SetOffset(xy(b.x, a.height - FOOTER_OFFSET))?;
-        animator.offset(links, xy(b.x, b.height - FOOTER_OFFSET), MOVE)?;
+        links.SetOffset(xy(b.x, a.bottom() - FOOTER_OFFSET))?;
+        animator.offset(links, xy(b.x, b.bottom() - FOOTER_OFFSET), MOVE)?;
     }
     let marker = &to.selection;
     let size = Vector2::new(3.0, b.height - 8.0);
@@ -1301,7 +1335,7 @@ pub(super) fn update_offer(ctx: &Context<'_>, item: &mut ItemVisual) -> Result<(
     Ok(())
 }
 
-fn file_badge(name: &str) -> (String, Color) {
+pub(super) fn file_badge(name: &str) -> (String, Color) {
     let extension = name
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_uppercase())

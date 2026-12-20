@@ -80,6 +80,10 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 正在连接…	Connecting…
 正在连接 iPhone…	Connecting to iPhone…
 剪贴板历史	Clipboard history
+记录剪贴板历史	Keep clipboard history
+在本机保存电脑和手机的复制记录	Save copies from this PC and your iPhones on this PC
+仅记录 iPhone，可在下方分开设置	iPhone only. Adjust each source below.
+仅记录电脑，可在下方分开设置	PC only. Adjust each source below.
 使用 iPhone 上最新复制的内容	Use latest iPhone copy
 连接与设置	Connection & settings
 退出	Quit
@@ -105,6 +109,8 @@ iPhone 未连接，无法发送	Connect your iPhone before sending items.
 无法读取这条历史	Could not read this history item.
 发送到 iPhone 失败	Could not send to iPhone.
 已发送{kind}到 iPhone	Sent {kind} to iPhone.
+已发送{kind}到 {sent} 台 iPhone	Sent {kind} to {sent} iPhones.
+已发送到 {sent} 台 iPhone，{failed} 台发送失败	Sent to {sent} iPhone(s). Failed on {failed}.
 无法更改开机启动	Could not change the startup setting.
 同步进程已停止，请重新打开应用	Sync has stopped. Reopen CopiaGo.
 大小未知	Unknown size
@@ -126,7 +132,7 @@ iPhone 未连接，无法同步文件	Connect your iPhone before syncing a file.
 无法把「{name}」放进电脑剪贴板	Could not put “{name}” on the Windows clipboard.
 已同步「{name}」· 可直接粘贴{note}	Synced “{name}” · Ready to paste{note}
 iPhone 上复制了新的{kind} · 未自动写入电脑，可在面板或托盘菜单中使用{note}	New {kind} copied on iPhone · Available from the panel or tray menu{note}
-iPhone 断线期间复制的{kind}未覆盖电脑剪贴板，可从托盘菜单使用{note}	The PC clipboard was kept. Use the tray menu to retrieve {kind} copied while the iPhone was disconnected{note}
+已保留 iPhone 的{kind}，未覆盖电脑剪贴板。可从托盘菜单使用{note}	The PC clipboard was kept. Retrieve the iPhone {kind} from the tray menu{note}
 图片过大，未同步到电脑	The image was too large to sync to this PC.
 写入 Windows 剪贴板失败	Could not write to the Windows clipboard.
 已同步{kind} · 可直接粘贴{note}	Synced {kind} · Ready to paste{note}
@@ -168,9 +174,10 @@ USB 信任未能恢复。请解锁 iPhone，重新插拔数据线，再点「继
 正在建立无线连接…	Connecting over Wi-Fi…
 正在建立USB连接…	Connecting over USB…
 正在检查 iPhone 开发者服务…	Checking iPhone developer services…
-正在下载 iPhone 开发组件…	Downloading iPhone developer files…
-正在下载文件 {index}/{count} · {received} / {total}	Downloading file {index}/{count} · {received} / {total}
-正在下载文件 {index}/{count} · 已收到 {received}	Downloading file {index}/{count} · {received} received
+正在检查电脑上已有的 iPhone 开发组件…	Checking this PC for iPhone developer files…
+正在将 iPhone 开发组件下载到电脑…	Downloading iPhone developer files to this PC…
+正在下载到电脑 {index}/{count} · {received} / {total}	Downloading {index}/{count} to this PC · {received} / {total}
+正在下载到电脑 {index}/{count} · 已收到 {received}	Downloading {index}/{count} to this PC · {received} received
 正在换用备用下载源 · 文件 {index}/{count}	Trying another download source · file {index}/{count}
 正在准备安装开发者镜像…	Preparing to install the developer image…
 正在请求 Apple 签名…	Requesting a signature from Apple…
@@ -400,6 +407,7 @@ CopiaGo 新版本下载失败	Could not download the new version of CopiaGo.
 放进 iPhone 剪贴板，在「文件」里长按粘贴	Put on the iPhone clipboard; touch and hold in Files to paste
 单个文件也打包成 ZIP	Zip single files too
 关掉后，iPhone 可能改文件名	When off, iPhone may rename the file
+所有手机共用，关闭后文件名可能改变	Applies to all phones. When off, filenames may change.
 重新添加	Add again
 快捷指令已添加 · 逐项保存和回执	Shortcut added · saves each file and confirms
 快捷指令已添加 · 旧版兼容模式	Shortcut added · legacy mode
@@ -447,6 +455,7 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 文件已更改，请重新复制	File changed. Copy it again.
 打包失败，请重新复制	Could not create the ZIP. Copy again.
 无法记录文件，请复制本机文件	Could not record files. Copy local files.
+正在发送文件	Sending a file
 文件正在发送，请稍候	A file is being sent. Please wait.
 请在 iPhone 的「文件」中查看「我的 iPhone → 下载 → CopiaGo」。未找到文件时，可在 CopiaGo 设置中重新添加快捷指令。	Check Files › On My iPhone › Downloads › CopiaGo. If the file is missing, re-add the shortcut in CopiaGo settings.
 若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo传文件」时，可在电脑设置中重新添加快捷指令。	If iPhone asks to save, tap Allow Once or Always Allow. If CopiaGo传文件 is missing, re-add it in CopiaGo settings on your PC.
@@ -564,3 +573,21 @@ iPhone 已断开，正在自动重连	iPhone disconnected. Reconnecting.
 无法在文件资源管理器中显示文件，请重试	Could not show the file in File Explorer. Try again.
 仅显示首个可用文件夹中的本机文件，其他文件已跳过	Showing local files in the first available folder. Other files were skipped.
 只在电脑上	Only on this PC
+
+已连接 {count} 台	{count} connected
+发送到 {count} 台设备	Send to {count} devices
+手机之间自动同步	Sync between iPhones
+通过电脑转发文字和图片，遵循下方内容设置	Relay allowed text and images via this PC
+自动同步	Automatic sync
+任意手机复制，电脑直接粘贴	Copy on any iPhone and paste on this PC
+电脑复制，所有已连接的手机都能粘贴	Copy here and paste on every connected iPhone
+筛选只影响历史显示	Filters only change the history view
+历史 iPhone	Previous iPhone
+所有 iPhone	All iPhones
+全部设备	All devices
+我的设备	My devices
+＋ 添加设备	＋ Add device
+选择接收设备	Choose recipients
+无线	Wi-Fi
+无法启动设备连接，请重试	Could not start the connection. Try again.
+用数据线连接新 iPhone 并解锁。添加后沿用当前同步设置，包括已允许的密码管理器内容。	Connect and unlock the new iPhone via USB. Your sync settings will apply, including password manager copies if allowed.

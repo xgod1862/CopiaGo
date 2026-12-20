@@ -69,11 +69,11 @@ pub(super) fn prepare(
 
 impl Host<'_> {
     pub(in crate::gui) fn retry_batch_item(&mut self, id: u64, index: usize) {
-        if self.settings.settings().file_shortcut
+        if self.phone.settings.settings().file_shortcut
             // Any unsaved row of the finished batch can be retried, not only the first failure.
-            && matches!(&self.sender.task, Task::Finished {retry: Some((Retry::Item(_), _)), ..})
-            && let Some(request) = self.sender.task.retry(id)
-            && let Some(batch) = self.sender.batch.as_ref().and_then(|b| b.retry(index))
+            && matches!(&self.phone.sender.task, Task::Finished {retry: Some((Retry::Item(_), _)), ..})
+            && let Some(request) = self.phone.sender.task.retry(id)
+            && let Some(batch) = self.phone.sender.batch.as_ref().and_then(|b| b.retry(index))
         {
             diagnostic::event(format_args!(
                 "event=file_batch id={id} stage=retry item={}",
@@ -88,14 +88,14 @@ impl Host<'_> {
             id: current,
             request,
             phase,
-        } = &mut self.sender.task
+        } = &mut self.phone.sender.task
         else {
             return;
         };
         if *current != id {
             return;
         }
-        let Some(batch) = &self.sender.batch else {
+        let Some(batch) = &self.phone.sender.batch else {
             return;
         };
         // Wake the device before formatting results or writing diagnostics.
@@ -145,7 +145,7 @@ impl Host<'_> {
         let rejected = matches!(phase, Phase::Preparing(_))
             .then(|| batch.rejected_source())
             .flatten();
-        self.sender.track.finish_batch(
+        self.phone.sender.track.finish_batch(
             rejected,
             reason.clone().filter(|_| retry.is_some()),
             cause == "cancelled",
@@ -192,11 +192,14 @@ impl Host<'_> {
                 self.history_page.mark_send(row, mark);
             }
         }
-        self.sender.task.finish(id, retry, (notice.clone(), tone));
+        self.phone
+            .sender
+            .task
+            .finish(id, retry, (notice.clone(), tone));
         // Seal the card's rows now: callers may drop the batch right after this.
         self.publish_card();
-        if matches!(self.sender.task, Task::Finished { retry: None, .. }) {
-            self.sender.batch = None;
+        if matches!(self.phone.sender.task, Task::Finished { retry: None, .. }) {
+            self.phone.sender.batch = None;
         }
         if !self.popup.visible() {
             self.notify(

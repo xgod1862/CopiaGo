@@ -17,7 +17,7 @@ use copiago_ui::{
     composition::{CompositionThread, POPUP_SETTINGS_CHANGED, PopupBounds, PopupHost, PopupScene},
     focus::{FocusElement, FocusEvent, FocusId, FocusRole},
     history::{HistoryAction, HistoryPage, HistoryTarget},
-    page_transition::{PageDirection, crossfade, transition_pages},
+    page_transition::{PageDirection, PageSlide, transition_pages},
     panel::{PanelLayout, PanelView, ThumbnailPixels, ThumbnailRequest},
     settings_page::{
         ControlRole, SettingsAction, SettingsLayout, SettingsScreen, SettingsState, SettingsView,
@@ -256,13 +256,15 @@ impl<'a> Popup<'a> {
         let previous = self.view.as_ref().unwrap();
         host.set_dismiss_on_focus_loss(screen != Screen::Guide && !self.held);
         let scene = host.scene().unwrap();
-        let view = PageView::new(scene, screen, &layout, &models, self.policy, now)?;
-        transition_pages(
+        let mut view = PageView::new(scene, screen, &layout, &models, self.policy, now)?;
+        view.slide = transition_pages(
             &view.animator,
             scene.content(),
             previous.visual(),
             view.visual(),
             direction,
+            previous.slide.as_ref(),
+            now,
         )?;
         self.view = Some(view);
         self.screen = screen;
@@ -296,19 +298,13 @@ impl<'a> Popup<'a> {
             } else {
                 next.restore_scroll(scroll, now)?;
             }
-            if recolor {
-                // Swap the entire retained tree in the same batch as the background.
-                // Crossfading would briefly put light labels on a light background.
-                attach(scene, &next)?;
-                scene.content().Children()?.Remove(view.visual())?;
-            } else {
-                crossfade(
-                    &next.animator,
-                    scene.content(),
-                    view.visual(),
-                    next.visual(),
-                )?;
+            // Only a theme or work-area change requires a new page. Exchange
+            // it atomically with the background, without a whole-panel flash.
+            if let Some(slide) = &view.slide {
+                slide.detach(scene.content())?;
             }
+            attach(scene, &next)?;
+            scene.content().Children()?.Remove(view.visual())?;
             *view = next;
             self.viewport = layout.viewport();
         } else {
@@ -599,6 +595,7 @@ impl<'a> Popup<'a> {
 
     fn handle_pointer_message(&mut self, message: &MSG, now: Instant) -> Result<Input> {
         let point = self.pointer_position(message);
+        let point = self.view.as_ref().unwrap().local(point, now);
         self.hover_pending = message.message == WM_MOUSEMOVE && self.pressed.is_none();
         let target = self.view.as_ref().unwrap().hit(point, now);
         self.selection_pointer(message, target, point, now)?;
@@ -692,9 +689,10 @@ impl<'a> Popup<'a> {
         if !std::mem::take(&mut self.hover_pending) || self.pressed.is_some() {
             return false;
         }
-        let target = self
-            .point
-            .and_then(|point| self.view.as_ref()?.hit(point, now));
+        let target = self.point.and_then(|point| {
+            let view = self.view.as_ref()?;
+            view.hit(view.local(point, now), now)
+        });
         page.hover(match target {
             Some(Target::History(target)) => Some(target),
             _ => None,
@@ -703,7 +701,7 @@ impl<'a> Popup<'a> {
 
     fn update_pointer(&mut self, now: Instant) -> Result<()> {
         if let Some(view) = self.view.as_mut() {
-            let point = self.point;
+            let point = self.point.map(|point| view.local(point, now));
             match &mut view.body {
                 Body::History(history) => {
                     let hovered = point.and_then(|point| history.hit(point, now));
@@ -753,6 +751,7 @@ impl<'a> Popup<'a> {
         self.check_text_drag()?;
         let host = self.host.as_ref().unwrap();
         let scene = host.scene().unwrap();
+        let focused = host.focused_element().and_then(|id| self.target(id));
         let view = self.view.as_mut().unwrap();
         let mut previous = std::mem::take(&mut self.targets);
         let mut id_for = |target| {
@@ -767,6 +766,10 @@ impl<'a> Popup<'a> {
             id
         };
         let mut elements = Vec::new();
+        let x = view.slide.as_ref().map_or(0., |slide| slide.x(now));
+        if x == 0. {
+            view.slide = None;
+        }
         match &mut view.body {
             Body::Settings(view) => {
                 for control in view.controls(now) {
@@ -789,7 +792,7 @@ impl<'a> Popup<'a> {
                 if self.text_drag.is_some()
                     && let Some(point) = self.point
                 {
-                    view.extend_text_selection(point, now)?;
+                    view.extend_text_selection(point - Vector2::new(x, 0.), now)?;
                 }
                 view.refresh_thumbnails(scene, models.history, now, thumbnail)?;
                 let controls = view.controls(now);
@@ -841,7 +844,23 @@ impl<'a> Popup<'a> {
                 }
             }
         }
-        host.set_focus_elements(elements)
+        if x != 0. {
+            let size = scene.content().Size()?;
+            let viewport = Rect::new(0., 0., size.X, size.Y);
+            for element in &mut elements {
+                element.bounds = element
+                    .bounds
+                    .and_then(|r| r.translated(Vector2::new(x, 0.)).intersect(viewport));
+            }
+        }
+        let moving = x != 0.
+            || match (&view.body, focused) {
+                (Body::Settings(view), Some(Target::Settings(action))) => {
+                    view.is_moving(action, now)
+                }
+                _ => false,
+            };
+        host.set_focus_elements_with_motion(elements, moving)
     }
 }
 
@@ -853,6 +872,13 @@ impl Drop for Popup<'_> {
 
 fn key_input(message: &MSG, screen: Screen, models: &Models<'_>) -> Input {
     let key = message.wParam.0 as u16;
+    if screen == Screen::History && models.history.overlay_open() {
+        return if key == 27 {
+            Input::Target(Target::History(HistoryTarget::DismissOverlay))
+        } else {
+            Input::Dispatch
+        };
+    }
     let target = match screen {
         Screen::History => match key {
             key if key == VK_UP.0 => return Input::MoveSelection(-1),
@@ -973,6 +999,7 @@ enum Body {
 }
 
 struct PageView {
+    slide: Option<PageSlide>,
     animator: Animator,
     body: Body,
 }
@@ -1004,7 +1031,11 @@ impl PageView {
                 geometry,
             )?)),
         };
-        Ok(Self { animator, body })
+        Ok(Self {
+            animator,
+            body,
+            slide: None,
+        })
     }
 
     fn visual(&self) -> &ContainerVisual {
@@ -1014,11 +1045,11 @@ impl PageView {
         }
     }
 
-    /// Whether `refresh` can apply a layout whose viewport moved. Only the history page
-    /// can move its list in place, so transfer progress does not rebuild the page.
+    /// The settings rows and history viewport both reflow in place.
     fn can_refresh(&self, layout: &Layout) -> bool {
         match (&self.body, layout) {
             (Body::History(view), Layout::History(layout)) => view.can_refresh(layout),
+            (Body::Settings(_), Layout::Settings(_)) => true,
             _ => false,
         }
     }
@@ -1042,6 +1073,10 @@ impl PageView {
             }
             _ => unreachable!("layout belongs to the mounted page"),
         }
+    }
+
+    fn local(&self, point: Vector2, now: Instant) -> Vector2 {
+        point - Vector2::new(self.slide.as_ref().map_or(0., |s| s.x(now)), 0.)
     }
 
     fn hit(&self, point: Vector2, now: Instant) -> Option<Target> {

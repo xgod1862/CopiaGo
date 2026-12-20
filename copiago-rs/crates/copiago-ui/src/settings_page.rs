@@ -33,8 +33,10 @@ pub enum SettingSwitch {
     Pull,
     Push,
     PushMarked,
+    Relay,
     History,
     PcHistory,
+    AllHistory,
     Startup,
     Notifications,
     UpdateCheck,
@@ -65,6 +67,8 @@ impl SyncDirection {
 /// A control's stable identity and the action sent by input or accessibility.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsAction {
+    AddPhone,
+    ManagePhone(i64),
     ShowFileShortcut,
     ConfirmFileShortcut,
     ConfirmUnifiedShortcut,
@@ -261,7 +265,7 @@ impl ConnectionState {
             && self.phase.busy()
         {
             return Message::new(match stage {
-                DdiStage::Download => "正在下载 iPhone 开发组件…",
+                DdiStage::Download => "正在将 iPhone 开发组件下载到电脑…",
                 DdiStage::Sign => "正在请求 Apple 签名…",
                 DdiStage::Install => "正在将开发者镜像安装到 iPhone…",
             });
@@ -284,8 +288,26 @@ impl ConnectionState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneView {
+    pub key: i64,
+    pub title: String,
+    pub detail: String,
+    pub online: bool,
+    pub file_busy: bool,
+}
+
+impl PhoneView {
+    pub(crate) fn can_receive_file(&self) -> bool {
+        self.online && !self.file_busy
+    }
+}
+
 /// State lasting across popup hides and scene rebuilds.
 pub struct SettingsState {
+    profile: Option<PathBuf>,
+    pub phones: Vec<PhoneView>,
+    pub managing: Option<i64>,
     data_dir: PathBuf,
     settings: Settings,
     version: String,
@@ -307,6 +329,9 @@ impl SettingsState {
     pub fn load(data_dir: impl Into<PathBuf>, version: impl Into<String>) -> Self {
         let data_dir = data_dir.into();
         Self {
+            profile: None,
+            phones: vec![],
+            managing: None,
             settings: Settings::load(&data_dir),
             data_dir,
             version: version.into(),
@@ -328,9 +353,23 @@ impl SettingsState {
         &self.settings
     }
 
+    pub fn bind_profile(&mut self, profile: PathBuf) {
+        self.profile = Some(profile);
+        self.reload();
+    }
+
+    fn load_shortcut(&mut self) {
+        if let Some(profile) = &self.profile {
+            let device = Settings::load(profile);
+            self.settings.file_shortcut = device.file_shortcut;
+            self.settings.unified_file_shortcut = device.unified_file_shortcut;
+        }
+    }
+
     /// Re-read after a history-page action or another host-owned settings write.
     pub fn reload(&mut self) {
         self.settings = Settings::load(&self.data_dir);
+        self.load_shortcut();
         if !self.settings.update_check {
             self.update = None;
         }
@@ -505,9 +544,11 @@ impl SettingsState {
             SettingSwitch::ZipSingleFile => self.settings.zip_single_file,
             SettingSwitch::Pull => self.settings.pull,
             SettingSwitch::Push => self.settings.push,
+            SettingSwitch::Relay => self.settings.relay,
             SettingSwitch::PushMarked => self.settings.push_marked,
             SettingSwitch::History => self.settings.history,
             SettingSwitch::PcHistory => self.settings.pc_history,
+            SettingSwitch::AllHistory => self.settings.history || self.settings.pc_history,
             SettingSwitch::Startup => {
                 return match self.startup {
                     StartupState::Unavailable => (false, false),
@@ -643,7 +684,9 @@ impl SettingsState {
                 return None;
             }
             // Resolved into a shortcut action before this match.
-            SettingsAction::FileMode(_) => return None,
+            SettingsAction::FileMode(_)
+            | SettingsAction::AddPhone
+            | SettingsAction::ManagePhone(_) => return None,
             SettingsAction::ConfirmFileShortcut | SettingsAction::ConfirmUnifiedShortcut => {
                 let unified = action == SettingsAction::ConfirmUnifiedShortcut;
                 // Closing the guide for the current protocol must not retire a
@@ -677,9 +720,11 @@ impl SettingsState {
                     SettingSwitch::ZipSingleFile => SettingsChange::ZipSingleFile(value),
                     SettingSwitch::Pull => SettingsChange::Pull(value),
                     SettingSwitch::Push => SettingsChange::Push(value),
+                    SettingSwitch::Relay => SettingsChange::Relay(value),
                     SettingSwitch::PushMarked => SettingsChange::PushMarked(value),
                     SettingSwitch::History => SettingsChange::History(value),
                     SettingSwitch::PcHistory => SettingsChange::PcHistory(value),
+                    SettingSwitch::AllHistory => SettingsChange::AllHistory(value),
                     SettingSwitch::Notifications => SettingsChange::Notifications(value),
                     SettingSwitch::UpdateCheck => SettingsChange::UpdateCheck(value),
                     SettingSwitch::Startup => unreachable!("startup is handled by the host"),
@@ -774,7 +819,7 @@ impl SettingsState {
             }
             SettingsAction::Back => {
                 self.cancel_confirmation();
-                if self.connection.show_guide() {
+                if self.connection.show_guide() && self.phones.iter().all(|phone| !phone.online) {
                     SettingsEffect::ShowPairingGuide
                 } else {
                     SettingsEffect::ShowHistory
@@ -796,9 +841,24 @@ impl SettingsState {
     }
 
     fn save(&mut self, change: SettingsChange) -> Option<SettingsEffect> {
-        match Settings::update(&self.data_dir, change.clone()) {
+        let per_phone = matches!(
+            change,
+            SettingsChange::FileShortcut(_) | SettingsChange::ConfirmUnifiedShortcut
+        ) && self.profile.is_some();
+        let dir = if per_phone {
+            self.profile.as_ref().unwrap()
+        } else {
+            &self.data_dir
+        };
+        match Settings::update(dir, change.clone()) {
             Ok(settings) => {
-                self.settings = settings;
+                if per_phone {
+                    self.settings.file_shortcut = settings.file_shortcut;
+                    self.settings.unified_file_shortcut = settings.unified_file_shortcut;
+                } else {
+                    self.settings = settings;
+                    self.load_shortcut();
+                }
                 if !self.settings.update_check {
                     self.update = None;
                 }
@@ -808,7 +868,9 @@ impl SettingsState {
                 self.notice = Some(Message::new(match change {
                     SettingsChange::Theme(_) => "无法保存主题设置",
                     SettingsChange::Language(_) => "无法保存语言设置",
-                    SettingsChange::History(_) | SettingsChange::PcHistory(_) => "无法保存历史设置",
+                    SettingsChange::History(_)
+                    | SettingsChange::PcHistory(_)
+                    | SettingsChange::AllHistory(_) => "无法保存历史设置",
                     SettingsChange::Notifications(_) => "无法保存通知设置",
                     SettingsChange::UpdateCheck(_) => "无法保存更新设置",
                     _ => "无法保存同步设置",

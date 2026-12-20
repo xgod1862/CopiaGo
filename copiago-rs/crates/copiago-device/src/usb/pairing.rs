@@ -93,12 +93,14 @@ pub(crate) async fn pair_over_usb(
     arrival: &Notify,
     data_dir: &Path,
     allow_developer_setup: bool,
+    phone_key: Option<i64>,
     prompt: impl Fn(Message) -> ControlFlow<()>,
 ) -> Result<DeviceInfo, PairingError> {
     // idevice diagnostics include the underlying pairing payloads.
     async {
-        let provider = pairing_provider(addr, arrival, &prompt).await?;
-        let result = pair(&provider, data_dir, prompt).await;
+        let provider =
+            pairing_provider(addr, arrival, phone_key.map(|_| data_dir), &prompt).await?;
+        let result = pair(&provider, phone_key, data_dir, prompt).await;
         if allow_developer_setup
             && matches!(
                 result,
@@ -114,18 +116,37 @@ pub(crate) async fn pair_over_usb(
     .await
 }
 
+// Filter every enumeration, including those following an arrival notification.
+// A phone already managed by its own worker may stay attached during pairing.
+async fn available_provider(
+    addr: &UsbmuxdAddr,
+    enrollment: Option<&Path>,
+) -> Result<UsbmuxdProvider, UsbProbeError> {
+    let Some(root) = enrollment else {
+        return single_usb_provider(addr).await;
+    };
+    let mut devices = super::list_usb_devices(addr).await?;
+    devices.retain(|d| matches!(crate::profiles::enrolled(root, &d.udid), Ok(false)));
+    match devices.as_slice() {
+        [d] => Ok(d.to_provider(addr.clone(), "CopiaGo")),
+        [] => Err(UsbProbeError::NoUsbDevice),
+        _ => Err(UsbProbeError::MultipleUsbDevices(devices.len())),
+    }
+}
+
 /// After installing Apple support its port can be ready before the USB
 /// interfaces bind. Only wait during an explicit pairing, never on Wi-Fi
 /// fallback or on an ambiguous device list.
 pub(super) async fn pairing_provider(
     addr: &UsbmuxdAddr,
     arrival: &Notify,
+    enrollment: Option<&Path>,
     prompt: &impl Fn(Message) -> ControlFlow<()>,
 ) -> Result<UsbmuxdProvider, PairingError> {
     let started = tokio::time::Instant::now();
     let mut arrivals = 0;
     let mut polls = 0;
-    let first = single_usb_provider(addr).await;
+    let first = available_provider(addr, enrollment).await;
     let (provider, timed_out) = if matches!(first, Err(UsbProbeError::NoUsbDevice)) {
         if prompt(message!(
             "正在等待 Apple 服务识别 iPhone。请解锁手机，重新插拔数据线，识别后会自动继续。"
@@ -141,7 +162,7 @@ pub(super) async fn pairing_provider(
                     () = arrival.notified() => arrivals += 1,
                     () = sleep(Duration::from_secs(1)) => polls += 1,
                 }
-                match single_usb_provider(addr).await {
+                match available_provider(addr, enrollment).await {
                     Err(UsbProbeError::NoUsbDevice) => continue,
                     other => return other,
                 }
@@ -172,6 +193,7 @@ pub(super) async fn pairing_provider(
 
 async fn pair(
     provider: &UsbmuxdProvider,
+    phone_key: Option<i64>,
     data_dir: &Path,
     prompt: impl Fn(Message) -> ControlFlow<()>,
 ) -> Result<DeviceInfo, PairingError> {
@@ -196,18 +218,31 @@ async fn pair(
     if prompt(message!("已确认 iPhone 信任，正在准备无线配对…")).is_break() {
         return Err(PairingError::Stopped);
     }
-    let info = device_info::read_lockdown(&mut lockdown, data_dir).await;
+    let profile = phone_key.map(|key| crate::profiles::phone_dir(data_dir, key));
+    let info_dir = profile.as_deref().unwrap_or(data_dir);
+    let info = device_info::read_lockdown(&mut lockdown, info_dir).await;
     // Older phones would otherwise fail at the next step with a generic message that
     // no retry can fix. An unreadable version is not treated as too old.
     if ios_major(&info.os_version).is_some_and(|major| major < MIN_IOS_MAJOR) {
         return Err(PairingError::UnsupportedIos);
     }
-    let _ = info.save(data_dir);
+    let _ = info.save(info_dir);
     enable_wifi_connections(&mut lockdown).await?;
 
     // A second setup may have finished since the worker last checked its records.
     match std::fs::metadata(&remote_path) {
-        Ok(metadata) if metadata.is_file() => return Ok(info),
+        Ok(metadata) if metadata.is_file() => {
+            if let Some(key) = phone_key {
+                if !matches!(
+                    crate::profiles::enrolled(data_dir, &provider.udid),
+                    Ok(false)
+                ) {
+                    return Err(PairingError::Failed);
+                }
+                crate::profiles::enroll(&remote_path, key).map_err(|_| PairingError::Failed)?;
+            }
+            return Ok(info);
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         _ => return Err(PairingError::Failed),
     }
@@ -228,6 +263,9 @@ async fn pair(
     // Do not request createRemoteUnlockKey: reconnecting never uses it, and a stored
     // remote unlock credential would only add risk to this PC's data.
     save_remote_record(&remote_path, pairing).map_err(|_| PairingError::Failed)?;
+    if let Some(key) = phone_key {
+        crate::profiles::enroll(&remote_path, key).map_err(|_| PairingError::Failed)?;
+    }
     Ok(info)
 }
 

@@ -766,6 +766,88 @@ async fn usb_detach_retries_wifi_and_healthy_wifi_ignores_cable_changes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn multi_device_usb_interruption_does_not_stall_or_restart_wifi_peer() {
+    // Pin each backend to one record. Two unmodified NativeDevices sharing a
+    // directory would both run the same single-phone selection policy.
+    let a = FakePhone::new(
+        Some(PHONE),
+        [
+            Session::Failure(OFFLINE),
+            Session::SlowSet,
+            Session::Connected,
+        ],
+    );
+    let b = FakePhone::new(None, [Session::SlowPull]);
+    b.record.set(Ok(OTHER));
+    let (send_a, mut commands_a) = mpsc::channel(4);
+    let (send_b, mut commands_b) = mpsc::channel(4);
+    let (detach, detached) = mpsc::channel(1);
+    let mut inputs_a = rig(&mut commands_a, (), Some(detached));
+    let mut inputs_b = rig(&mut commands_b, (), None);
+    let (events, mut results) = mpsc::unbounded_channel();
+    let collect = |phone| {
+        let events = events.clone();
+        move |event| {
+            if let DeviceEvent::PushResult(id, result) = event {
+                events.send((phone, id, result)).unwrap();
+            }
+            ControlFlow::Continue(())
+        }
+    };
+    let (states, mut statuses) = mpsc::unbounded_channel();
+    let status_a = collect_status(states);
+    let result_a = collect(PHONE);
+    let emit_a = |event| match event {
+        DeviceEvent::Status(..) => status_a(event),
+        _ => result_a(event),
+    };
+    let emit_b = collect(OTHER);
+    let verify = async {
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connected { wireless: false }).await;
+        b.request_started.notified().await;
+        b.release_request.notify_one();
+
+        // Deliberately reuse an ID across workers. Only A's write is blocked.
+        let push = |text: &str, id| DeviceCommand::Push(Clip::Text(text.into()), Some(id));
+        send_a.try_send(push("A", 1)).unwrap();
+        a.request_started.notified().await;
+        send_b.try_send(push("B", 1)).unwrap();
+        assert_eq!(results.recv().await, Some((OTHER, Some(1), Ok(()))));
+
+        a.attached.set(None);
+        detach.try_send(USB_ID).unwrap();
+        status(&mut statuses, ConnState::Waiting).await;
+        assert_eq!(
+            results.recv().await,
+            Some((PHONE, Some(1), Err(PasteboardError::Disconnected)))
+        );
+        send_b.try_send(push("B again", 2)).unwrap();
+        assert_eq!(results.recv().await, Some((OTHER, Some(2), Ok(()))));
+        status(&mut statuses, ConnState::Connecting).await;
+        status(&mut statuses, ConnState::Connected { wireless: true }).await;
+        drop((send_a, send_b));
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            run(&a, &mut inputs_a, &emit_a),
+            run(&b, &mut inputs_b, &emit_b),
+            verify
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        a.attempts(),
+        [Transport::Wifi, Transport::Usb(USB_ID), Transport::Wifi]
+    );
+    assert_eq!(b.attempts(), [Transport::Wifi]);
+    assert!(a.pushed.into_inner() == [Clip::Text("A".into())]);
+    assert!(b.pushed.into_inner() == [Clip::Text("B".into()), Clip::Text("B again".into())]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pushes_queued_during_a_slow_pull_are_delivered_fifo() {
     let phone = FakePhone::new(None, [Session::SlowPull]);
     let (send, mut commands) = mpsc::channel(4);

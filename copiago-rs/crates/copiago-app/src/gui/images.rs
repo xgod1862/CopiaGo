@@ -9,8 +9,9 @@ use crate::window::WindowWaker;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
-    Phone,
-    HeldHistory,
+    Phone(i64),
+    HeldHistory(i64),
+    Relay(i64),
     CopyHistory,
     ReadWindows,
     SendHistory,
@@ -56,7 +57,7 @@ impl<T: Send + 'static> Queue<T> {
     pub(super) fn invalidate_history(&mut self, source: Source) {
         let revision = match source {
             Source::Phone => {
-                self.cancel(Operation::HeldHistory);
+                self.cancel_matching(|op| matches!(op, Operation::HeldHistory(_)));
                 &mut self.phone_history
             }
             Source::Pc => &mut self.pc_history,
@@ -65,9 +66,13 @@ impl<T: Send + 'static> Queue<T> {
     }
 
     pub(super) fn cancel(&mut self, op: Operation) {
-        self.waiting.retain(|(queued, _)| *queued != op);
+        self.cancel_matching(|queued| queued == op);
+    }
+
+    pub(super) fn cancel_matching(&mut self, matches_op: impl Fn(Operation) -> bool) {
+        self.waiting.retain(|(queued, _)| !matches_op(*queued));
         if let Some((active, _)) = &mut self.running
-            && *active == Some(op)
+            && active.is_some_and(matches_op)
         {
             // Keep the receiver until WIC finishes so no second decoder can start.
             *active = None;
@@ -124,16 +129,21 @@ impl Images {
         );
     }
 
-    pub(super) fn phone_changed(&mut self) {
-        self.cancel(Operation::Phone);
-        self.cancel(Operation::HeldHistory);
+    pub(super) fn cancel_phone(&mut self, key: i64) {
+        self.cancel(Operation::Phone(key));
+        self.cancel(Operation::HeldHistory(key));
+        self.cancel(Operation::Relay(key));
+    }
+
+    pub(super) fn phone_changed(&mut self, key: i64) {
+        self.cancel_phone(key);
         // A slow PC conversion must not send the previous image back over a
         // newer phone copy, even before that copy reaches the Windows clipboard.
         self.cancel(Operation::ReadWindows);
     }
 
-    pub(super) fn cancel_session(&mut self) {
-        self.phone_changed();
+    pub(super) fn cancel_session(&mut self, key: i64) {
+        self.phone_changed(key);
         self.cancel(Operation::SendHistory);
     }
 }
@@ -182,7 +192,7 @@ mod tests {
         let mut queue = Queue::new(WindowWaker::default());
         let (tx, rx) = mpsc::channel();
         queue.push(
-            Operation::Phone,
+            Operation::Phone(1),
             Box::new(move || {
                 assert_ne!(ui, thread::current().id());
                 rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -191,10 +201,10 @@ mod tests {
         );
         assert_eq!(queue.poll().unwrap(), None);
         queue.push(
-            Operation::Phone,
+            Operation::Phone(1),
             Box::new(|| panic!("obsolete request started")),
         );
-        queue.push(Operation::Phone, Box::new(|| 3));
+        queue.push(Operation::Phone(1), Box::new(|| 3));
         queue.push(Operation::ReadWindows, Box::new(|| 4));
         assert_eq!(queue.waiting.len(), 2);
         assert_eq!(queue.poll().unwrap(), None);
@@ -210,7 +220,10 @@ mod tests {
             let mut queue = Queue::new(WindowWaker::default());
             let phone = queue.history_revision(Source::Phone);
             let pc = queue.history_revision(Source::Pc);
-            queue.push(Operation::Phone, Box::new(move || (Source::Phone, phone)));
+            queue.push(
+                Operation::Phone(1),
+                Box::new(move || (Source::Phone, phone)),
+            );
             queue.push(Operation::ReadWindows, Box::new(move || (Source::Pc, pc)));
             assert!(queue.poll().unwrap().is_none());
             queue.invalidate_history(source);
@@ -229,7 +242,7 @@ mod tests {
     #[test]
     fn clearing_pc_history_keeps_held_phone_history_until_its_own_clear() {
         let mut queue = Queue::new(WindowWaker::default());
-        queue.push(Operation::HeldHistory, Box::new(|| ()));
+        queue.push(Operation::HeldHistory(1), Box::new(|| ()));
         queue.invalidate_history(Source::Pc);
         assert!(queue.pending());
         queue.invalidate_history(Source::Phone);
@@ -242,7 +255,7 @@ mod tests {
             let mut queue = Queue::new(WindowWaker::default());
             let (release, wait) = mpsc::channel();
             queue.push(
-                Operation::HeldHistory,
+                Operation::HeldHistory(1),
                 Box::new(move || {
                     wait.recv_timeout(Duration::from_secs(2)).unwrap();
                     "history"
@@ -255,7 +268,7 @@ mod tests {
                 release.send(()).unwrap();
                 assert_eq!(next(&mut queue), "history");
             }
-            queue.push(Operation::Phone, Box::new(|| "publish"));
+            queue.push(Operation::Phone(1), Box::new(|| "publish"));
             if stage < 2 {
                 release.send(()).unwrap();
                 assert_eq!(next(&mut queue), "history");
@@ -269,25 +282,45 @@ mod tests {
     fn a_new_phone_copy_prevents_an_older_windows_image_from_being_pushed_back() {
         let mut queue = Images::new(WindowWaker::default());
         queue.submit(Operation::ReadWindows, || (), |_, _, _| {});
-        queue.submit(Operation::Phone, || (), |_, _, _| {});
-        queue.submit(Operation::HeldHistory, || (), |_, _, _| {});
-        queue.phone_changed();
+        queue.submit(Operation::Phone(1), || (), |_, _, _| {});
+        queue.submit(Operation::HeldHistory(1), || (), |_, _, _| {});
+        queue.phone_changed(1);
         assert!(!queue.pending());
+    }
+
+    #[test]
+    fn multi_device_retiring_phone_does_not_drop_sibling_image_or_history() {
+        let mut queue = Images::new(WindowWaker::default());
+        for key in [1, 2] {
+            for op in [
+                Operation::Phone(key),
+                Operation::HeldHistory(key),
+                Operation::Relay(key),
+            ] {
+                queue.submit(op, || (), |_, _, _| {});
+            }
+        }
+        queue.cancel_phone(1);
+        assert_eq!(queue.waiting.len(), 3);
+        queue.invalidate_history(Source::Phone);
+        assert_eq!(queue.waiting.len(), 2);
+        assert!(queue.waiting[0].0 == Operation::Phone(2));
+        assert!(queue.waiting[1].0 == Operation::Relay(2));
     }
 
     #[test]
     fn session_change_discards_phone_work_but_preserves_an_explicit_local_copy() {
         let mut queue = Images::new(WindowWaker::default());
         for op in [
-            Operation::Phone,
-            Operation::HeldHistory,
+            Operation::Phone(1),
+            Operation::HeldHistory(1),
             Operation::ReadWindows,
             Operation::SendHistory,
             Operation::CopyHistory,
         ] {
             queue.submit(op, || (), |_, _, _| {});
         }
-        queue.cancel_session();
+        queue.cancel_session(1);
         assert_eq!(queue.waiting.len(), 1);
         assert!(queue.waiting[0].0 == Operation::CopyHistory);
     }
@@ -308,7 +341,7 @@ mod tests {
         let mut queue = Queue::new(window.waker());
         let started = Instant::now();
         queue.push(
-            Operation::Phone,
+            Operation::Phone(1),
             Box::new(move || {
                 let staged = PreparedImage::new(&bytes);
                 let preview = super::super::sync::prepare_thumbnail(&bytes, true).unwrap();

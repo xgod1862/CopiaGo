@@ -24,7 +24,7 @@ mod preview {
     use copiago_ui::{
         animation::{Animator, MotionPolicy},
         composition::{CompositionThread, POPUP_SETTINGS_CHANGED, PopupHost, PopupScene},
-        page_transition::{PageDirection, transition_pages},
+        page_transition::{PageDirection, PageSlide, transition_pages},
         settings_page::{
             ConnectionPhase, ConnectionState, DriverState, SettingSwitch, SettingsAction,
             SettingsEffect, SettingsLayout, SettingsScreen, SettingsState, SettingsView,
@@ -82,6 +82,7 @@ mod preview {
         animator: Animator,
         layer: ContainerVisual,
         view: SettingsView,
+        slide: Option<PageSlide>,
         pressed: Option<SettingsAction>,
     }
 
@@ -103,6 +104,7 @@ mod preview {
                 animator,
                 layer,
                 view,
+                slide: None,
                 pressed: None,
             })
         }
@@ -116,12 +118,14 @@ mod preview {
         ) -> Result<()> {
             let now = Instant::now();
             let view = SettingsView::new(scene, &self.animator, state, screen, now)?;
-            transition_pages(
+            self.slide = transition_pages(
                 &self.animator,
                 &self.layer,
                 self.view.visual(),
                 view.visual(),
                 direction,
+                self.slide.as_ref(),
+                now,
             )?;
             self.view = view;
             self.pressed = None;

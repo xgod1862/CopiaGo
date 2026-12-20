@@ -29,8 +29,8 @@ mod transport;
 
 pub(crate) use record::identity::WirelessIdentity;
 pub(crate) use record::{
-    PairedDevice, choose_paired_device, find_paired_device, forget_remote_records, host_identifier,
-    paired_devices, save_remote_record, windows_hostname,
+    PairedDevice, choose_paired_device, find_paired_device, forget_one, forget_remote_records,
+    host_identifier, paired_devices, save_remote_record, windows_hostname,
 };
 /// Whether there are saved records to show in the desktop connection settings.
 pub fn has_pairing_records(data_dir: &Path) -> bool {

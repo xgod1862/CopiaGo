@@ -77,7 +77,7 @@ fn initial_pairing_allows_time_for_the_new_service_to_enumerate() {
         ])
         .await;
         let local = LocalFixture::new();
-        let result = pair_over_usb(&addr, &Notify::new(), &local.root, true, |_| {
+        let result = pair_over_usb(&addr, &Notify::new(), &local.root, true, Some(17), |_| {
             ControlFlow::Continue(())
         })
         .await;
@@ -102,13 +102,46 @@ fn an_arrival_rechecks_the_full_list_before_trust() {
             arrival.notify_one();
             ControlFlow::Continue(())
         };
-        let ready = pairing::pairing_provider(&addr, &arrival, &prompt);
+        let ready = pairing::pairing_provider(&addr, &arrival, None, &prompt);
         let provider = timeout(Duration::from_millis(800), ready)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(provider.udid, UDID);
         task.await.unwrap();
+    });
+}
+
+#[test]
+fn multi_device_arrival_excludes_an_already_enrolled_usb_phone() {
+    run(async {
+        let local = LocalFixture::new();
+        let record = local
+            .root
+            .join(DEVICE_DATA_DIR)
+            .join(format!("remote_{UDID}.plist"));
+        fs::write(&record, b"fixture").unwrap();
+        crate::profiles::enroll(&record, 17).unwrap();
+        let new_serial = "00008030-001234567890ABCE";
+        let (addr, task) = mock_device_lists(vec![
+            vec![mux_device(1, "USB")],
+            vec![mux_device(1, "USB"), mux_device_for(2, "USB", new_serial)],
+        ])
+        .await;
+        let arrival = Notify::new();
+        let prompt = |_| {
+            arrival.notify_one();
+            ControlFlow::Continue(())
+        };
+        let ready = pairing::pairing_provider(&addr, &arrival, Some(&local.root), &prompt);
+        let provider = timeout(Duration::from_millis(800), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(provider.udid, new_serial);
+        task.await.unwrap();
+        fs::remove_file(record.with_extension("slot")).unwrap();
+        fs::remove_file(record).unwrap();
     });
 }
 
@@ -122,7 +155,7 @@ fn pairing_stops_before_trust_or_writes_when_usb_selection_is_ambiguous() {
         ] {
             let multiple = devices.len() > 1;
             let (addr, task) = mock_device_lists(vec![devices]).await;
-            let result = pair_over_usb(&addr, &Notify::new(), &local.root, true, |_| {
+            let result = pair_over_usb(&addr, &Notify::new(), &local.root, true, Some(17), |_| {
                 ControlFlow::Break(())
             })
             .await;

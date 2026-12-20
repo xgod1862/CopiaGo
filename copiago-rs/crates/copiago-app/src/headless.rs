@@ -81,24 +81,51 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
         format_args!("pull={} push={}", settings.pull, settings.push),
     );
 
-    let sync = ClipboardSync::new(settings, clipboard.sequence_number());
-    let worker = DeviceWorker::start(data_dir, options, window.waker())
+    let (dispatch, events) = mpsc::channel();
+    let mut peers = HashMap::new();
+    let keys =
+        copiago_device::phone_keys(&data_dir).map_err(|e| HostError::os("load_phones", e))?;
+    if keys.is_empty() {
+        return Err(HostError::new("pair_in_desktop_first"));
+    }
+    for key in keys {
+        let worker = DeviceWorker::start_routed(
+            data_dir.clone(),
+            DeviceRunOptions {
+                phone_key: Some(key),
+                ..options
+            },
+            window.waker(),
+            dispatch.clone(),
+        )
         .map_err(|error| HostError::os("start_device_thread", error))?;
-
+        peers.insert(
+            key,
+            Peer {
+                worker,
+                online: false,
+                outgoing: ClipboardSync::new(settings.clone(), 0),
+                pending_offer: PendingOffer::default(),
+                target_epoch: 0,
+                downloads: HashMap::new(),
+            },
+        );
+    }
+    let sync = ClipboardSync::new(settings, clipboard.sequence_number());
     let mut host = Host {
         clipboard,
         sync,
-        worker: &worker,
+        peers,
+        events,
         file_answers,
-        pending_offer: PendingOffer::default(),
-        target_epoch: 0,
-        downloads: HashMap::new(),
         log,
     };
     let result = host.message_loop(&window);
-    worker
-        .shutdown()
-        .map_err(|error| HostError::os("stop_device_thread", error))?;
+    for peer in host.peers.into_values() {
+        peer.worker
+            .shutdown()
+            .map_err(|error| HostError::os("stop_device_thread", error))?;
+    }
     result?;
     log.event("stopped", format_args!(""));
     Ok(())
@@ -107,13 +134,19 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
 struct Host<'a> {
     clipboard: Clipboard,
     sync: ClipboardSync,
-    worker: &'a DeviceWorker,
+    peers: HashMap<i64, Peer>,
+    events: mpsc::Receiver<crate::worker::RoutedEvent>,
     file_answers: Option<mpsc::Receiver<Answer>>,
+    log: &'a Log,
+}
+struct Peer {
+    worker: DeviceWorker,
+    online: bool,
+    outgoing: ClipboardSync,
     pending_offer: PendingOffer,
     target_epoch: u64,
     /// Windows clipboard sequence when each requested download began.
     downloads: HashMap<u64, u32>,
-    log: &'a Log,
 }
 
 impl Host<'_> {
@@ -125,8 +158,12 @@ impl Host<'_> {
             match event {
                 WindowEvent::Clipboard => self.on_windows_clipboard(),
                 WindowEvent::Device => {
-                    if let Ok(event) = self.worker.events.try_recv() {
-                        self.on_device_event(event);
+                    while let Ok((key, event)) = self.events.try_recv() {
+                        if let Some(mut peer) = self.peers.remove(&key) {
+                            self.on_device_event(&mut peer, event);
+                            self.peers.insert(key, peer);
+                            self.sync.connected(self.peers.values().any(|p| p.online));
+                        }
                     }
                 }
                 WindowEvent::Resume => {
@@ -143,7 +180,16 @@ impl Host<'_> {
                         self.signal(HostSignal::NetworkChanged);
                     }
                 }
-                WindowEvent::WorkerExited => return Err(HostError::new("device_thread_exited")),
+                WindowEvent::WorkerExited => {
+                    for peer in self.peers.values_mut().filter(|p| p.worker.stopped()) {
+                        peer.online = false;
+                        peer.pending_offer.clear();
+                    }
+                    self.sync.connected(self.peers.values().any(|p| p.online));
+                    if self.peers.values().all(|p| p.worker.stopped()) {
+                        return Err(HostError::new("device_thread_exited"));
+                    }
+                }
                 WindowEvent::Close | WindowEvent::Tray(_) | WindowEvent::Update => {}
                 WindowEvent::FileAnswer => {
                     if let Some(answer) = self
@@ -160,19 +206,21 @@ impl Host<'_> {
     }
 
     fn signal(&mut self, signal: HostSignal) {
-        if self.worker.signals.try_send(signal).is_ok() {
-            if signal.ends_session() {
-                self.sync.connected(false);
-                self.pending_offer.clear();
+        for peer in self.peers.values_mut() {
+            if peer.worker.signals.try_send(signal).is_ok() {
+                if signal.ends_session() {
+                    self.sync.connected(false);
+                    peer.online = false;
+                    peer.pending_offer.clear();
+                }
+                let event = match signal {
+                    HostSignal::Resumed => "resume",
+                    HostSignal::NetworkChanged => "network_changed",
+                };
+                self.log.event(event, format_args!(""));
             }
-            let event = match signal {
-                HostSignal::Resumed => "resume",
-                HostSignal::NetworkChanged => "network_changed",
-            };
-            self.log.event(event, format_args!(""));
         }
     }
-
     fn on_windows_clipboard(&mut self) {
         if !self
             .sync
@@ -191,52 +239,76 @@ impl Host<'_> {
         let Some((clip, kind, _)) = self.sync.read_windows(read) else {
             return;
         };
-        match self
-            .sync
-            .queue_push(clip, None, false, &self.worker.commands)
-        {
-            Ok(true) => self
-                .log
-                .event("push_queued", format_args!("kind={}", kind.as_str())),
-            Ok(false) => {}
-            Err(error) => {
-                let reason = match error {
-                    PushQueueError::Full => "queue_full",
-                    PushQueueError::Closed => "queue_closed",
-                };
-                self.log
-                    .event("push_failed", format_args!("reason={reason}"));
-            }
-        }
+        self.broadcast(clip, kind);
     }
-
-    fn on_device_event(&mut self, event: DeviceEvent) {
-        self.sync.observe_device_event(&event);
+    fn broadcast(&mut self, clip: Clip, kind: copiago_core::settings::SyncKind) {
+        let keys: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.online)
+            .map(|(key, _)| *key)
+            .collect();
+        crate::clipboard::fan_out(clip, keys, None, |key, copy| {
+            let peer = self.peers.get_mut(&key).unwrap();
+            match peer
+                .outgoing
+                .queue_push(copy, None, false, &peer.worker.commands)
+            {
+                Ok(true) => self
+                    .log
+                    .event("push_queued", format_args!("kind={}", kind.as_str())),
+                Ok(false) => {}
+                Err(error) => {
+                    let reason = match error {
+                        PushQueueError::Full => "queue_full",
+                        PushQueueError::Closed => "queue_closed",
+                    };
+                    self.log
+                        .event("push_failed", format_args!("reason={reason}"));
+                }
+            }
+        });
+    }
+    fn on_device_event(&mut self, peer: &mut Peer, event: DeviceEvent) {
+        peer.outgoing.observe_device_event(&event);
         match event {
             DeviceEvent::Status(ConnState::Connected { wireless }, _) => {
-                self.sync.connected(true);
+                peer.online = true;
                 let transport = if wireless { "wifi" } else { "usb" };
                 self.log
                     .event("connected", format_args!("transport={transport}"));
             }
             DeviceEvent::Status(state, _) => {
-                self.sync.connected(false);
-                self.pending_offer.clear();
+                peer.online = false;
+                peer.outgoing.allow_resend();
+                peer.pending_offer.clear();
                 self.log.event("status", format_args!("state={state:?}"));
             }
             DeviceEvent::Clip {
                 clip,
                 while_disconnected,
+                observed_at,
                 image_trace,
             } => {
-                self.pending_offer.clear();
-                self.on_phone_clipboard(clip, while_disconnected, image_trace);
+                let (stale, outgoing) = self.sync.plan_phone_copy(
+                    &clip,
+                    while_disconnected,
+                    observed_at,
+                    !self.peers.is_empty(),
+                    || self.clipboard.sequence_number(),
+                );
+                peer.pending_offer.clear();
+                peer.outgoing.allow_resend();
+                if let Some(copy) = outgoing {
+                    self.broadcast(copy, crate::clipboard::clip_kind(&clip));
+                }
+                self.on_phone_clipboard(clip, stale, image_trace);
             }
             DeviceEvent::FileWriteStarted(_) => {}
             DeviceEvent::FileTargetChanged(epoch) => {
-                self.target_epoch = epoch;
-                self.pending_offer.clear();
-                self.downloads.clear();
+                peer.target_epoch = epoch;
+                peer.pending_offer.clear();
+                peer.downloads.clear();
             }
             DeviceEvent::PushResult(_, Ok(())) => {
                 copiago_core::diagnostic::health::synced();
@@ -244,12 +316,12 @@ impl Host<'_> {
             }
             DeviceEvent::PushResult(_, Err(error)) => {
                 if error == PasteboardError::PushBusy {
-                    self.sync.allow_resend();
+                    peer.outgoing.allow_resend();
                 }
                 self.log
                     .event("push_failed", format_args!("reason={error}"));
             }
-            DeviceEvent::FileOffer(offer) => self.on_file_offer(offer),
+            DeviceEvent::FileOffer(offer) => self.on_file_offer(peer, offer),
             DeviceEvent::UploadProgress(..) | DeviceEvent::UploadResult(..) => {}
             DeviceEvent::FileProgress(id, progress) => self.log.event(
                 "file_progress",
@@ -258,14 +330,14 @@ impl Host<'_> {
                     progress.received_bytes, progress.total_bytes
                 ),
             ),
-            DeviceEvent::FileResult(id, result) => self.on_file_result(id, result),
-            DeviceEvent::ClipboardCleared => self.pending_offer.clear(),
+            DeviceEvent::FileResult(id, result) => self.on_file_result(peer, id, result),
+            DeviceEvent::ClipboardCleared => peer.pending_offer.clear(),
             DeviceEvent::Unsupported { .. } => {
-                self.pending_offer.clear();
+                peer.pending_offer.clear();
                 self.log.event("unsupported", format_args!(""));
             }
             DeviceEvent::RemoteClipboard => {
-                self.pending_offer.clear();
+                peer.pending_offer.clear();
                 self.log.event("remote_clipboard", format_args!(""));
             }
             DeviceEvent::ReadFailed { timed_out, .. } => {
@@ -290,8 +362,8 @@ impl Host<'_> {
         }
     }
 
-    fn on_file_offer(&mut self, offer: FileOffer) {
-        self.pending_offer.clear();
+    fn on_file_offer(&mut self, peer: &mut Peer, offer: FileOffer) {
+        peer.pending_offer.clear();
         let bytes = offer.size;
         match self.sync.decide_offer(bytes) {
             OfferDecision::Ignore => {}
@@ -303,11 +375,11 @@ impl Host<'_> {
                 ),
             ),
             OfferDecision::Receive => {
-                let id = self.pending_offer.allocate_id();
-                self.fetch_offer(offer, id);
+                let id = peer.pending_offer.allocate_id();
+                Self::fetch_offer(&self.clipboard, self.log, peer, offer, id);
             }
             OfferDecision::Confirm(reason) => {
-                let id = self.pending_offer.set(offer);
+                let id = peer.pending_offer.set(offer);
                 let reason = match reason {
                     Confirmation::AutoSyncOff => "auto_sync_off",
                     Confirmation::UnknownSize => "unknown_size",
@@ -329,7 +401,11 @@ impl Host<'_> {
     }
 
     fn on_file_answer(&mut self, answer: Answer) {
-        let Some(offer) = self.pending_offer.take(answer.id) else {
+        let Some((peer, offer)) = self
+            .peers
+            .values_mut()
+            .find_map(|p| p.pending_offer.take(answer.id).map(|o| (p, o)))
+        else {
             // Logged directly: a repeated answer for a download already under way must
             // not end that download's bookkeeping.
             self.log.event(
@@ -339,38 +415,40 @@ impl Host<'_> {
             return;
         };
         if answer.accept {
-            self.fetch_offer(offer, answer.id);
+            Self::fetch_offer(&self.clipboard, self.log, peer, offer, answer.id);
         } else {
             self.log
                 .event("file_ignored", format_args!("id={}", answer.id));
         }
     }
 
-    fn fetch_offer(&mut self, offer: FileOffer, id: u64) {
+    fn fetch_offer(clipboard: &Clipboard, log: &Log, peer: &mut Peer, offer: FileOffer, id: u64) {
         let bytes = offer.size;
-        match self
+        match peer
             .worker
             .commands
-            .try_send(DeviceCommand::FetchOffer(offer, id, self.target_epoch))
+            .try_send(DeviceCommand::FetchOffer(offer, id, peer.target_epoch))
         {
             Ok(()) => {
-                self.downloads.insert(id, self.clipboard.sequence_number());
-                self.log
-                    .event("file_requested", format_args!("id={id} bytes={bytes}"));
+                peer.downloads.insert(id, clipboard.sequence_number());
+                log.event("file_requested", format_args!("id={id} bytes={bytes}"));
             }
             Err(tokio_mpsc::error::TrySendError::Full(_)) => {
-                self.log
-                    .event("file_failed", format_args!("reason=queue_full"));
+                log.event("file_failed", format_args!("reason=queue_full"));
             }
             Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
-                self.log
-                    .event("file_failed", format_args!("reason=disconnected"));
+                log.event("file_failed", format_args!("reason=disconnected"));
             }
         }
     }
 
-    fn on_file_result(&mut self, id: u64, result: Result<ReceivedFile, FileTransferError>) {
-        let Some(started) = self.downloads.remove(&id) else {
+    fn on_file_result(
+        &mut self,
+        peer: &mut Peer,
+        id: u64,
+        result: Result<ReceivedFile, FileTransferError>,
+    ) {
+        let Some(started) = peer.downloads.remove(&id) else {
             return;
         };
         match result {
@@ -410,10 +488,7 @@ impl Host<'_> {
         while_disconnected: bool,
         mut trace: copiago_device::ImageTrace,
     ) {
-        match self
-            .sync
-            .receive_phone(clip, while_disconnected, self.clipboard.sequence_number())
-        {
+        match self.sync.receive_phone(clip, while_disconnected) {
             PhoneClip::Ignore => {}
             PhoneClip::Filtered(kind) => {
                 self.log.event(

@@ -94,6 +94,8 @@ impl HostSignals for () {
 /// Language and setup options for the device worker.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceRunOptions {
+    /// Desktop pairing identity. None retains the diagnostic single-device mode.
+    pub phone_key: Option<i64>,
     pub language: Language,
     /// Format generated file names using the saved preference present when the offer arrives.
     pub follow_saved_language: bool,
@@ -108,6 +110,7 @@ pub struct DeviceRunOptions {
 impl Default for DeviceRunOptions {
     fn default() -> Self {
         Self {
+            phone_key: None,
             language: LanguagePreference::System.resolve(),
             follow_saved_language: false,
             persist_device_data: true,

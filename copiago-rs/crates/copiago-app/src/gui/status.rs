@@ -74,7 +74,7 @@ impl ConnectionFeedback {
 
 impl Host<'_> {
     pub(super) fn device_event(&mut self, event: DeviceEvent, now: Instant) {
-        if self.settings.forgetting()
+        if self.phone.settings.forgetting()
             && !matches!(
                 event,
                 DeviceEvent::ForgetResult(_) | DeviceEvent::FileTargetChanged(_)
@@ -82,25 +82,35 @@ impl Host<'_> {
         {
             return;
         }
-        if self.clipboard_sync.observe_device_event(&event) {
-            self.images.phone_changed();
+        if self.phone.outgoing.observe_device_event(&event) {
+            self.images.cancel_phone(self.phone.key);
         }
+        if self.pending_source == Some(self.phone.key) {
+            self.clipboard_sync.observe_device_event(&event);
+        }
+        if matches!(event, DeviceEvent::Clip { .. }) {
+            self.phone.outgoing.allow_resend();
+            self.pending_source = Some(self.phone.key);
+        }
+
         match event {
             DeviceEvent::FileTargetChanged(epoch) => {
-                self.images.cancel_session();
-                self.offer.clear();
+                self.phone.offer.clear();
                 self.history_notice = None;
-                self.sender.switch_target(epoch);
-                self.history_page.clear_send_target();
+                self.invalidate_picker();
+                self.phone.sender.switch_target(epoch);
+                if self.peers.is_empty() {
+                    self.history_page.clear_send_target();
+                }
             }
             DeviceEvent::Status(state, detail) => self.connection_status(state, detail, now),
             DeviceEvent::DeviceInfo(info) => {
-                let mut connection = self.settings.connection().clone();
+                let mut connection = self.phone.settings.connection().clone();
                 if connection.device.is_some() {
                     connection.device = Some(info);
-                    self.settings.set_connection(connection);
+                    self.phone.settings.set_connection(connection);
                 } else {
-                    self.connection.pending_device = Some(info);
+                    self.phone.connection.pending_device = Some(info);
                 }
             }
             DeviceEvent::PairingPrompt(message) => {
@@ -112,9 +122,9 @@ impl Host<'_> {
                 ));
             }
             DeviceEvent::SetupProgress(stage, received) => {
-                let mut connection = self.settings.connection().clone();
+                let mut connection = self.phone.settings.connection().clone();
                 connection.progress = Some((stage, received));
-                self.settings.set_connection(connection);
+                self.phone.settings.set_connection(connection);
                 if let Some(total) = received.total_bytes {
                     diagnostic::event(format_args!(
                         "event=setup_progress stage={stage:?} bytes={} total={total}",
@@ -127,8 +137,9 @@ impl Host<'_> {
             DeviceEvent::Clip {
                 clip,
                 while_disconnected,
+                observed_at,
                 image_trace,
-            } => self.on_phone_copy(clip, while_disconnected, image_trace),
+            } => self.on_phone_copy(clip, while_disconnected, observed_at, image_trace),
             DeviceEvent::ClipboardCleared => {
                 self.invalidate_paste();
                 self.clear_waiting_offer();
@@ -184,7 +195,9 @@ impl Host<'_> {
                 self.invalidate_paste();
                 self.on_file_offer(offer);
             }
-            DeviceEvent::UploadProgress(id, progress) => self.sender.update_upload(id, progress),
+            DeviceEvent::UploadProgress(id, progress) => {
+                self.phone.sender.update_upload(id, progress)
+            }
             DeviceEvent::UploadResult(id, result) => self.upload_finished(id, result),
             DeviceEvent::FileProgress(id, progress) => self.on_file_progress(id, progress),
             DeviceEvent::FileResult(id, result) => self.on_file_result(id, result),
@@ -195,7 +208,7 @@ impl Host<'_> {
                 ));
             }
             DeviceEvent::PushResult(id, result) => self.on_push_result(id, result),
-            DeviceEvent::ForgetResult(success) => self.finish_forget(success, now),
+            DeviceEvent::ForgetResult(success) => self.finish_forget(success),
             DeviceEvent::Error(message) => {
                 self.notify(&message, true, NotificationKind::Standard);
                 self.set_status(message, StatusTone::Warning);
@@ -205,7 +218,7 @@ impl Host<'_> {
 
     fn connection_status(&mut self, state: ConnState, detail: Message, now: Instant) {
         let detail = self.network_hint(state, detail);
-        let mut connection = self.settings.connection().clone();
+        let mut connection = self.phone.settings.connection().clone();
         let previous = connection.phase;
         let phase = connection_phase(state);
         connection.phase = phase;
@@ -218,13 +231,14 @@ impl Host<'_> {
         // settled status other than the service failure ends the run. User-started
         // attempts and finished repairs clear the cache through refresh_service_check.
         if !service_failed && !phase.busy() {
-            self.connection.service_check = None;
+            self.phone.connection.service_check = None;
         }
         if service_failed && self.driver_install.is_none() {
-            let fresh = self.connection.service_check.is_none();
+            let fresh = self.phone.connection.service_check.is_none();
             // The worker reached this state because the device list could not be read,
             // so a listening port alone is not a pass. The check can take 300 ms.
             let (driver, notice) = self
+                .phone
                 .connection
                 .service_check
                 .get_or_insert_with(|| {
@@ -241,7 +255,7 @@ impl Host<'_> {
                         show_guide = self.popup.visible() && self.popup.screen() != Screen::Guide;
                     }
                     connection.driver = driver;
-                    self.settings.set_diagnosis(notice);
+                    self.phone.settings.set_diagnosis(notice);
                 }
             } else if notice.is_some() {
                 // A paired phone reconnecting in the background. The repair controls live
@@ -260,26 +274,26 @@ impl Host<'_> {
             let snapshot = crate::service::usb_snapshot();
             let presence = snapshot.presence;
             let repair = phase == ConnectionPhase::Setup
-                && self.connection.offer_usb_repair(presence, || {
+                && self.phone.connection.offer_usb_repair(presence, || {
                     crate::service::inspect().installed == Some(true)
                 });
             diagnostic::event(format_args!(
                 "event=usb_presence {snapshot} mux_usb=0 consecutive_misses={} repair_offered={repair}",
-                self.connection.usb_missing
+                self.phone.connection.usb_missing
             ));
             let notice =
                 super::driver::explain_missing_iphone(&mut connection.driver, presence, repair);
             if phase == ConnectionPhase::Setup {
                 detail = notice.clone();
             }
-            self.settings.set_diagnosis(Some(notice));
+            self.phone.settings.set_diagnosis(Some(notice));
         } else if !phase.busy() && detail != Message::new(copiago_device::NO_USB_IPHONE) {
-            self.connection.usb_missing = 0;
+            self.phone.connection.usb_missing = 0;
         }
-        if self.connection.just_forgot && state == ConnState::Setup {
+        if self.phone.connection.just_forgot && state == ConnState::Setup {
             connection.detail = Some(message!("已忘记 iPhone。请用数据线连接后重新配对"));
         } else {
-            self.connection.just_forgot = false;
+            self.phone.connection.just_forgot = false;
             connection.detail = Some(detail.clone());
         }
 
@@ -291,9 +305,9 @@ impl Host<'_> {
             let transport = if wireless { "wifi" } else { "usb" };
             diagnostic::event(format_args!("event=connected transport={transport}"));
             if previous.busy() {
-                self.connection.complete_until = Some(now + PROGRESS_COMPLETE);
+                self.phone.connection.complete_until = Some(now + PROGRESS_COMPLETE);
             }
-            if self.connection.notice_sent {
+            if self.phone.connection.notice_sent {
                 self.notify(
                     &message!("已重新连接 iPhone"),
                     false,
@@ -301,13 +315,19 @@ impl Host<'_> {
                 );
             }
             self.last_alert = None;
-            self.connection.notice_sent = false;
-            self.connection.disconnected_at = None;
-            self.connection.icon_due = None;
+            self.phone.connection.notice_sent = false;
+            self.phone.connection.disconnected_at = None;
+            self.phone.connection.icon_due = None;
             if connection.device.is_none() {
-                connection.device = Some(self.connection.pending_device.take().unwrap_or_default());
+                connection.device = Some(
+                    self.phone
+                        .connection
+                        .pending_device
+                        .take()
+                        .unwrap_or_default(),
+                );
                 connection.first_connection = true;
-                self.connection.awaiting_wireless = !wireless;
+                self.phone.connection.awaiting_wireless = !wireless;
                 let message = Message::new(if wireless {
                     "iPhone 已连接成功。复制即可同步到电脑。"
                 } else {
@@ -315,8 +335,8 @@ impl Host<'_> {
                 });
                 self.notify(&message, false, NotificationKind::Onboarding);
                 show_guide = !self.popup.visible();
-            } else if wireless && self.connection.awaiting_wireless {
-                self.connection.awaiting_wireless = false;
+            } else if wireless && self.phone.connection.awaiting_wireless {
+                self.phone.connection.awaiting_wireless = false;
                 self.notify(
                     &message!("已通过 Wi-Fi 连接 iPhone，在手机上复制即可同步到电脑"),
                     false,
@@ -324,21 +344,24 @@ impl Host<'_> {
                 );
             }
         } else {
-            self.clipboard_sync.connected(false);
+            self.phone.outgoing.allow_resend();
             self.file_disconnected();
             if matches!(previous, ConnectionPhase::Connected { .. }) {
-                self.images.cancel(super::images::Operation::SendHistory);
-                self.images.cancel(super::images::Operation::ReadWindows);
-                self.connection.last_connected = Some(local_minute());
-                self.connection.disconnected_at = Some(now);
-                self.connection.icon_due = Some(now + ICON_GRACE);
+                self.interrupt_broadcasts();
+                self.images.cancel_phone(self.phone.key);
+                if !self.peers.values().any(super::phones::Phone::online) {
+                    self.images.cancel_session(self.phone.key);
+                }
+                self.phone.connection.last_connected = Some(local_minute());
+                self.phone.connection.disconnected_at = Some(now);
+                self.phone.connection.icon_due = Some(now + ICON_GRACE);
             }
             if phase == ConnectionPhase::Error
                 || (phase.can_continue() && connection.device.is_some())
             {
                 self.notify(&detail, true, NotificationKind::Standard);
             }
-            self.connection.complete_until = None;
+            self.phone.connection.complete_until = None;
             if !matches!(
                 phase,
                 ConnectionPhase::Connecting | ConnectionPhase::Pairing
@@ -352,6 +375,7 @@ impl Host<'_> {
         }
 
         let retry_hint = self
+            .phone
             .settings
             .retry_hint()
             .filter(|_| phase == ConnectionPhase::Connecting);
@@ -371,7 +395,7 @@ impl Host<'_> {
         let message = if matches!(
             state,
             ConnState::Connecting | ConnState::Waiting | ConnState::Error
-        ) && let Some(time) = &self.connection.last_connected
+        ) && let Some(time) = &self.phone.connection.last_connected
         {
             message!(
                 "{status}（上次连接 {time}）",
@@ -386,7 +410,7 @@ impl Host<'_> {
         };
         // The panel shows connection changes as its own tips and banner.
         self.history_notice = Some((message, tone));
-        self.settings.set_connection(connection);
+        self.phone.settings.set_connection(connection);
         if show_guide {
             self.show(Screen::Guide, now, "connection");
         }
@@ -394,22 +418,28 @@ impl Host<'_> {
 
     pub(super) fn connection_tick(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        if self.connection.icon_due.is_some_and(|at| now >= at) {
-            self.connection.icon_due = None;
+        if self.phone.connection.icon_due.is_some_and(|at| now >= at) {
+            self.phone.connection.icon_due = None;
             changed = true;
         }
-        if self.connection.complete_until.is_some_and(|at| now >= at) {
-            self.connection.complete_until = None;
+        if self
+            .phone
+            .connection
+            .complete_until
+            .is_some_and(|at| now >= at)
+        {
+            self.phone.connection.complete_until = None;
             changed = true;
         }
-        if !self.connection.notice_sent
-            && !self.settings.connection().phase.can_continue()
+        if !self.phone.connection.notice_sent
+            && !self.phone.settings.connection().phase.can_continue()
             && self
+                .phone
                 .connection
                 .disconnected_at
                 .is_some_and(|at| now >= at + DISCONNECT_NOTICE)
         {
-            self.connection.notice_sent = true;
+            self.phone.connection.notice_sent = true;
             self.notify(
                 &message!(
                     "iPhone 已断开 {minutes} 分钟，正在自动重连。请确认手机已解锁并在同一局域网",
@@ -423,23 +453,43 @@ impl Host<'_> {
     }
 
     pub(super) fn publish(&mut self) {
-        let connection = self.settings.connection();
+        let views = self.views();
+        let count = views.iter().filter(|p| p.online).count();
+        let multi = views.len() > 1;
+        self.phone.settings.phones = views.clone();
+        self.history_page.set_phones(views);
+
+        let connection = self.phone.settings.connection();
         let phase = connection.phase;
-        let name = connection.device.as_ref().map(device_title).unwrap_or("");
-        let upload = self.sender.upload_status();
+        let name = if multi {
+            copiago_core::i18n::tr!(
+                self.phone.settings.language(),
+                "已连接 {count} 台",
+                count = count
+            )
+            .into_owned()
+        } else {
+            self.phone
+                .settings
+                .phones
+                .first()
+                .map(|v| v.title.clone())
+                .unwrap_or_default()
+        };
+        let upload = self.phone.sender.upload_status();
         let detail = upload.as_ref().map(|(_, msg, _)| msg.clone()).or_else(|| {
             self.history_notice
                 .as_ref()
                 .map(|(detail, _)| detail.clone())
                 .or_else(|| connection.detail.clone())
         });
-        let language = self.settings.language();
-        let connected = matches!(phase, ConnectionPhase::Connected { .. });
+        let language = self.phone.settings.language();
+        let connected = count > 0;
         let icon = if connected {
             TrayIconState::Connected
         } else if phase.can_continue() || phase == ConnectionPhase::Error {
             TrayIconState::Error
-        } else if self.connection.icon_due.is_some() {
+        } else if self.phone.connection.icon_due.is_some() {
             TrayIconState::Connected
         } else {
             TrayIconState::Disconnected
@@ -450,14 +500,14 @@ impl Host<'_> {
             connection.progress,
             Some((copiago_core::ddi::DdiStage::Download, _))
         ) {
-            message!("正在下载 iPhone 开发组件…").render(language)
+            message!("正在将 iPhone 开发组件下载到电脑…").render(language)
         } else {
             detail.as_ref().unwrap_or(&default).render(language)
         };
         let mut title = String::from("CopiaGo");
         if connected && !name.is_empty() {
             title.push_str(" · ");
-            title.push_str(name);
+            title.push_str(&name);
         }
         if !tooltip.is_empty() {
             title.push_str(" · ");
@@ -466,35 +516,65 @@ impl Host<'_> {
         self.tray.set_tooltip(&title);
         self.tray.set_has_latest(self.clipboard_sync.has_pending());
         self.history_page.set_status(HistoryStatus {
-            connection: self.settings.connection_status(),
-            device_name: name.to_owned(),
+            connection: if connected {
+                copiago_ui::components::Status::Connected
+            } else {
+                self.phone.settings.connection_status()
+            },
+            device_name: name,
             // The disconnect banner explains the connection, never a file or sync notice.
             detail: self
+                .phone
                 .settings
                 .retry_hint()
                 .cloned()
                 .or_else(|| connection.detail.clone()),
             upload_id: upload.as_ref().and_then(|(id, _, _)| *id),
             upload_detail: upload.map(|(_, msg, _)| msg),
-            awaiting_receipt: self.sender.awaiting_receipt(),
-            can_retry: self.settings.can_activate(SettingsAction::Retry),
+            awaiting_receipt: self.phone.sender.awaiting_receipt(),
+            can_retry: self.phone.settings.can_activate(SettingsAction::Retry),
         });
-        self.history_page
-            .set_offer(self.offer.presentation(language));
+        let filter = self.history_page.device_filter();
+        let mut offers = self
+            .phones()
+            .filter(|p| filter.is_none_or(|key| p.key == key))
+            .filter_map(|p| {
+                let mut offer = p.offer.presentation(language)?;
+                if multi
+                    && let Some(view) = self.phone.settings.phones.iter().find(|v| v.key == p.key)
+                {
+                    offer.metadata = format!("{} · {}", view.title, offer.metadata);
+                }
+                Some(offer)
+            })
+            .collect::<Vec<_>>();
+        offers.sort_by_key(|o| (o.busy, o.id));
+        self.history_page.set_offer(offers.into_iter().next());
         self.publish_card();
+        for key in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.with_phone(key, |h| h.publish_card());
+        }
     }
 
     /// Updates the stream card of the current panel or picker send.
     pub(super) fn publish_card(&mut self) {
         let connected = matches!(
-            self.settings.connection().phase,
+            self.phone.settings.connection().phase,
             ConnectionPhase::Connected { .. }
         );
         // Per-item retry relaunches the batch shortcut, so it needs that setting.
         let can_retry = connected
-            && (self.sender.batch_open().is_none() || self.settings.settings().file_shortcut);
-        if let Some(card) = self.sender.refresh_card(can_retry) {
-            self.history_page.upsert_card(card);
+            && (self.phone.sender.batch_open().is_none()
+                || self.phone.settings.settings().file_shortcut);
+        if let Some(mut card) = self.phone.sender.refresh_card(can_retry) {
+            if !self.peers.is_empty()
+                && let Some(v) = self.views().into_iter().find(|v| v.key == self.phone.key)
+            {
+                for row in &mut card.rows {
+                    row.name = format!("{} · {}", v.title, row.name);
+                }
+            }
+            self.history_page.upsert_phone_card(self.phone.key, card);
         }
     }
 
@@ -509,10 +589,10 @@ impl Host<'_> {
         } else {
             None
         };
-        let already_reported = self.connection.vpn_adapter_active;
+        let already_reported = self.phone.connection.vpn_adapter_active;
         // A reconnect attempt in between two waits isn't a fresh adapter check.
         if state != ConnState::Connecting || adapter.is_some() {
-            self.connection.vpn_adapter_active = adapter.is_some();
+            self.phone.connection.vpn_adapter_active = adapter.is_some();
         }
         let Some(adapter) = adapter else {
             return detail;
@@ -529,7 +609,7 @@ impl Host<'_> {
     }
 
     pub(super) fn reset_connection_feedback(&mut self) {
-        self.connection = ConnectionFeedback {
+        self.phone.connection = ConnectionFeedback {
             just_forgot: true,
             ..ConnectionFeedback::default()
         };
@@ -550,7 +630,7 @@ fn connection_phase(state: ConnState) -> ConnectionPhase {
     }
 }
 
-fn device_title(device: &DeviceInfo) -> &str {
+pub(super) fn device_title(device: &DeviceInfo) -> &str {
     [&*device.name, &*device.model]
         .into_iter()
         .find(|value| !value.is_empty())

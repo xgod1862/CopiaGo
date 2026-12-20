@@ -8,6 +8,10 @@ pub use batch::{Batch, BatchFile, ItemResult};
 #[cfg(windows)]
 mod connection;
 #[cfg(windows)]
+mod profiles;
+#[cfg(windows)]
+pub use profiles::{new_phone_key, phone_dir, phone_keys};
+#[cfg(windows)]
 mod contract;
 #[cfg(windows)]
 mod device_info;

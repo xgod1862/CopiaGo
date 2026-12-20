@@ -153,6 +153,8 @@ enum SetItem {
 pub(crate) struct PasteboardState {
     last_change: Option<PasteboardChange>,
     last_push: Option<([u8; 32], Instant)>,
+    confirmed: bool,
+    recent_writes: std::collections::VecDeque<(PasteboardChange, Instant)>,
     /// The remote-clipboard notice was sent and the pasteboard has not been readable
     /// since. Kept across reconnects so a reconnect does not repeat it.
     remote_shown: bool,
@@ -217,6 +219,7 @@ impl PasteboardState {
             _ => return Err(PasteboardError::UnsupportedPush),
         };
         // A timed-out SET can still have changed the phone's clipboard.
+        self.confirmed = false;
         self.last_push = Some((fingerprint, Instant::now()));
         Ok(item)
     }
@@ -228,8 +231,16 @@ impl PasteboardState {
             self.last_push = None;
             self.remote_shown = false;
         }
-        if change.is_some() {
-            self.last_change = change;
+        if let Some(change) = change {
+            if change.nonce.is_some() {
+                self.confirmed = true;
+                if self.recent_writes.len() >= 8 {
+                    self.recent_writes.pop_front();
+                }
+                self.recent_writes
+                    .push_back((change.clone(), Instant::now()));
+            }
+            self.last_change = Some(change);
         }
     }
 
@@ -244,9 +255,25 @@ impl PasteboardState {
         }
     }
 
+    fn wrote_change(&self, current: Option<&PasteboardChange>) -> bool {
+        current.is_some_and(|change| {
+            self.recent_writes
+                .iter()
+                .any(|(own, at)| own == change && at.elapsed() < ECHO_WINDOW)
+        })
+    }
+
     fn is_echo(&self, clip: &Clip) -> bool {
+        // A SET can cause another immediate notification with a different
+        // count. Once the write was acknowledged, avoid hiding later
+        // deliberate copies with identical content for the full timeout.
+        let limit = if self.confirmed {
+            POLL_INTERVAL
+        } else {
+            ECHO_WINDOW
+        };
         self.last_push
-            .is_some_and(|(sent, at)| at.elapsed() < ECHO_WINDOW && clip.fingerprint() == sent)
+            .is_some_and(|(sent, at)| at.elapsed() < limit && clip.fingerprint() == sent)
     }
 }
 
@@ -422,6 +449,7 @@ async fn watch_updates(
     // overwritten from the PC; writing it back would undo that copy.
     let mut writes = 0_u64;
     let mut read_started_at_write = writes;
+    let mut read_at = std::time::Instant::now();
     let mut poll_started_at_write = writes;
     let mut probing = false;
 
@@ -540,7 +568,7 @@ async fn watch_updates(
                     }
                     ReadOutcome::Seen => stale = false,
                     ReadOutcome::Read(update) => {
-                        let Update { change, mut event, skipped } = update?;
+                        let Update { change, mut event, skipped } = *update?;
                         if read_started_at_write != writes {
                             // Superseded by a push: keep the push's change as the
                             // latest, and let the next poll pick up anything newer.
@@ -558,7 +586,7 @@ async fn watch_updates(
                         }
                         // Compared with the state as it is now: a push may have
                         // finished while this read ran.
-                        let duplicate = already_seen(change.as_ref(), state.last_change.as_ref());
+                        let duplicate = already_seen(change.as_ref(), state.last_change.as_ref()) || state.wrote_change(change.as_ref());
                         // A different phone copy supersedes the previous PC push.
                         // Keep the guard for an in-flight SET whose echo may arrive later.
                         let echo = matches!(&event, Some(DeviceEvent::Clip { clip, .. }) if !duplicate && state.is_echo(clip));
@@ -582,7 +610,8 @@ async fn watch_updates(
                         if duplicate || echo {
                             continue;
                         }
-                        if let Some(DeviceEvent::Clip { while_disconnected, .. }) = &mut event {
+                        if let Some(DeviceEvent::Clip { while_disconnected, observed_at, .. }) = &mut event {
+                            *observed_at = read_at;
                             *while_disconnected = was_stale;
                         }
                         if let Some(event) = event
@@ -606,6 +635,7 @@ async fn watch_updates(
                 let lane = reader.take().unwrap();
                 let job = ReadJob::Changed(state.last_change.clone());
                 read_started_at_write = writes;
+                read_at = std::time::Instant::now();
                 reading.set(Some(read_lane(lane, job, &language)).into());
             }
             _ = sleep_until(retry.unwrap_or(next_poll)), if retry.is_some() => {
@@ -655,7 +685,7 @@ enum ReadOutcome {
     Polled(Result<Snapshot, PasteboardError>),
     ListingTimedOut,
     Seen,
-    Read(Result<Update, PasteboardError>),
+    Read(Result<Box<Update>, PasteboardError>),
 }
 
 async fn read_lane<B: PasteboardBackend>(
@@ -673,7 +703,9 @@ async fn read_lane<B: PasteboardBackend>(
             Ok(listing) if already_seen(listing.change.as_ref(), last.as_ref()) => {
                 ReadOutcome::Seen
             }
-            Ok(listing) => ReadOutcome::Read(read_clip(&mut lane, listing, language).await),
+            Ok(listing) => {
+                ReadOutcome::Read(read_clip(&mut lane, listing, language).await.map(Box::new))
+            }
         },
     };
     (lane, outcome)

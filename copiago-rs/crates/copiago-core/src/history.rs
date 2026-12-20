@@ -3,11 +3,11 @@
 use std::ffi::CStr;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
-use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Instant, SystemTime};
 
-use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+use chrono::{DateTime, Local};
 use zeroize::Zeroizing;
 
 use crate::clip::Clip;
@@ -54,10 +54,14 @@ impl Source {
 /// `preview` is UTF-8 text, a PNG thumbnail, or UTF-8 `name\nsize` for a file.
 #[derive(Default)]
 pub struct Entry {
+    /// Local pairing key. Zero denotes the PC or unattributed legacy rows.
+    pub device_key: i64,
     /// In original selection order, including unavailable siblings.
     pub files: Vec<FileItem>,
     pub id: i64,
     pub created: String,
+    /// Time first seen, independent of when thumbnail and payload writes completed.
+    pub observed_ns: i64,
     pub kind: String,
     pub preview: Vec<u8>,
     /// Payload size in bytes, estimated from the encrypted cell to within a cipher block.
@@ -85,7 +89,10 @@ pub enum StoredClip {
 }
 
 /// Opens a short-lived connection for each operation so both app versions can share the database.
+#[derive(Clone)]
 pub struct History {
+    observed: Option<Instant>,
+    device_key: i64,
     path: PathBuf,
     data_dir: PathBuf,
 }
@@ -94,9 +101,32 @@ impl History {
     /// Selects `history.sqlite3` in the resolved CopiaGo data directory.
     pub fn new(data_dir: &Path) -> Self {
         Self {
+            observed: None,
+            device_key: 0,
             path: data_dir.join(FILE_NAME),
             data_dir: data_dir.to_path_buf(),
         }
+    }
+
+    /// Scope only phone writes and deduplication. Reading always returns the unified history.
+    pub fn for_phone(&self, key: i64) -> Self {
+        Self {
+            device_key: key,
+            ..self.clone()
+        }
+    }
+
+    /// Preserve the time of the original copy across asynchronous processing.
+    pub fn observed_at(mut self, time: Instant) -> Self {
+        self.observed = Some(time);
+        self
+    }
+
+    pub fn clear_phone(&self, key: i64) -> io::Result<()> {
+        self.delete(
+            c"DELETE FROM items WHERE source = 'phone' AND device_key = ?",
+            &[Param::Integer(key)],
+        )
     }
 
     /// Records a clip for the selected source. The caller checks the corresponding save setting.
@@ -161,15 +191,20 @@ impl History {
     ) -> io::Result<bool> {
         let db = self.connect(true)?;
         db.transaction(|db| {
-            if is_duplicate(db, source, kind, raw, origins)? {
+            let key = if source == Source::Phone {
+                self.device_key
+            } else {
+                0
+            };
+            if is_duplicate(db, source, key, kind, raw, origins)? {
                 return Ok(false);
             }
             let protected = protect_history(raw)?;
             let protected_preview = protect_history(preview)?;
-            let created = local_minute();
+            let (created, observed_ns) = history_time(self.observed.unwrap_or_else(Instant::now));
             db.execute(
-                c"INSERT INTO items (created, kind, preview, payload, source, origins)
-                  VALUES (?, ?, ?, ?, ?, ?)",
+                c"INSERT INTO items (created, kind, preview, payload, source, origins, device_key, observed_ns)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     Param::Text(&created),
                     Param::Text(kind),
@@ -177,6 +212,7 @@ impl History {
                     Param::Blob(&protected),
                     Param::Text(source.as_str()),
                     Param::Blob(origins),
+                    Param::Integer(key), Param::Integer(observed_ns),
                 ],
             )?;
             prune(db, source)?;
@@ -213,10 +249,10 @@ impl History {
             let protected_location = protect_history(location.as_bytes())?;
             let protected_preview = protect_history(&preview)?;
             let empty = protect_history(&[])?;
-            let created = local_minute();
+            let (created, observed_ns) = history_time(self.observed.unwrap_or_else(Instant::now));
             db.execute(
-                c"INSERT INTO items (created, kind, preview, payload, source, location, origins)
-                  VALUES (?, ?, ?, ?, ?, ?, ?)",
+                c"INSERT INTO items (created, kind, preview, payload, source, location, origins, device_key, observed_ns)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     Param::Text(&created),
                     Param::Text(SyncKind::File.as_str()),
@@ -224,7 +260,7 @@ impl History {
                     Param::Blob(&empty),
                     Param::Text(Source::Phone.as_str()),
                     Param::Blob(&protected_location),
-                    Param::Blob(&origins),
+                    Param::Blob(&origins), Param::Integer(self.device_key), Param::Integer(observed_ns),
                 ],
             )?;
             prune(db, Source::Phone)?;
@@ -241,8 +277,8 @@ impl History {
         let mut statement = db.prepare(
             c"SELECT id, created, kind, preview, length(payload),
                      CASE WHEN kind = 'text' AND length(payload) <= ? THEN payload END,
-                     location, origins, CASE WHEN kind = 'pc_files' THEN payload END
-              FROM items WHERE source = ? ORDER BY id DESC",
+                     location, origins, CASE WHEN kind = 'pc_files' THEN payload END, device_key, observed_ns
+              FROM items WHERE source = ? ORDER BY observed_ns DESC, id DESC",
             &[
                 Param::Integer(COUNT_TEXT_BYTES),
                 Param::Text(source.as_str()),
@@ -288,6 +324,8 @@ impl History {
                 _ => Vec::new(),
             };
             entries.push(Entry {
+                device_key: row.integer(9)?,
+                observed_ns: row.integer(10)?,
                 files,
                 id: row.integer(0)?,
                 created: row.text(1)?.to_owned(),
@@ -397,6 +435,14 @@ impl History {
             // Python and earlier Rust versions ignore unknown columns.
             ("location", c"ALTER TABLE items ADD COLUMN location BLOB"),
             ("origins", c"ALTER TABLE items ADD COLUMN origins BLOB"),
+            (
+                "observed_ns",
+                c"ALTER TABLE items ADD COLUMN observed_ns INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "device_key",
+                c"ALTER TABLE items ADD COLUMN device_key INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             if !has_column(&db, name)? {
                 db.transaction(|db| {
@@ -408,6 +454,10 @@ impl History {
                 })?;
             }
         }
+        db.execute(
+            c"CREATE INDEX IF NOT EXISTS items_by_device ON items(source, device_key, id)",
+            &[],
+        )?;
         Ok(db)
     }
 }
@@ -488,30 +538,34 @@ fn text_preview(text: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-fn local_minute() -> String {
-    // winsqlite3.dll can omit the SQLite localtime modifier.
-    let mut time = MaybeUninit::<SYSTEMTIME>::uninit();
-    // SAFETY: GetLocalTime initializes the SYSTEMTIME at this writable pointer.
-    let time = unsafe {
-        GetLocalTime(time.as_mut_ptr());
-        time.assume_init()
+// All workers use the same monotonic clock. A single conversion anchor preserves
+// the order of copies a few microseconds apart even if a later one finishes first.
+fn history_time(at: Instant) -> (String, i64) {
+    static ANCHOR: OnceLock<(Instant, SystemTime)> = OnceLock::new();
+    let &(origin, wall) = ANCHOR.get_or_init(|| (Instant::now(), SystemTime::now()));
+    let time = if at >= origin {
+        wall + (at - origin)
+    } else {
+        wall - (origin - at)
     };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}",
-        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute
+    let local = DateTime::<Local>::from(time);
+    (
+        local.format("%Y-%m-%dT%H:%M").to_string(),
+        local.timestamp_nanos_opt().unwrap_or(i64::MAX),
     )
 }
 
 fn is_duplicate(
     db: &Connection,
     source: Source,
+    key: i64,
     kind: &str,
     raw: &[u8],
     origins: &[u8],
 ) -> io::Result<bool> {
     let mut statement = db.prepare(
-        c"SELECT kind, payload, location, origins FROM items WHERE source = ? ORDER BY id DESC LIMIT 1",
-        &[Param::Text(source.as_str())],
+        c"SELECT kind, payload, location, origins FROM items WHERE source = ? AND device_key = ? ORDER BY observed_ns DESC, id DESC LIMIT 1",
+        &[Param::Text(source.as_str()),Param::Integer(key)],
     )?;
     let Some(mut previous) = statement.next()? else {
         return Ok(false);
@@ -530,7 +584,7 @@ fn is_duplicate(
 
 fn prune(db: &Connection, source: Source) -> io::Result<()> {
     let mut rows = db.prepare(
-        c"SELECT id, length(preview) + length(payload) + coalesce(length(origins), 0) FROM items WHERE source = ? ORDER BY id DESC",
+        c"SELECT id, length(preview) + length(payload) + coalesce(length(origins), 0), observed_ns FROM items WHERE source = ? ORDER BY observed_ns DESC, id DESC",
         &[Param::Text(source.as_str())],
     )?;
     let mut total = 0;
@@ -541,10 +595,11 @@ fn prune(db: &Connection, source: Source) -> io::Result<()> {
         total += row.integer(1)?;
         if index == MAX_ITEMS || total > MAX_BYTES {
             let cutoff = row.integer(0)?;
+            let at = row.integer(2)?;
             drop(rows);
             return db.execute(
-                c"DELETE FROM items WHERE source = ? AND id <= ?",
-                &[Param::Text(source.as_str()), Param::Integer(cutoff)],
+                c"DELETE FROM items WHERE source = ? AND (observed_ns < ? OR (observed_ns = ? AND id <= ?))",
+                &[Param::Text(source.as_str()), Param::Integer(at), Param::Integer(at), Param::Integer(cutoff)],
             );
         }
     }

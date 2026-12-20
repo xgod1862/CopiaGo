@@ -3,6 +3,7 @@ use super::*;
 use crate::page_transition::{INDICATOR_MOTION, slide_indicator};
 
 pub(super) struct Segments {
+    pub(super) track: ContainerVisual,
     pub(super) left: f32,
     items: Vec<(HistoryTarget, String, Rect)>,
     hover: RoundedRectangle,
@@ -77,6 +78,7 @@ impl Segments {
             *rect = rect.translated(Vector2::new(left, 14.0));
         }
         Ok(Self {
+            track,
             left,
             items,
             hover,

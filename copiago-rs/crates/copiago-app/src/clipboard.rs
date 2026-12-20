@@ -13,6 +13,7 @@ pub(super) struct ClipboardSync {
     settings: Settings,
     connected: bool,
     observed_sequence: u32,
+    latest: Option<std::time::Instant>,
     written_sequence: Option<u32>,
     last_sent: Option<[u8; 32]>,
     // Retain an eligible phone copy until it is superseded or used manually.
@@ -45,6 +46,7 @@ impl ClipboardSync {
             settings,
             connected: false,
             observed_sequence: sequence,
+            latest: None,
             written_sequence: None,
             last_sent: None,
             pending_clip: None,
@@ -71,7 +73,21 @@ impl ClipboardSync {
             return false;
         }
         self.observed_sequence = sequence;
-        (record || self.auto_push()) && Some(sequence) != self.written_sequence
+        if Some(sequence) == self.written_sequence {
+            return false;
+        }
+        // A local copy still wins over an older phone read when both outgoing
+        // sync and PC history are off.
+        self.admit_copy(std::time::Instant::now());
+        record || self.auto_push()
+    }
+
+    pub(super) fn admit_copy(&mut self, at: std::time::Instant) -> bool {
+        if self.latest.is_some_and(|last| last > at) {
+            return false;
+        }
+        self.latest = Some(at);
+        true
     }
 
     pub(super) fn queue_push(
@@ -168,6 +184,59 @@ impl ClipboardSync {
         (self.auto_push() && !self.settings.push_types.contains(&kind)).then_some(kind)
     }
 
+    /// Sample the OS after image conversion. A new local copy may be waiting
+    /// for its window message while the phone event is being handled.
+    pub(super) fn plan_phone_copy(
+        &mut self,
+        clip: &Clip,
+        disconnected: bool,
+        observed_at: std::time::Instant,
+        has_peers: bool,
+        current_sequence: impl FnOnce() -> u32,
+    ) -> (bool, Option<Clip>) {
+        if disconnected || !self.admit_copy(observed_at) {
+            return (true, None);
+        }
+        let outgoing = if has_peers { self.relay(clip) } else { None };
+        let sequence = current_sequence();
+        if sequence != 0
+            && sequence != self.observed_sequence
+            && Some(sequence) != self.written_sequence
+        {
+            return (true, None);
+        }
+        (false, outgoing)
+    }
+
+    pub(super) fn is_latest(&self, at: std::time::Instant) -> bool {
+        self.latest == Some(at)
+    }
+
+    pub(super) fn may_relay(&self, kind: SyncKind) -> bool {
+        kind != SyncKind::File
+            && self.settings.relay
+            && self.settings.pull_types.contains(&kind)
+            && self.settings.push_types.contains(&kind)
+    }
+
+    /// A phone copy is forwarded directly (never through the Windows listener).
+    /// Respect both content allowlists even when one clipboard direction is off.
+    fn relay(&self, clip: &Clip) -> Option<Clip> {
+        if !self.may_relay(clip_kind(clip)) {
+            return None;
+        }
+        match clip {
+            Clip::Text(_) => Some(clip.clone()),
+            Clip::Image { bytes, .. } => copiago_win::image::png_for_device(bytes.clone())
+                .ok()
+                .map(|bytes| Clip::Image {
+                    bytes,
+                    uti: "public.png".into(),
+                }),
+            _ => None,
+        }
+    }
+
     pub(super) fn has_pending(&self) -> bool {
         self.pending_clip.is_some()
     }
@@ -209,7 +278,7 @@ impl ClipboardSync {
         false
     }
 
-    pub(super) fn receive_phone(&mut self, clip: Clip, stale: bool, sequence: u32) -> PhoneClip {
+    pub(super) fn receive_phone(&mut self, clip: Clip, stale: bool) -> PhoneClip {
         // The worker already filtered echoes. The previous PC push no longer
         // describes the phone's clipboard, even if the new copy is filtered.
         self.allow_resend();
@@ -221,10 +290,9 @@ impl ClipboardSync {
         if !self.settings.pull_types.contains(&kind) {
             return PhoneClip::Filtered(kind);
         }
-        let changed_elsewhere = self
-            .written_sequence
-            .is_some_and(|written| sequence != written);
-        if !self.settings.pull || (stale && changed_elsewhere) {
+        // Reconnection snapshots are history only. Even our own last Windows
+        // write might be a newer copy from a different phone.
+        if !self.settings.pull || stale {
             self.pending_clip = Some(clip);
             return PhoneClip::Hold(kind);
         }
@@ -238,6 +306,26 @@ impl ClipboardSync {
     pub(super) fn decide_offer(&self, size: u64) -> OfferDecision {
         decide_offer(&self.settings, size)
     }
+}
+
+/// Automatic routes never contain files, and never include the originating
+/// phone. Move the last payload instead of cloning another large image.
+pub(super) fn fan_out<K: Copy + Eq>(
+    clip: Clip,
+    keys: impl IntoIterator<Item = K>,
+    origin: Option<K>,
+    mut send: impl FnMut(K, Clip),
+) {
+    if !matches!(clip, Clip::Text(_) | Clip::Image { .. }) {
+        return;
+    }
+    let mut keys = keys.into_iter().filter(|k| Some(*k) != origin);
+    let Some(mut last) = keys.next() else { return };
+    for key in keys {
+        send(last, clip.clone());
+        last = key;
+    }
+    send(last, clip);
 }
 
 /// Whether the Windows clipboard changed since a phone download began. Reads run
@@ -257,6 +345,9 @@ pub(super) fn clip_kind(clip: &Clip) -> SyncKind {
 }
 
 #[cfg(test)]
+mod broadcast;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -271,7 +362,7 @@ mod tests {
         // Seeing a Windows notification must not change the last-write baseline.
         assert!(!sync.should_read_windows(12, false));
         assert!(matches!(
-            sync.receive_phone(text(), true, 12),
+            sync.receive_phone(text(), true),
             PhoneClip::Hold(SyncKind::Text)
         ));
         assert!(
@@ -280,7 +371,7 @@ mod tests {
                 .is_some_and(|clip| clip == &text())
         );
         assert!(matches!(
-            sync.receive_phone(text(), false, 12),
+            sync.receive_phone(text(), false),
             PhoneClip::Write(Clip::Text(_), SyncKind::Text)
         ));
         assert!(sync.pending_clip.is_none());
@@ -305,7 +396,7 @@ mod tests {
                 sync.queue_push(clip.clone(), None, false, &tx),
                 Ok(false)
             ));
-            sync.receive_phone(Clip::Text("different".into()), false, 11);
+            sync.receive_phone(Clip::Text("different".into()), false);
             assert!(matches!(sync.queue_push(clip, None, false, &tx), Ok(true)));
             assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok());
         }

@@ -24,14 +24,19 @@ impl Host<'_> {
                 if let Some(action) = action {
                     self.history_action(action, now);
                 }
+                if !self.history_page.picking() {
+                    self.pending_send = None;
+                }
                 self.redraw(now);
             }
+            Target::Settings(SettingsAction::AddPhone) => self.add_phone(now),
+            Target::Settings(SettingsAction::ManagePhone(key)) => self.manage_phone(key, now),
             Target::Settings(action) => {
                 // The file-mode options stand for the shortcut switch, so the
                 // switch's logging and follow-up below apply to them too.
                 let action = match action {
                     SettingsAction::FileMode(automatic) => {
-                        match self.settings.file_mode_action(automatic) {
+                        match self.phone.settings.file_mode_action(automatic) {
                             Some(action) => action,
                             None => return,
                         }
@@ -41,7 +46,7 @@ impl Host<'_> {
                 if action == SettingsAction::Toggle(SettingSwitch::FileShortcut) {
                     diagnostic::event(format_args!(
                         "event=file_shortcut_requested source=settings enabled={}",
-                        !self.settings.settings().file_shortcut
+                        !self.phone.settings.settings().file_shortcut
                     ));
                 }
                 self.settings_action(action, now);
@@ -69,8 +74,9 @@ impl Host<'_> {
                 }
             },
             HistoryAction::ChooseFiles => self.choose_files(),
-            HistoryAction::RetryItem(id, i) => self.retry_batch_item(id, i),
-            HistoryAction::RetryFile(id) => self.retry_file(id),
+            HistoryAction::ConfirmRecipients => self.confirm_recipients(),
+            HistoryAction::RetryItem(id, i) => self.with_task(id, |h| h.retry_batch_item(id, i)),
+            HistoryAction::RetryFile(id) => self.with_task(id, |h| h.retry_file(id)),
             HistoryAction::FileHint(action) => {
                 // The hint sits under the row that was sent, wherever the keyboard row is.
                 let Some((row, _)) = self.history_page.file_hint_row() else {
@@ -79,14 +85,14 @@ impl Host<'_> {
                 diagnostic::event(format_args!("event=file_hint action={action:?}"));
                 match action {
                     FileHintAction::RetryZip => {
-                        if let Some(id) = self.sender.result_for_row(row) {
+                        if let Some(id) = self.phone.sender.result_for_row(row) {
                             self.retry_file(id);
                         }
                     }
                     FileHintAction::Setup => self.history_page.show_file_hint(row, FileHint::Setup),
                     FileHintAction::Help => self.history_page.show_file_hint(row, FileHint::Help),
                     FileHintAction::Dismiss => {
-                        if let Some(id) = self.sender.result_for_row(row) {
+                        if let Some(id) = self.phone.sender.result_for_row(row) {
                             self.dismiss_file(id);
                         } else {
                             self.history_page.clear_file_hint();
@@ -101,7 +107,7 @@ impl Host<'_> {
                             settings.file_shortcut == enabled
                                 && settings.unified_file_shortcut == unified
                         };
-                        if !matches_selection(self.settings.settings()) {
+                        if !matches_selection(self.phone.settings.settings()) {
                             self.settings_action(
                                 if enabled {
                                     confirmation
@@ -111,7 +117,7 @@ impl Host<'_> {
                                 now,
                             );
                         }
-                        if !matches_selection(self.settings.settings()) {
+                        if !matches_selection(self.phone.settings.settings()) {
                             return;
                         }
                         self.history_page.clear_file_hint();
@@ -152,17 +158,29 @@ impl Host<'_> {
                 if self.history.remove(id.id).is_err() {
                     self.set_status(message!("无法删除这条历史"), StatusTone::Warning);
                 } else {
-                    self.remove_file_history(Some(id));
+                    self.remove_all_file_history(Some(id));
                     self.refresh_entries();
                 }
             }
             HistoryAction::Clear(source) => {
-                if self.history.clear(Some(source)).is_err() {
+                let result = match (source, self.history_page.device_filter()) {
+                    (Source::Phone, Some(key)) => self.history.clear_phone(key),
+                    _ => self.history.clear(Some(source)),
+                };
+                if result.is_err() {
                     self.set_status(message!("无法清空历史"), StatusTone::Warning);
                 } else {
-                    self.images.invalidate_history(source);
+                    if let (Source::Phone, Some(key)) = (source, self.history_page.device_filter())
+                    {
+                        self.images.cancel(Operation::HeldHistory(key));
+                        self.with_phone(key, |h| {
+                            h.phone.history_epoch = h.phone.history_epoch.wrapping_add(1)
+                        });
+                    } else {
+                        self.images.invalidate_history(source);
+                    }
                     if source == Source::Pc {
-                        self.remove_file_history(None);
+                        self.remove_all_file_history(None);
                     }
                     self.refresh_entries();
                 }
@@ -172,12 +190,24 @@ impl Host<'_> {
                     Source::Phone => SettingSwitch::History,
                     Source::Pc => SettingSwitch::PcHistory,
                 };
-                if !self.settings.switch(setting).0 {
+                if !self.phone.settings.switch(setting).0 {
                     self.settings_action(SettingsAction::Toggle(setting), now);
                 }
             }
-            HistoryAction::RespondToOffer { id, accept } => self.answer_file_offer(id, accept),
-            HistoryAction::CancelUpload(id) => self.cancel_upload(id),
+            HistoryAction::RespondToOffer { id, accept } => {
+                let owner = self
+                    .phones()
+                    .find(|p| {
+                        p.offer
+                            .presentation(p.settings.language())
+                            .is_some_and(|o| o.id == id)
+                    })
+                    .map(|p| p.key);
+                if let Some(key) = owner {
+                    self.with_phone(key, |h| h.answer_file_offer(id, accept));
+                }
+            }
+            HistoryAction::CancelUpload(id) => self.with_task(id, |h| h.cancel_upload(id)),
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
             // The footer link leads to the update card at the top of Settings.
@@ -217,15 +247,15 @@ impl Host<'_> {
         ) {
             diagnostic::event(format_args!("event=file_shortcut_setup action={action:?}"));
         }
-        let connection = self.settings.connection().clone();
-        let was_available = self.settings.notice().is_some();
-        if let Some(effect) = self.settings.activate(action, now) {
+        let connection = self.phone.settings.connection().clone();
+        let was_available = self.phone.settings.notice().is_some();
+        if let Some(effect) = self.phone.settings.activate(action, now) {
             match effect {
                 SettingsEffect::SettingChanged(change) => self.setting_changed(change, now),
                 SettingsEffect::SetStartupEnabled(enabled) => {
                     let result =
                         startup::set_startup_enabled(enabled).and_then(|()| super::read_startup());
-                    self.settings.complete_startup(result);
+                    self.phone.settings.complete_startup(result);
                 }
                 SettingsEffect::RequestPair => {
                     self.request_connection(DeviceCommand::RequestPair, connection)
@@ -248,7 +278,7 @@ impl Host<'_> {
                         ),
                     };
                     diagnostic::event(format_args!("event=manual_download_opened"));
-                    self.settings.set_notice(Some(notice));
+                    self.phone.settings.set_notice(Some(notice));
                 }
                 SettingsEffect::ShowHistory => {
                     self.navigate(Screen::History, now);
@@ -264,7 +294,7 @@ impl Host<'_> {
                 }
                 SettingsEffect::OpenUpdate => self.open_update(),
                 SettingsEffect::DownloadUpdate => {
-                    self.updater.download(self.settings.language());
+                    self.updater.download(self.phone.settings.language());
                     self.publish_update();
                 }
                 SettingsEffect::CancelUpdate => {
@@ -281,7 +311,7 @@ impl Host<'_> {
                 }
                 SettingsEffect::RevealUpdate => {
                     if let Err(notice) = self.updater.reveal() {
-                        self.settings.set_notice(Some(notice));
+                        self.phone.settings.set_notice(Some(notice));
                     }
                 }
                 SettingsEffect::QuitForUpdate => self.quit = true,
@@ -298,12 +328,17 @@ impl Host<'_> {
             SettingsAction::Toggle(SettingSwitch::FileShortcut)
                 | SettingsAction::ConfirmFileShortcut
                 | SettingsAction::ConfirmUnifiedShortcut
-        ) && self.settings.notice().is_some()
+        ) && self.phone.settings.notice().is_some()
         {
             diagnostic::event(format_args!("event=file_shortcut_set result=failed"));
         }
         if self.popup.screen() == Screen::History
-            && let Some(notice) = self.settings.notice().filter(|_| !was_available).cloned()
+            && let Some(notice) = self
+                .phone
+                .settings
+                .notice()
+                .filter(|_| !was_available)
+                .cloned()
         {
             self.set_status(notice, StatusTone::Warning);
         }
@@ -311,41 +346,48 @@ impl Host<'_> {
     }
 
     fn setting_changed(&mut self, change: SettingsChange, now: Instant) {
+        for peer in self.peers.values_mut() {
+            peer.settings.reload();
+        }
         if matches!(change, SettingsChange::Theme(_)) {
             // The normal redraw applies appearance changes without touching clipboard sync.
             return;
         }
         match &change {
+            SettingsChange::AllHistory(false) => {
+                self.images.invalidate_history(Source::Phone);
+                self.images.invalidate_history(Source::Pc);
+            }
             SettingsChange::History(false) => self.images.invalidate_history(Source::Phone),
             SettingsChange::PcHistory(false) => self.images.invalidate_history(Source::Pc),
-            SettingsChange::Pull(_) | SettingsChange::PullTypes(_) => {
-                self.images.cancel(Operation::Phone)
-            }
+            SettingsChange::Pull(_) | SettingsChange::PullTypes(_) => self
+                .images
+                .cancel_matching(|op| matches!(op, Operation::Phone(_))),
             SettingsChange::Push(_)
             | SettingsChange::PushTypes(_)
             | SettingsChange::PushMarked(_) => self.images.cancel(Operation::ReadWindows),
             _ => {}
         }
         self.clipboard_sync.update_settings(
-            self.settings.settings().clone(),
+            self.phone.settings.settings().clone(),
             self.clipboard.sequence_number(),
         );
         // The manual ZIP preference applies to the next selection only.
         // Never abort an automatic save or discard its receipt when it changes.
         if matches!(change, SettingsChange::ZipSingleFile(_))
-            && !self.settings.settings().file_shortcut
+            && !self.phone.settings.settings().file_shortcut
         {
-            self.sender.invalidate_picker();
+            self.invalidate_picker();
         }
         if matches!(
             change,
             SettingsChange::FileShortcut(_) | SettingsChange::ConfirmUnifiedShortcut
         ) {
             self.history_page.clear_file_hint();
-            self.sender.invalidate_picker();
+            self.invalidate_picker();
             if !self.stop_receipt_wait() {
-                let cancelled = self.sender.cancel_before_write();
-                if self.sender.upload_status().is_some() {
+                let cancelled = self.phone.sender.cancel_before_write();
+                if self.phone.sender.upload_status().is_some() {
                     let notice = if cancelled {
                         message!("发送方式已变化，已取消发送")
                     } else {
@@ -353,10 +395,10 @@ impl Host<'_> {
                     };
                     self.set_status(notice, StatusTone::Muted);
                 }
-                if !cancelled && let Some(row) = self.sender.detach_source() {
+                if !cancelled && let Some(row) = self.phone.sender.detach_source() {
                     self.history_page.cancel_send(row);
                 }
-                if cancelled && let Some(row) = self.sender.cancel("mode_changed") {
+                if cancelled && let Some(row) = self.phone.sender.cancel("mode_changed") {
                     self.history_page.cancel_send(row);
                 }
             }
@@ -367,24 +409,26 @@ impl Host<'_> {
             }
             SettingsChange::FileShortcut(enabled) => {
                 diagnostic::event(format_args!("event=file_shortcut_set enabled={enabled}"));
-                self.sender.first = enabled;
+                self.phone.sender.first = enabled;
             }
             SettingsChange::ConfirmUnifiedShortcut => {
                 diagnostic::event(format_args!(
                     "event=file_shortcut_set enabled=true protocol=2"
                 ));
-                self.sender.first = false;
+                self.phone.sender.first = false;
             }
             SettingsChange::Language(_) => {
-                let language = self.settings.language();
+                let language = self.phone.settings.language();
                 self.history_page.set_language(language);
                 self.tray.set_menu_labels(super::menu_labels(language));
             }
-            SettingsChange::History(_) | SettingsChange::PcHistory(_) => {
+            SettingsChange::History(_)
+            | SettingsChange::PcHistory(_)
+            | SettingsChange::AllHistory(_) => {
                 diagnostic::event(format_args!(
                     "event=history_settings pc_history={} phone_history={}",
-                    self.settings.settings().pc_history,
-                    self.settings.settings().history
+                    self.phone.settings.settings().pc_history,
+                    self.phone.settings.settings().history
                 ));
                 self.refresh_entries();
             }
@@ -406,81 +450,82 @@ impl Host<'_> {
             if check.state != DriverState::Ready {
                 let mut connection = previous;
                 connection.driver = check.state;
-                self.settings.set_connection(connection);
+                self.phone.settings.set_connection(connection);
                 // Explain the cause and the repair button, but never raise an
                 // administrator prompt the user did not ask for: "Connect" is not
                 // consent to change a system service.
-                self.settings.set_diagnosis(check.notice);
+                self.phone.settings.set_diagnosis(check.notice);
                 return;
             }
         }
-        if self.worker.commands.try_send(command).is_ok() {
+        if self.phone.worker.commands.try_send(command).is_ok() {
             // A user-started attempt deserves a fresh Apple service check.
-            self.connection.refresh_service_check();
-            let connection = self.settings.connection();
+            self.phone.connection.refresh_service_check();
+            let connection = self.phone.settings.connection();
             self.set_status(connection.default_detail(), StatusTone::Muted);
             diagnostic::event(format_args!(
                 "event=connection_requested phase={:?}",
-                self.settings.connection().phase
+                self.phone.settings.connection().phase
             ));
         } else {
-            self.settings.set_connection(previous);
-            self.settings
+            self.phone.settings.set_connection(previous);
+            self.phone
+                .settings
                 .set_notice(Some(message!("同步进程已停止，请重新打开应用")));
         }
     }
 
     fn begin_forget(&mut self) {
-        self.images.cancel_session();
+        if self.peers.values().any(super::phones::Phone::online) {
+            self.images.cancel_phone(self.phone.key);
+        } else {
+            self.images.cancel_session(self.phone.key);
+        }
         self.history_page.clear_file_hint();
-        self.sender.invalidate_picker();
+        self.invalidate_picker();
         if !self.stop_receipt_wait()
-            && let Some(row) = self.sender.cancel("forget")
+            && let Some(row) = self.phone.sender.cancel("forget")
         {
             self.history_page.send_failed(row);
         }
         if self
+            .phone
             .worker
             .commands
             .try_send(DeviceCommand::Forget)
             .is_err()
         {
-            self.settings.complete_forget(false);
+            self.phone.settings.complete_forget(false);
             self.set_status(message!("无法删除配对记录"), StatusTone::Warning);
         } else {
-            self.clipboard_sync.connected(false);
+            self.clipboard_sync.connected(self.any_online());
         }
     }
 
-    pub(super) fn finish_forget(&mut self, success: bool, now: Instant) {
-        if !self.settings.forgetting() {
+    pub(super) fn finish_forget(&mut self, success: bool) {
+        if !self.phone.settings.forgetting() {
             return;
         }
-        self.settings.complete_forget(success);
+        self.phone.settings.complete_forget(success);
         diagnostic::event(format_args!("event=forget success={success}"));
+        self.interrupt_broadcasts();
         super::sync::retire_forgotten_session(
-            &mut self.clipboard_sync,
-            &mut self.offer,
-            &mut self.pushes,
+            &mut self.phone.outgoing,
+            &mut self.phone.offer,
+            &mut self.phone.pushes,
             success,
         );
-        // Push results of the retired session are ignored, so none will end the mark.
-        self.history_page.cancel_sending();
         if success {
-            if self.settings.settings().file_shortcut {
-                self.settings_action(SettingsAction::Toggle(SettingSwitch::FileShortcut), now);
+            if self.pending_source == Some(self.phone.key) {
+                self.clipboard_sync.forget();
+                self.pending_source = None;
             }
+            self.retire = Some(self.phone.key);
             self.reset_connection_feedback();
-            let mut connection = self.settings.connection().clone();
-            if self.driver_install.is_none() {
-                connection.driver = driver::detect();
-            }
-            self.settings.set_connection(connection);
             self.set_status(
                 message!("已忘记 iPhone。请用数据线连接后重新配对"),
                 StatusTone::Muted,
             );
-            self.navigate(Screen::Guide, now);
         } else {
             let message = message!("无法删除配对记录");
             self.set_status(message, StatusTone::Warning);
@@ -544,10 +589,10 @@ impl Host<'_> {
         state: DriverState,
         notice: copiago_core::i18n::Message,
     ) {
-        self.connection.refresh_service_check();
-        if let Some(action) = self.settings.complete_driver(state, notice) {
-            let previous = self.settings.connection().clone();
-            let command = match self.settings.activate(action, Instant::now()) {
+        self.phone.connection.refresh_service_check();
+        if let Some(action) = self.phone.settings.complete_driver(state, notice) {
+            let previous = self.phone.settings.connection().clone();
+            let command = match self.phone.settings.activate(action, Instant::now()) {
                 Some(SettingsEffect::Retry) => Some(DeviceCommand::Retry),
                 Some(SettingsEffect::RequestPair) => Some(DeviceCommand::RequestPair),
                 _ => None,
@@ -561,7 +606,7 @@ impl Host<'_> {
     fn open_update(&mut self) {
         if self.updater.open_page().is_err() {
             let warning = message!("无法打开浏览器");
-            self.settings.set_notice(Some(warning.clone()));
+            self.phone.settings.set_notice(Some(warning.clone()));
             self.set_status(warning, StatusTone::Warning);
         }
     }

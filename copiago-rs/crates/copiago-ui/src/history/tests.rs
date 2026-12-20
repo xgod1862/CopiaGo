@@ -7,6 +7,7 @@ fn history(ids: &[i64], enabled: bool) -> HistoryList {
         entries: ids
             .iter()
             .map(|&id| Entry {
+                device_key: 0,
                 id,
                 created: "2026-11-24T14:23".into(),
                 kind: "text".into(),
@@ -356,9 +357,9 @@ fn file_hint_actions_follow_the_sent_row_not_the_selection() {
     for mark in [SendMark::Sent, SendMark::Saved, SendMark::Sending] {
         page.mark_send(id, mark);
         page.show_file_hint(id, FileHint::Paste);
-        assert!(page.sent.is_some());
+        assert_eq!(page.send_mark_for(id), Some(mark));
         page.clear_send_target();
-        assert!(page.sent.is_none());
+        assert_eq!(page.send_mark_for(id), None);
         assert_eq!(page.current_file_hint(), None);
         assert_eq!(page.activate(retry, now), None);
     }
@@ -659,4 +660,101 @@ fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
         assert_eq!(items.iter().any(|item| item.key == Key::Batch(1)), batch);
         assert_eq!(items.iter().any(|item| item.key == Key::Offer(9)), incoming);
     }
+}
+
+#[test]
+fn multi_device_stream_labels_do_not_mix_same_text_or_hidden_rows() {
+    use crate::settings_page::PhoneView;
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_phones(
+        [1, 2]
+            .into_iter()
+            .map(|key| PhoneView {
+                key,
+                title: format!("phone{key}"),
+                detail: String::new(),
+                online: true,
+                file_busy: false,
+            })
+            .collect(),
+    );
+    let row = |id, device_key, kind: &str| Entry {
+        id,
+        device_key,
+        kind: kind.into(),
+        created: "2026-12-20T12:00".into(),
+        ..Default::default()
+    };
+    page.set_entries(
+        HistoryList {
+            enabled: true,
+            entries: vec![
+                row(4, 1, "image"),
+                row(3, 2, "text"),
+                row(2, 1, "text"),
+                row(1, 0, "text"),
+            ],
+        },
+        HistoryList {
+            enabled: true,
+            entries: vec![row(5, 0, "text")],
+        },
+    );
+    let ids = |p: &HistoryPage| {
+        p.visible_rows()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&page), [1, 2, 3, 4, 5]);
+    page.activate(HistoryTarget::Device(1), now);
+    assert_eq!(ids(&page), [2, 4]);
+    page.activate(HistoryTarget::Content(ContentFilter::Text), now);
+    assert_eq!(ids(&page), [2]);
+    assert!(!page.visible(HistoryRowId {
+        source: Source::Phone,
+        id: 3
+    }));
+    page.activate(HistoryTarget::Filter(Filter::Phone), now);
+    assert_eq!(ids(&page), [1, 2, 3]);
+}
+
+#[test]
+fn multi_device_files_keep_independent_retries_and_retire_only_one_target() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut failed = card(11, false, true, vec![row(RowState::Failed)]);
+    failed.id = 11;
+    let mut other = card(12, false, true, vec![row(RowState::Failed)]);
+    other.id = 12;
+    page.upsert_phone_card(101, failed);
+    page.upsert_phone_card(102, other);
+    assert!(page.can_activate(HistoryAction::RetryFile(11)));
+    assert!(page.can_activate(HistoryAction::RetryFile(12)));
+    page.retire_phone(101);
+    assert!(!page.can_activate(HistoryAction::RetryFile(11)));
+    assert!(page.can_activate(HistoryAction::RetryFile(12)));
+}
+
+#[test]
+fn finishing_one_send_does_not_enable_another_busy_row() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_entries(HistoryList::default(), history(&[21, 20], true));
+    let a = HistoryRowId {
+        source: Source::Pc,
+        id: 21,
+    };
+    let b = HistoryRowId { id: 20, ..a };
+    page.sending(a);
+    page.sending(b);
+    page.sent(b);
+    assert_eq!(page.send_mark_for(a), Some(SendMark::Sending));
+    let send = HistoryTarget::Action(HistoryAction::Send(a));
+    assert_eq!(page.activate(send, Instant::now()), None);
+    page.send_failed(a);
+    assert_eq!(page.send_mark_for(b), Some(SendMark::Sent));
+    assert_eq!(
+        page.activate(send, Instant::now()),
+        Some(HistoryAction::Send(a))
+    );
 }

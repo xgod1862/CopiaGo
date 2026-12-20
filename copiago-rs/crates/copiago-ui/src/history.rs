@@ -66,6 +66,7 @@ pub enum FileTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    ConfirmRecipients,
     OpenFile(FileTarget),
     LoadText(HistoryRowId),
     ChooseFiles,
@@ -223,6 +224,12 @@ impl ContentFilter {
 /// produce an application action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryTarget {
+    Sources,
+    Device(i64),
+    Recipient(i64),
+    DismissOverlay,
+    OverlayBody,
+    PageOverlay(bool),
     Row(HistoryRowId),
     /// A read-only target handled by the popup, independent of row activation.
     Preview(HistoryRowId),
@@ -350,6 +357,7 @@ const SESSION_EVENTS: usize = 24;
 
 /// A file card with the time it was first shown and a revision for repaints.
 struct CardEntry {
+    owner: i64,
     card: Card,
     at: NaiveDateTime,
     revision: u64,
@@ -361,8 +369,22 @@ struct TipEntry {
     revision: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recipients {
+    pub title: String,
+    pub keys: Vec<i64>,
+    pub checked: Vec<i64>,
+}
+
 /// History state independent of a Composition scene, held only by the UI thread.
 pub struct HistoryPage {
+    pub phones: Vec<crate::settings_page::PhoneView>,
+    device: Option<i64>,
+    pub(crate) sources_open: bool,
+    pub(crate) recipients: Option<Recipients>,
+    pub(crate) overlay_page: usize,
+    names_revision: u64,
+
     language: Language,
     phone: List,
     pc: List,
@@ -374,7 +396,7 @@ pub struct HistoryPage {
     revision: u64,
     clear_until: Option<Instant>,
     copied: Option<(HistoryRowId, u64)>,
-    sent: Option<(HistoryRowId, u64, SendMark)>,
+    sent: Vec<(HistoryRowId, u64, SendMark)>,
     status: HistoryStatus,
     /// When the phone dropped, for the banner's grace period and minute count.
     disconnected_at: Option<Instant>,
@@ -395,6 +417,12 @@ impl HistoryPage {
     pub fn new(language: Language) -> Self {
         Self {
             language,
+            phones: vec![],
+            device: None,
+            sources_open: false,
+            recipients: None,
+            overlay_page: 0,
+            names_revision: 0,
             phone: List::default(),
             pc: List::default(),
             filter: Filter::All,
@@ -404,7 +432,7 @@ impl HistoryPage {
             revision: 0,
             clear_until: None,
             copied: None,
-            sent: None,
+            sent: Vec::new(),
             status: HistoryStatus::default(),
             disconnected_at: None,
             initial_wait: None,
@@ -422,6 +450,7 @@ impl HistoryPage {
 
     /// Reset when opening from the tray. Both filters survive reopening.
     pub fn reset_for_show(&mut self) {
+        self.dismiss_overlay();
         self.selected = None;
         self.hovered = None;
         self.clear_until = None;
@@ -436,8 +465,84 @@ impl HistoryPage {
         self.language = language;
     }
 
-    /// Records a centered tip when the connection is lost or comes back, so a
-    /// short drop leaves a trace in the stream without raising the banner.
+    /// Unattributed legacy rows and forgotten phones remain browsable, but
+    /// never become eligible recipients or entries in the paired device list.
+    pub fn set_phones(&mut self, mut phones: Vec<crate::settings_page::PhoneView>) {
+        let mut old: Vec<i64> = self
+            .phone
+            .records
+            .iter()
+            .map(|r| r.entry.device_key)
+            .filter(|key| !phones.iter().any(|v| v.key == *key))
+            .collect();
+        old.sort_unstable();
+        old.dedup();
+        for (i, key) in old.iter().enumerate() {
+            let label = copiago_core::i18n::tr!(self.language, "历史 iPhone");
+            let title = if old.len() > 1 {
+                format!("{label} · {}", i + 1)
+            } else {
+                label.into_owned()
+            };
+            phones.push(crate::settings_page::PhoneView {
+                key: *key,
+                title,
+                detail: String::new(),
+                online: false,
+                file_busy: false,
+            });
+        }
+        if self.phones == phones {
+            return;
+        }
+        if let Some(pick) = self.recipients.as_mut() {
+            pick.checked
+                .retain(|key| phones.iter().any(|p| p.key == *key && p.can_receive_file()));
+        }
+        self.phones = phones;
+        self.names_revision += 1;
+        if self
+            .device
+            .is_some_and(|key| !self.phones.iter().any(|p| p.key == key))
+        {
+            self.device = None;
+            self.set_filters(Filter::All, self.content);
+        }
+    }
+    pub fn device_filter(&self) -> Option<i64> {
+        self.device
+    }
+    pub fn dismiss_overlay(&mut self) {
+        self.sources_open = false;
+        self.recipients = None;
+        self.overlay_page = 0;
+    }
+    pub fn picking(&self) -> bool {
+        self.recipients.is_some()
+    }
+    pub fn overlay_open(&self) -> bool {
+        self.sources_open || self.picking()
+    }
+    pub fn pick_recipients(&mut self, title: String, keys: Vec<i64>) {
+        self.dismiss_overlay();
+        self.recipients = Some(Recipients {
+            title,
+            keys,
+            checked: vec![],
+        });
+    }
+    pub fn take_recipients(&mut self) -> Vec<i64> {
+        self.recipients
+            .take()
+            .map(|r| r.checked)
+            .unwrap_or_default()
+    }
+    pub(crate) fn phone_title(&self, key: i64) -> Option<&str> {
+        self.phones
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| p.title.as_str())
+    }
     pub fn set_status(&mut self, status: HistoryStatus) {
         self.set_status_at(status, Instant::now(), local_now());
     }
@@ -570,11 +675,14 @@ impl HistoryPage {
 
     /// Adds or replaces the card with the same id. A finished card stays in
     /// the stream with its final rows; older cards drop out after a while.
-    pub fn upsert_card(&mut self, mut card: Card) {
+    pub fn upsert_card(&mut self, card: Card) {
+        self.upsert_phone_card(0, card)
+    }
+    pub fn upsert_phone_card(&mut self, owner: i64, mut card: Card) {
         // The sender retains retry data for just one task. Preserve results
         // on superseded cards but retire their buttons and accessibility actions.
         for entry in &mut self.cards {
-            if entry.card.id != card.id && entry.card.can_act {
+            if entry.owner == owner && entry.card.id != card.id && entry.card.can_act {
                 entry.card.can_act = false;
                 self.revision += 1;
                 entry.revision = self.revision;
@@ -596,12 +704,20 @@ impl HistoryPage {
         }
         self.revision += 1;
         self.cards.push(CardEntry {
+            owner,
             card,
             at: local_now(),
             revision: self.revision,
         });
         if self.cards.len() > SESSION_EVENTS {
             self.cards.remove(0);
+        }
+    }
+
+    pub fn retire_phone(&mut self, key: i64) {
+        self.cards.retain(|entry| entry.owner != key);
+        if let Some(picker) = &mut self.recipients {
+            picker.checked.retain(|&id| id != key);
         }
     }
 
@@ -741,10 +857,12 @@ impl HistoryPage {
             self.record(id)
                 .is_some_and(|item| item.revision == revision)
         });
-        self.sent = self.sent.filter(|&(id, revision, _)| {
+        let mut sent = std::mem::take(&mut self.sent);
+        sent.retain(|&(id, revision, _)| {
             self.record(id)
                 .is_some_and(|item| item.revision == revision)
         });
+        self.sent = sent;
     }
 
     pub fn filter(&self) -> Filter {
@@ -769,11 +887,15 @@ impl HistoryPage {
             self.list(source)
                 .records
                 .iter()
-                .filter(|record| self.accepts_kind(&record.entry.kind))
+                .filter(|record| {
+                    self.device.is_none_or(|key| key == record.entry.device_key)
+                        && self.accepts_kind(&record.entry.kind)
+                })
                 .map(move |record| EntryRef {
                     source: source.into(),
                     id: record.entry.id,
                     created: &record.entry.created,
+                    observed_ns: record.entry.observed_ns,
                     revision: self.row_revision(HistoryRowId {
                         source,
                         id: record.entry.id,
@@ -822,13 +944,14 @@ impl HistoryPage {
             .filter(|file| file.local.is_some())
             .count();
         hash ^= (links as u64) << 20;
+        hash ^= self.names_revision.rotate_left(37);
         if let Some(text) = &record.expanded {
             hash ^= 1 | (text.offset() as u64) << 32;
         }
         if self.copied.is_some_and(|(copied, _)| copied == id) {
             hash ^= 2;
         }
-        if let Some((_, _, mark)) = self.sent.filter(|(sent, _, _)| *sent == id) {
+        if let Some(mark) = self.send_mark_for(id) {
             hash ^= 4 + mark as u64 * 8;
         }
         if let Some((_, _, hint)) = self.file_hint.filter(|(row, _, _)| *row == id) {
@@ -839,6 +962,11 @@ impl HistoryPage {
 
     pub fn entry(&self, id: HistoryRowId) -> Option<&Entry> {
         self.record(id).map(|record| &record.entry)
+    }
+
+    pub(crate) fn can_send(&self, id: HistoryRowId) -> bool {
+        self.entry(id)
+            .is_some_and(|entry| id.source == Source::Pc || entry.kind == "file")
     }
 
     pub(crate) fn can_reveal_file(&self, id: HistoryRowId) -> bool {
@@ -945,9 +1073,10 @@ impl HistoryPage {
 
     fn visible(&self, id: HistoryRowId) -> bool {
         self.filter.admits(Some(id.source.into()))
-            && self
-                .record(id)
-                .is_some_and(|record| self.accepts_kind(&record.entry.kind))
+            && self.record(id).is_some_and(|record| {
+                self.device.is_none_or(|key| key == record.entry.device_key)
+                    && self.accepts_kind(&record.entry.kind)
+            })
     }
 
     fn visible_rows(&self) -> Vec<HistoryRowId> {
@@ -1055,38 +1184,94 @@ impl HistoryPage {
     /// Ends a send whose result will never arrive, such as one interrupted by
     /// forgetting the phone, so its row can be sent again.
     pub fn cancel_sending(&mut self) {
-        self.sent = self.sent.filter(|&(_, _, mark)| mark != SendMark::Sending);
+        self.sent.retain(|&(_, _, mark)| mark != SendMark::Sending);
     }
 
     /// Completed marks and paste instructions describe only the previous phone.
     pub fn clear_send_target(&mut self) {
-        self.sent = None;
+        self.sent.clear();
         self.file_hint = None;
     }
 
     /// A cancelled file must not clear a concurrent text or image send mark.
     pub fn cancel_send(&mut self, row: HistoryRowId) {
-        if matches!(self.sent, Some((id, _, SendMark::Sending)) if id == row) {
-            self.sent = None;
-        }
+        self.sent
+            .retain(|&(id, _, mark)| id != row || mark != SendMark::Sending);
     }
 
     /// Bind the outcome to this row revision only.
     pub fn mark_send(&mut self, id: HistoryRowId, mark: SendMark) {
-        self.sent = self.record(id).map(|item| (id, item.revision, mark));
+        self.sent.retain(|&(row, _, _)| row != id);
+        if let Some(item) = self.record(id) {
+            self.sent.push((id, item.revision, mark));
+        }
     }
 
     pub(crate) fn send_mark(&self, id: HistoryRowId, revision: u64) -> Option<SendMark> {
         self.sent
-            .filter(|&(sent, sent_revision, _)| sent == id && sent_revision == revision)
+            .iter()
+            .copied()
+            .find(|&(sent, sent_revision, _)| sent == id && sent_revision == revision)
             .map(|(_, _, mark)| mark)
     }
 
     /// Local targets change the filter, selection or folding. Action targets
     /// produce an application action when they are currently available.
     pub fn activate(&mut self, target: HistoryTarget, now: Instant) -> Option<HistoryAction> {
+        if self.picking()
+            && !matches!(
+                target,
+                HistoryTarget::Recipient(_)
+                    | HistoryTarget::DismissOverlay
+                    | HistoryTarget::PageOverlay(_)
+                    | HistoryTarget::Action(HistoryAction::ConfirmRecipients)
+            )
+        {
+            return None;
+        }
         match target {
-            HistoryTarget::Filter(filter) => self.set_filters(filter, self.content),
+            HistoryTarget::Sources => {
+                self.sources_open = !self.sources_open;
+                self.overlay_page = 0;
+                self.clear_until = None;
+            }
+            HistoryTarget::DismissOverlay => self.dismiss_overlay(),
+            HistoryTarget::PageOverlay(next) => {
+                self.overlay_page = if next {
+                    self.overlay_page.saturating_add(1)
+                } else {
+                    self.overlay_page.saturating_sub(1)
+                }
+            }
+            HistoryTarget::Recipient(key) => {
+                if self
+                    .phones
+                    .iter()
+                    .any(|p| p.key == key && p.can_receive_file())
+                    && let Some(pick) = self.recipients.as_mut()
+                    && pick.keys.contains(&key)
+                {
+                    if pick.checked.contains(&key) {
+                        pick.checked.retain(|id| *id != key);
+                    } else {
+                        pick.checked.push(key);
+                    }
+                }
+            }
+            HistoryTarget::Device(key) if self.phone_title(key).is_some() => {
+                self.dismiss_overlay();
+                self.device = Some(key);
+                self.selected = None;
+                self.hovered = None;
+                self.clear_until = None;
+                self.set_filters(Filter::Phone, self.content);
+            }
+            HistoryTarget::Filter(filter) => {
+                self.dismiss_overlay();
+                self.device = None;
+                self.clear_until = None;
+                self.set_filters(filter, self.content);
+            }
             HistoryTarget::Content(content) => {
                 let next = (self.content != Some(content)).then_some(content);
                 self.set_filters(self.filter, next);
@@ -1163,9 +1348,8 @@ impl HistoryPage {
         if matches!(self.file_hint, Some((id, _, FileHint::Paste | FileHint::Unzip)) if id == row) {
             self.clear_file_hint();
         }
-        if matches!(self.sent, Some((id, _, SendMark::Sent)) if id == row) {
-            self.sent = None;
-        }
+        self.sent
+            .retain(|&(id, _, mark)| id != row || mark != SendMark::Sent);
     }
 
     pub fn clear_file_hint(&mut self) {
@@ -1193,9 +1377,9 @@ impl HistoryPage {
             HistoryAction::RevealFile(id) => self.visible(id) && self.can_reveal_file(id),
             // A second click while the phone has not answered would queue a duplicate.
             HistoryAction::Send(id) => {
-                id.source == Source::Pc
+                self.can_send(id)
                     && self.visible(id)
-                    && !matches!(self.sent, Some((sent, _, SendMark::Sending)) if sent == id)
+                    && self.send_mark_for(id) != Some(SendMark::Sending)
             }
             HistoryAction::Enable(source) => !self.list(source).enabled,
             HistoryAction::RespondToOffer { id, .. } => self
@@ -1208,6 +1392,10 @@ impl HistoryPage {
                     || (a == FileHintAction::RetryZip && hint == FileHint::Paste)
                     || (a == FileHintAction::Manual && hint == FileHint::Help)
             }),
+            HistoryAction::ConfirmRecipients => self
+                .recipients
+                .as_ref()
+                .is_some_and(|r| !r.checked.is_empty()),
             HistoryAction::ChooseFiles => true,
             HistoryAction::RetryFile(id) => card(id).is_some_and(|card| {
                 !card.per_item && card.row_action(0).is_some_and(|a| card.action_enabled(a))
@@ -1218,10 +1406,10 @@ impl HistoryPage {
                         .row_action(i)
                         .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
-            HistoryAction::CancelUpload(id) => {
-                self.status.upload_id == Some(id)
-                    && card(id).is_none_or(|card| card.action().is_some())
-            }
+            HistoryAction::CancelUpload(id) => card(id)
+                .map_or(self.status.upload_id == Some(id), |card| {
+                    card.action().is_some()
+                }),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
@@ -1293,6 +1481,7 @@ fn replace(list: &mut List, snapshot: HistoryList, revision: &mut u64) {
                 .find(|old| {
                     old.entry.id == entry.id
                         && old.entry.created == entry.created
+                        && old.entry.observed_ns == entry.observed_ns
                         && old.entry.kind == entry.kind
                         && old.entry.chars == entry.chars
                         && old.entry.size == entry.size

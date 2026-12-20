@@ -3,6 +3,7 @@ mod archive;
 mod batch;
 mod card;
 mod picker;
+pub(super) use picker::Picker;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -150,7 +151,6 @@ impl Drop for InlineWrite {
 
 pub(super) struct FileSender {
     wake: WindowWaker,
-    picker: Option<picker::Picker>,
     batch: Option<Batch>,
     task: Task<HistoryRowId, Phase, (Message, StatusTone)>,
     pub(super) first: bool,
@@ -164,7 +164,6 @@ impl FileSender {
     pub(super) fn new(wake: WindowWaker) -> Self {
         Self {
             wake,
-            picker: None,
             batch: None,
             task: Task::Idle,
             first: false,
@@ -197,16 +196,9 @@ impl FileSender {
 
     pub(super) fn switch_target(&mut self, epoch: u64) {
         self.target_epoch = epoch;
-        self.invalidate_picker();
         self.cancel("target_changed");
         self.paste_result = None;
         diagnostic::event(format_args!("event=file_target_changed"));
-    }
-
-    pub(super) fn invalidate_picker(&mut self) {
-        if let Some(picker) = &mut self.picker {
-            picker.invalidate();
-        }
     }
 
     /// Decide before displaying a cancellation notice. The worker can claim
@@ -280,29 +272,29 @@ impl FileSender {
 
 impl Host<'_> {
     pub(super) fn remove_file_history(&mut self, row: Option<HistoryRowId>) {
-        if !self.sender.task.belongs_to_history(row) {
+        if !self.phone.sender.task.belongs_to_history(row) {
             return;
         }
-        if self.sender.batch.is_some()
-            && let Task::Active { id, .. } = self.sender.task
+        if self.phone.sender.batch.is_some()
+            && let Task::Active { id, .. } = self.phone.sender.task
         {
             // Freeze partial results before retiring the selected paths.
             self.finish_batch(id, None, "history_removed");
-            self.sender.batch = None;
-            if let Task::Finished { row, retry, .. } = &mut self.sender.task {
+            self.phone.sender.batch = None;
+            if let Task::Finished { row, retry, .. } = &mut self.phone.sender.task {
                 *row = None;
                 *retry = None;
             }
-        } else if !self.sender.cancel_before_write() {
-            self.sender.task.detach_source();
+        } else if !self.phone.sender.cancel_before_write() {
+            self.phone.sender.task.detach_source();
         } else {
-            self.sender.cancel("history_removed");
+            self.phone.sender.cancel("history_removed");
         }
     }
 
     pub(super) fn record_files(&mut self, paths: &[PathBuf], now: Instant) {
         // Never auto-send file references, even if text/image push is enabled.
-        if !self.settings.settings().pc_history {
+        if !self.phone.settings.settings().pc_history {
             diagnostic::event(format_args!(
                 "event=pc_files_recorded result=history_disabled"
             ));
@@ -341,13 +333,13 @@ impl Host<'_> {
     }
 
     fn can_start_file(&mut self) -> bool {
-        let (reason, notice) = if self.sender.picker.is_some() {
+        let (reason, notice) = if self.picker.is_some() {
             ("picker", message!("请先完成文件选择"))
-        } else if self.sender.task.busy() || self.pushes.file_pending() {
+        } else if self.phone.file_busy() {
             ("busy", message!("文件正在发送，请稍候"))
-        } else if self.settings.forgetting()
+        } else if self.phone.settings.forgetting()
             || !matches!(
-                self.settings.connection().phase,
+                self.phone.settings.connection().phase,
                 copiago_ui::settings_page::ConnectionPhase::Connected { .. }
             )
         {
@@ -358,16 +350,16 @@ impl Host<'_> {
         diagnostic::event(format_args!(
             "event=file_push stage=preflight result={reason}"
         ));
-        if self.sender.task.busy() {
-            self.sender.show_busy = true;
+        if self.phone.sender.task.busy() {
+            self.phone.sender.show_busy = true;
         } else {
             self.report_send(notice);
         }
         false
     }
 
-    pub(super) fn prepare_files(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
-        let settings = self.settings.settings();
+    pub(super) fn send_to_phone(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
+        let settings = self.phone.settings.settings();
         let mode = if settings.file_shortcut && settings.unified_file_shortcut {
             Mode::Unified
         } else {
@@ -387,16 +379,16 @@ impl Host<'_> {
     }
 
     pub(super) fn retry_file(&mut self, id: u64) {
-        if self.sender.batch.is_none()
-            && let Some(request) = self.sender.task.retry(id)
+        if self.phone.sender.batch.is_none()
+            && let Some(request) = self.phone.sender.task.retry(id)
         {
             self.start_file(request, None, Some(id));
         }
     }
 
     pub(super) fn dismiss_file(&mut self, id: u64) {
-        if self.sender.task.dismiss(id) {
-            self.sender.batch = None;
+        if self.phone.sender.task.dismiss(id) {
+            self.phone.sender.batch = None;
             self.history_page.clear_file_hint();
             diagnostic::event(format_args!("event=file_push id={id} stage=dismiss"));
         }
@@ -414,17 +406,17 @@ impl Host<'_> {
         let batch = batch.or_else(|| Self::plan_batch(&request));
         // A one-file selection uses the same wire protocol but keeps the
         // single-file status, receipt and retry UI. An item retry keeps its siblings.
-        self.sender.batch = batch.clone().filter(|b| b.results().len() > 1);
+        self.phone.sender.batch = batch.clone().filter(|b| b.results().len() > 1);
         let (tx, rx) = unbounded_channel();
-        let wake = self.sender.wake;
+        let wake = self.phone.sender.wake;
         let started = Instant::now();
-        let id = self.pushes.allocate();
-        self.sender.track.start(
+        let id = self.phone.pushes.allocate();
+        self.phone.sender.track.start(
             id,
             &request,
             batch.as_ref(),
             previous,
-            self.settings.language(),
+            self.phone.settings.language(),
         );
         if let Some(previous) = previous {
             diagnostic::event(format_args!(
@@ -446,9 +438,9 @@ impl Host<'_> {
             self.history_page.sending(row);
         }
         self.history_notice = None;
-        self.sender.paste_result = None;
-        self.sender.show_busy = false;
-        self.sender.task = Task::Active {
+        self.phone.sender.paste_result = None;
+        self.phone.sender.show_busy = false;
+        self.phone.sender.task = Task::Active {
             id,
             request: request.clone(),
             phase: Phase::Preparing(Job {
@@ -504,28 +496,34 @@ impl Host<'_> {
             self.fail_file(id, message!("无法准备文件，请重试"), Some(Retry::Same));
         }
     }
-
-    pub(super) fn preparation_pending(&self) -> bool {
-        self.sender.picker.is_some()
-            || matches!(
-                self.sender.task,
-                Task::Active {
-                    phase: Phase::Preparing(_),
-                    ..
-                }
-            )
+}
+impl super::phones::Phone {
+    pub(super) fn file_busy(&self) -> bool {
+        self.sender.task.busy() || self.pushes.file_pending()
     }
+}
 
+impl FileSender {
+    pub(super) fn owns(&self, task: u64) -> bool {
+        matches!(self.task, Task::Active{id,..}|Task::Finished{id,..} if id==task)
+    }
+    pub(super) fn preparing(&self) -> bool {
+        matches!(
+            self.task,
+            Task::Active {
+                phase: Phase::Preparing(_),
+                ..
+            }
+        )
+    }
+}
+impl Host<'_> {
     pub(super) fn file_prepared(&mut self, now: Instant) {
-        if self.sender.picker.is_some() {
-            self.poll_picker(now);
-            return;
-        }
         let Task::Active {
             id,
             phase: Phase::Preparing(job),
             request,
-        } = &mut self.sender.task
+        } = &mut self.phone.sender.task
         else {
             return;
         };
@@ -549,10 +547,10 @@ impl Host<'_> {
             }
         };
         let ms = job.started.elapsed().as_millis();
-        let phase = self.settings.connection().phase;
+        let phase = self.phone.settings.connection().phase;
         let transport = match phase {
             copiago_ui::settings_page::ConnectionPhase::Connected { wireless }
-                if !self.settings.forgetting() =>
+                if !self.phone.settings.forgetting() =>
             {
                 if wireless {
                     "wifi"
@@ -601,7 +599,12 @@ impl Host<'_> {
                             .iter()
                             .map(BatchFile::size)
                             .fold(0, u64::saturating_add);
-                        let receipt = self.sender.batch.is_none().then(|| files[0].receipt());
+                        let receipt = self
+                            .phone
+                            .sender
+                            .batch
+                            .is_none()
+                            .then(|| files[0].receipt());
                         let source = if unified {
                             UploadSource::Manifest(files)
                         } else {
@@ -612,11 +615,12 @@ impl Host<'_> {
                     Payload::Inline(..) => unreachable!(),
                 };
                 let upload = Upload {
-                    target_epoch: self.sender.target_epoch,
+                    target_epoch: self.phone.sender.target_epoch,
                     source,
                     cancel: rx,
                 };
                 match self
+                    .phone
                     .worker
                     .commands
                     .try_send(DeviceCommand::Upload(upload, id))
@@ -625,7 +629,7 @@ impl Host<'_> {
                         diagnostic::event(format_args!(
                             "event=file_upload id={id} stage=queued transport={transport} bundle={bundle} total={size} prepare_ms={ms}"
                         ));
-                        let Task::Active { phase, .. } = &mut self.sender.task else {
+                        let Task::Active { phase, .. } = &mut self.phone.sender.task else {
                             return;
                         };
                         *phase = Phase::Upload(ActiveUpload {
@@ -658,10 +662,10 @@ impl Host<'_> {
                     delivery.label(),
                     bytes.len()
                 ));
-                let Task::Active { phase, .. } = &mut self.sender.task else {
+                let Task::Active { phase, .. } = &mut self.phone.sender.task else {
                     return;
                 };
-                let write = FileWrite::for_target(self.sender.target_epoch);
+                let write = FileWrite::for_target(self.phone.sender.target_epoch);
                 *phase = Phase::Inline(InlineWrite {
                     started: Instant::now(),
                     write: write.clone(),
@@ -686,8 +690,9 @@ impl Host<'_> {
                     PrepareError::Storage | PrepareError::NoSpace(_) | PrepareError::WorkerExited
                 )
                 .then_some(Retry::Same);
-                if err == PrepareError::InvalidShortcutName && self.sender.batch.is_none() {
-                    self.sender.track.outcome = Some(copiago_ui::stream::batch::RowState::Rejected);
+                if err == PrepareError::InvalidShortcutName && self.phone.sender.batch.is_none() {
+                    self.phone.sender.track.outcome =
+                        Some(copiago_ui::stream::batch::RowState::Rejected);
                 }
                 if let Some(row) = self.fail_file(id, err.notice(), retry)
                     && err == PrepareError::NeedsShortcut
@@ -700,10 +705,10 @@ impl Host<'_> {
     }
 
     pub(super) fn file_disconnected(&mut self) {
-        self.sender.invalidate_picker();
-        if let Task::Active { id, .. } = self.sender.task {
+        self.invalidate_picker();
+        if let Task::Active { id, .. } = self.phone.sender.task {
             diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));
-            if self.sender.batch.is_some() {
+            if self.phone.sender.batch.is_some() {
                 self.finish_batch(
                     id,
                     Some(message!("文件发送中断，请在 iPhone 连接后重新发送")),
@@ -711,7 +716,7 @@ impl Host<'_> {
                 );
                 return;
             }
-            if self.sender.delivery_possible() {
+            if self.phone.sender.delivery_possible() {
                 self.upload_finished(id, Err(UploadError::Disconnected));
                 return;
             }
@@ -733,7 +738,7 @@ impl Host<'_> {
             id: active,
             request,
             phase,
-        } = &self.sender.task
+        } = &self.phone.sender.task
         else {
             return None;
         };
@@ -746,8 +751,10 @@ impl Host<'_> {
                 "event=file_push id={id} stage=finished result=launch_unknown save=unconfirmed"
             ));
             let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
-            self.sender.track.outcome = Some(copiago_ui::stream::batch::RowState::Unconfirmed);
-            self.sender
+            self.phone.sender.track.outcome =
+                Some(copiago_ui::stream::batch::RowState::Unconfirmed);
+            self.phone
+                .sender
                 .task
                 .finish(id, None, (notice.clone(), StatusTone::Warning));
             if let Some(row) = row {
@@ -766,11 +773,12 @@ impl Host<'_> {
             }
             return None;
         }
-        if self.sender.batch.is_some() {
+        if self.phone.sender.batch.is_some() {
             self.finish_batch(id, Some(notice), "failed");
             return None;
         }
         if !self
+            .phone
             .sender
             .task
             .finish(id, retry, (notice.clone(), StatusTone::Warning))
@@ -797,7 +805,7 @@ impl Host<'_> {
     /// A newer copy invalidates paste instructions, but an explicitly requested
     /// ZIP retry can still reopen and verify its original source.
     pub(super) fn invalidate_paste(&mut self) {
-        let Some(previous) = self.sender.paste_result.take() else {
+        let Some(previous) = self.phone.sender.paste_result.take() else {
             return;
         };
         if let Task::Finished {
@@ -806,20 +814,20 @@ impl Host<'_> {
             retry,
             notice,
             ..
-        } = &mut self.sender.task
+        } = &mut self.phone.sender.task
             && *id == previous
         {
             self.history_page.invalidate_paste(*row);
             if retry.is_some() {
                 *notice = (message!("iPhone 剪贴板内容已变化"), StatusTone::Muted);
             } else {
-                self.sender.task.dismiss(previous);
+                self.phone.sender.task.dismiss(previous);
             }
         }
     }
 
     fn complete_file(&mut self, id: u64, hint: FileHint, notice: Message, shortcut: bool) {
-        let Task::Active { request, .. } = &self.sender.task else {
+        let Task::Active { request, .. } = &self.phone.sender.task else {
             return;
         };
         let row = request.row;
@@ -836,6 +844,7 @@ impl Host<'_> {
             notice
         };
         if !self
+            .phone
             .sender
             .task
             .finish(id, retry, (notice.clone(), StatusTone::Success))
@@ -843,7 +852,7 @@ impl Host<'_> {
             return;
         }
         if matches!(hint, FileHint::Paste | FileHint::Unzip) {
-            self.sender.paste_result = Some(id);
+            self.phone.sender.paste_result = Some(id);
         }
         diagnostic::event(format_args!(
             "event=file_hint id={id} hint={hint:?} popup={} history={} save=unconfirmed",
@@ -875,7 +884,7 @@ impl Host<'_> {
     }
 
     pub(super) fn sent_file(&mut self, id: u64, delivery: FileDelivery) {
-        if !matches!(self.sender.task, Task::Active { id: active, phase: Phase::Inline(_), .. } if active == id)
+        if !matches!(self.phone.sender.task, Task::Active { id: active, phase: Phase::Inline(_), .. } if active == id)
         {
             return;
         }
@@ -890,7 +899,7 @@ impl Host<'_> {
                 FileHint::Unzip,
                 message!("在 iPhone 的「文件」里长按空白处粘贴，再轻点 ZIP 解压"),
             ),
-            FileDelivery::Shortcut if std::mem::take(&mut self.sender.first) => (
+            FileDelivery::Shortcut if std::mem::take(&mut self.phone.sender.first) => (
                 FileHint::FirstSave,
                 message!(
                     "若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo传文件」时，可在电脑设置中重新添加快捷指令。"

@@ -424,10 +424,23 @@ impl<'ui> PopupHost<'ui> {
     /// a page, scroll offset, layout or label change. Existing focus survives
     /// while the same control stays enabled and present.
     pub fn set_focus_elements(&self, elements: Vec<FocusElement>) -> Result<()> {
+        self.set_focus_elements_with_motion(elements, false)
+    }
+
+    /// Publish live UIA bounds even when the focused visual is moving
+    /// between samples and the separately drawn ring would lag behind.
+    pub fn set_focus_elements_with_motion(
+        &self,
+        elements: Vec<FocusElement>,
+        moving: bool,
+    ) -> Result<()> {
         if self.visible.is_none() {
             return Err(Error::new(E_FAIL, "The popup is hidden"));
         }
         self.windows.interaction().publish(self.hwnd(), elements)?;
+        if let Some(scene) = self.scene() {
+            scene.focus_in_motion.set(moving);
+        }
         self.refresh_focus()
     }
 
@@ -488,7 +501,7 @@ impl<'ui> PopupHost<'ui> {
         if let Some(scene) = self.scene() {
             let bounds = interaction
                 .focus_bounds()
-                .filter(|_| !scene.pointer_focus.get());
+                .filter(|_| !scene.pointer_focus.get() && !scene.focus_in_motion.get());
             scene.focus_ring.update(bounds, scene.content.Size()?)?;
         }
         interaction.announce_focus(self.hwnd());
@@ -514,6 +527,7 @@ pub struct PopupScene {
     dark: Cell<bool>,
     focus_ring: ring::FocusRing,
     pointer_focus: Cell<bool>,
+    focus_in_motion: Cell<bool>,
     dpi: u32,
 }
 
@@ -560,6 +574,7 @@ impl PopupScene {
             dark: Cell::new(false),
             focus_ring,
             pointer_focus: Cell::new(false),
+            focus_in_motion: Cell::new(false),
             dpi: placement.dpi,
         })
     }

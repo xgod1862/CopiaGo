@@ -27,14 +27,14 @@ impl Host<'_> {
         } else {
             message!("无法复制诊断信息，请稍后重试。")
         };
-        self.settings.set_notice(Some(notice));
+        self.phone.settings.set_notice(Some(notice));
     }
 
     /// Copies the report, then opens a prefilled GitHub issue. Reporting there needs a
     /// GitHub account; the copied report also works for any other channel.
     pub(super) fn report_issue(&mut self) {
         let copied = self.write_diagnostics();
-        let phase = self.settings.connection().phase;
+        let phase = self.phone.settings.connection().phase;
         let opened = driver::open_url(&issue_url(phase)).is_ok();
         diagnostic::event(format_args!(
             "event=report_issue copied={copied} opened={opened}"
@@ -49,7 +49,7 @@ impl Host<'_> {
             (false, true) => message!("无法打开浏览器。诊断信息已复制，可以直接粘贴发给开发者。"),
             (false, false) => message!("无法打开浏览器，也无法复制诊断信息，请稍后重试。"),
         };
-        self.settings.set_notice(Some(notice));
+        self.phone.settings.set_notice(Some(notice));
     }
 
     fn write_diagnostics(&mut self) -> bool {
@@ -60,7 +60,7 @@ impl Host<'_> {
     }
 
     fn diagnostic_report(&self) -> String {
-        let connection = self.settings.connection();
+        let connection = self.phone.settings.connection();
         let service = service::inspect();
         let mut text = String::new();
         let _ = writeln!(text, "CopiaGo 诊断信息");
@@ -73,7 +73,11 @@ impl Host<'_> {
             crate::service::usb_snapshot(),
             self.images.pending()
         );
-        write_connection(&mut text, connection, self.connection.vpn_adapter_active);
+        write_connection(
+            &mut text,
+            connection,
+            self.phone.connection.vpn_adapter_active,
+        );
         // `iphone=` appears only once a phone connected in this run. A phone paired in
         // this run that never connected (issue #21) otherwise leaves no model or iOS.
         if connection.device.is_none() && copiago_device::has_pairing_records(&self.data_dir) {
@@ -86,16 +90,17 @@ impl Host<'_> {
             );
         }
         if let Some(notice) = self
+            .phone
             .settings
             .repair_error()
-            .or_else(|| self.settings.notice())
-            .or_else(|| self.settings.diagnosis())
+            .or_else(|| self.phone.settings.notice())
+            .or_else(|| self.phone.settings.diagnosis())
             .and_then(Message::literal_text)
         {
             let _ = writeln!(text, "notice={notice}");
         }
         let _ = writeln!(text, "service: {}", service.log_fields());
-        let prefs = self.settings.settings();
+        let prefs = self.phone.settings.settings();
         let _ = writeln!(
             text,
             "pull={} pull_types={:?} push={} push_types={:?}",

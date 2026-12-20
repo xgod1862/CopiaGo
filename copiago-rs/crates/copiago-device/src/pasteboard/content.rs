@@ -270,6 +270,7 @@ impl Snapshot {
             Some(clip) => Some(DeviceEvent::Clip {
                 clip,
                 while_disconnected: false,
+                observed_at: std::time::Instant::now(),
                 image_trace: ImageTrace::default(),
             }),
             None if self.change.is_some() && self.types().next().is_none() => {

@@ -16,6 +16,7 @@ fn sample() -> HistoryPage {
     let mut entries: Vec<_> = (1..=16)
         .rev()
         .map(|id| Entry {
+            device_key: 0,
             id,
             created: format!("2026-12-17T12:{id:02}"),
             kind: "text".into(),
@@ -61,6 +62,7 @@ fn preview_targets_only_image_tiles_and_leaves_actions_and_selection_alone() -> 
     let list = |id| HistoryList {
         enabled: true,
         entries: vec![Entry {
+            device_key: 0,
             id,
             created: format!("2026-12-17T12:{id:02}"),
             kind: "image".into(),
@@ -401,6 +403,7 @@ fn open_file_hits_only_the_icon_or_title_and_keeps_actions_separate() -> Result<
         HistoryList {
             enabled: true,
             entries: vec![Entry {
+                device_key: 0,
                 id: id.id,
                 kind: "pc_files".into(),
                 preview: b"sample.txt".to_vec(),
@@ -584,7 +587,7 @@ fn reveal_file_keeps_existing_actions_and_bubble_clear_on_hover() -> Result<()> 
 }
 
 #[test]
-fn reveal_file_phone_button_is_named_and_outside_the_bubble() -> Result<()> {
+fn received_file_can_be_revealed_and_sent_to_any_phone_including_its_source() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let mut page = HistoryPage::new(Language::En);
     let row = HistoryRowId {
@@ -592,6 +595,7 @@ fn reveal_file_phone_button_is_named_and_outside_the_bubble() -> Result<()> {
         id: 1,
     };
     let entry = Entry {
+        device_key: 1,
         id: row.id,
         created: "2026-12-17T12:15".into(),
         kind: "file".into(),
@@ -633,6 +637,30 @@ fn reveal_file_phone_button_is_named_and_outside_the_bubble() -> Result<()> {
         view.hit(Vector2::new(rect.x + 14.0, rect.y + 14.0), now),
         Some(target)
     );
+    let send = HistoryTarget::Action(HistoryAction::Send(row));
+    let rect = bounds(&view, now, send);
+    assert!(rect.right() <= WIDTH);
+    assert_eq!(
+        view.hit(Vector2::new(rect.x + 14., rect.y + 14.), now),
+        Some(send)
+    );
+    assert_eq!(page.activate(send, now), Some(HistoryAction::Send(row)));
+    page.set_phones(
+        [1, 2]
+            .map(|key| crate::settings_page::PhoneView {
+                key,
+                title: format!("Phone {key}"),
+                detail: "USB".into(),
+                online: true,
+                file_busy: false,
+            })
+            .into(),
+    );
+    page.pick_recipients("notes.txt".into(), vec![1, 2]);
+    assert!(page.recipients.as_ref().unwrap().checked.is_empty());
+    page.activate(HistoryTarget::Recipient(1), now);
+    page.activate(HistoryTarget::Recipient(2), now);
+    assert_eq!(page.take_recipients(), [1, 2]);
     Ok(())
 }
 
@@ -731,6 +759,121 @@ fn filter_groups_fit_with_long_device_name_and_keep_independent_hit_targets() ->
                         HistoryTarget::Action(HistoryAction::Clear(_))
                     ))
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_device_filter_and_picker_are_independent_native_controls() -> Result<()> {
+    use crate::{
+        history::{ContentFilter, HistoryStatus},
+        settings_page::PhoneView,
+    };
+    let _thread = CompositionThread::new()?;
+    let now = Instant::now();
+    for (language, height) in [(Language::ZhCn, 700.), (Language::En, 402.)] {
+        let mut page = sample();
+        page.set_language(language);
+        let mut phones = vec![
+            PhoneView {
+                key: 21,
+                title: "个人手机".into(),
+                detail: "iPhone 16 Pro · Wi-Fi".into(),
+                online: true,
+                file_busy: false,
+            },
+            PhoneView {
+                key: 32,
+                title: "工作手机".into(),
+                detail: "iPhone 15 · USB".into(),
+                online: true,
+                file_busy: false,
+            },
+        ];
+        page.set_phones(phones.clone());
+        page.set_status(HistoryStatus {
+            connection: crate::components::Status::Connected,
+            ..Default::default()
+        });
+        let layout = PanelLayout::new(&page, height);
+        let scene = PopupScene::offscreen(layout.bounds())?;
+        let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+        let mut press =
+            |page: &mut HistoryPage, target: HistoryTarget| -> Result<Option<HistoryAction>> {
+                view.refresh(&scene, page, &layout, now)?;
+                let ctrl = view
+                    .controls(now)
+                    .into_iter()
+                    .find(|c| c.target == target)
+                    .unwrap();
+                assert!(ctrl.enabled);
+                let rect = ctrl.bounds.unwrap();
+                assert!(rect.y >= 0. && rect.bottom() <= height && rect.right() <= WIDTH);
+                assert_eq!(view.hit(rect.origin(), now), Some(target));
+                Ok(page.activate(target, now))
+            };
+        press(&mut page, HistoryTarget::Sources)?;
+        press(&mut page, HistoryTarget::Device(21))?;
+        press(&mut page, HistoryTarget::Content(ContentFilter::Text))?;
+        assert_eq!(page.device_filter(), Some(21));
+        page.pick_recipients("徒步路线.pdf".into(), vec![21, 32]);
+        for id in [21, 32] {
+            press(&mut page, HistoryTarget::Recipient(id))?;
+        }
+        // A busy phone cannot be selected while its sibling is available.
+        phones[0].file_busy = true;
+        page.set_phones(phones.clone());
+        page.activate(HistoryTarget::Recipient(21), now);
+        assert_eq!(page.recipients.as_ref().unwrap().checked, [32]);
+        phones[0].file_busy = false;
+        page.set_phones(phones.clone());
+        press(&mut page, HistoryTarget::Recipient(21))?;
+        // A disconnect after a click cannot reassign or reselect that phone.
+        phones[0].online = false;
+        page.set_phones(phones.clone());
+        phones[0].online = true;
+        page.set_phones(phones);
+        let send = HistoryAction::ConfirmRecipients;
+        assert_eq!(press(&mut page, HistoryTarget::Action(send))?, Some(send));
+        assert_eq!(page.take_recipients(), [32]);
+        assert_eq!(page.device_filter(), Some(21));
+        assert_eq!(page.content_filter(), Some(ContentFilter::Text));
+    }
+    Ok(())
+}
+
+#[test]
+fn filtered_rows_keep_their_layers_and_never_cross_during_a_rapid_reversal() -> Result<()> {
+    use crate::history::ContentFilter;
+    let _thread = CompositionThread::new()?;
+    let mut page = sample();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let mut now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Full, now)?;
+    let anchored = |view: &PanelView| {
+        view.slots
+            .iter()
+            .find(|s| s.item.row == Some(pc(16)))
+            .unwrap()
+            .item
+            .root
+            .clone()
+    };
+    let last = anchored(&view);
+    for delay in [0, 32, 82, 65, 250, 240] {
+        now += Duration::from_millis(delay);
+        page.activate(HistoryTarget::Content(ContentFilter::Text), now);
+        view.refresh(&scene, &page, &layout, now)?;
+        assert_eq!(anchored(&view), last);
+        for ms in (0..=240).step_by(8) {
+            let time = now + Duration::from_millis(ms);
+            for pair in view.slots.windows(2) {
+                let a = pair[0].bounds_at(time);
+                let b = pair[1].bounds_at(time);
+                assert!(a.bottom() <= b.y + 0.001, "frame {ms}: {a:?} {b:?}");
             }
         }
     }

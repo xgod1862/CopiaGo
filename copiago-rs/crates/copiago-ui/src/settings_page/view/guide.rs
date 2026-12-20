@@ -155,7 +155,9 @@ impl Builder<'_> {
         };
         let width = INNER - 66.0;
         let description = self.measure.lines(
-            &tr!(language, STEPS[current].1),
+            &tr!(language, if current==0 && !self.state.phones.is_empty() && self.state.connection().device.is_none(){
+                "用数据线连接新 iPhone 并解锁。添加后沿用当前同步设置，包括已允许的密码管理器内容。"
+            }else{STEPS[current].1}),
             width - 4.0,
             Font::Regular,
             12.0,

@@ -206,6 +206,15 @@ pub(crate) fn save_remote_record(path: &Path, mut pairing: RpPairingFile) -> io:
     atomic::write(path, &fields.seal()?)
 }
 
+pub(crate) fn forget_one(root: &Path, phone: &PairedDevice) -> io::Result<()> {
+    let _guard = match fs::File::open(root.join(DEVICE_DATA_DIR).join(identity::IDENTITY_FILE)) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    fs::remove_file(&phone.path)
+}
+
 pub(crate) fn forget_remote_records(data_root: &Path) -> io::Result<()> {
     let directory = data_root.join(DEVICE_DATA_DIR);
     // A pairing holds this file exclusively through the save. Do not report a
@@ -223,6 +232,7 @@ pub(crate) fn forget_remote_records(data_root: &Path) -> io::Result<()> {
     for entry in entries {
         let entry = entry?;
         if remote_record_serial(&entry.file_name()).is_some() && entry.file_type()?.is_file() {
+            let _ = fs::remove_file(entry.path().with_extension("slot"));
             match fs::remove_file(entry.path()) {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 result => result?,

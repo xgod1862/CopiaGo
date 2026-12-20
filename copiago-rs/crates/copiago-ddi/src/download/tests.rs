@@ -78,6 +78,21 @@ fn incomplete_body_resumes_and_records_the_working_source() {
 }
 
 #[test]
+fn second_phone_reuses_verified_package_without_download_progress() {
+    let fixture = Fixture::new();
+    fixture.seed_manifest();
+    let first = Server::new([Reply::body(BODY)]);
+    fixture.assert_installed(fixture.run(&[first.source("first")]).result);
+
+    let offline = Server::new([]);
+    let run = fixture.run(&[offline.source("offline")]);
+    fixture.assert_installed(run.result);
+    assert_eq!(run.stats.fetched, 0);
+    assert!(run.events.is_empty());
+    assert!(offline.requests.try_recv().is_err());
+}
+
+#[test]
 fn cancellation_interrupts_a_pending_read_and_keeps_the_prefix() {
     let fixture = Fixture::new();
     let (signal, waiting) = mpsc::channel();

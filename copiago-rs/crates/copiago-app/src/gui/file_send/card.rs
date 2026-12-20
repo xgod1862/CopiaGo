@@ -11,7 +11,7 @@ use copiago_ui::stream::batch::{Card, Row, RowState};
 #[derive(Default)]
 pub(in crate::gui) struct CardTrack {
     card: Option<Card>,
-    next_id: u64,
+
     /// Terminal row state of a single-file send, when the result says more than the tone.
     pub(super) outcome: Option<RowState>,
     saved_zip: bool,
@@ -97,9 +97,9 @@ impl CardTrack {
                 reason: None,
             }],
         };
-        self.next_id += 1;
+
         self.card = Some(Card {
-            id: self.next_id,
+            id: task,
             task,
             per_item: rows.len() > 1,
             retry_zip: false,

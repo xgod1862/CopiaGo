@@ -6,13 +6,10 @@ use copiago_core::{
     settings::{SyncKind, ThemePreference},
 };
 use windows::{
-    UI::{
-        Color,
-        Composition::{ContainerVisual, Visual},
-    },
+    UI::{Color, Composition::ContainerVisual},
     core::{Interface, Result, h},
 };
-use windows_numerics::{Vector2, Vector3};
+use windows_numerics::Vector2;
 
 use super::{
     ConnectionPhase, DriverState, SettingSwitch, SettingsAction, SettingsState, StartupState,
@@ -102,7 +99,7 @@ impl SettingsView {
     ) -> Result<Self> {
         let visual = holder(scene, Rect::new(0.0, 0.0, WIDTH, geometry.height))?;
         let layout = LayoutKey::new(state, screen, now);
-        let body = Body::new(scene, animator, state, &layout, geometry, None)?;
+        let body = Body::new(scene, animator, state, &layout, geometry, now)?;
         visual.Children()?.InsertAtTop(&body.visual)?;
         let mut view = Self {
             visual,
@@ -160,55 +157,16 @@ impl SettingsView {
             }
             self.geometry = geometry.clone();
         } else if next_layout != self.layout || geometry != &self.geometry {
-            // The status pill continues from what it showed, so a connection change
-            // animates instead of swapping with the rebuilt page.
-            let pill_from = self
-                .body
-                .pill
-                .as_ref()
-                .filter(|_| next_layout.language == self.layout.language)
-                .map(|pill| (pill.status(), pill.label().to_owned()));
-            let mut next = Body::new(scene, animator, state, &next_layout, geometry, pill_from)?;
-            let offset = self.body.scroll.offset_at(now);
-            if offset > 0.0
-                && !(geometry.inline
-                    && (geometry.lines != self.geometry.lines || !self.geometry.inline))
-            {
-                let snap = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
-                next.scroll.scroll_to(&snap, offset, now)?;
+            let frame = geometry != &self.geometry
+                || self.layout.language != next_layout.language
+                || matches!(next_layout.content, ContentKey::Guide { .. });
+            self.body
+                .refresh(scene, animator, state, &next_layout, geometry, frame, now)?;
+            if geometry.inline && (geometry.lines != self.geometry.lines || !self.geometry.inline) {
+                self.body.scroll.scroll_to(animator, 0., now)?;
             }
             self.visual.SetSize(Vector2::new(WIDTH, geometry.height))?;
-            // Crossfade the whole page only when the status and feedback area changes in
-            // place. A click on a choice, the file mode or the forget button rebuilds the
-            // same page with a few rows changed: those rows morph (see `morph_blocks`), and
-            // fading the whole page instead would read as a flicker. A language change
-            // replaces every label at once, so it swaps instantly.
-            let feedback_changed = geometry != &self.geometry;
-            let same_language = next_layout.language == self.layout.language;
-            let morph = !feedback_changed
-                && same_language
-                && animator.policy().allows_motion()
-                && !self.body.blocks.is_empty()
-                && !next.blocks.is_empty();
-            if feedback_changed && same_language {
-                crate::page_transition::crossfade(
-                    animator,
-                    &self.visual,
-                    &self.body.visual,
-                    &next.visual,
-                )?;
-            } else {
-                self.visual.Children()?.InsertAtTop(&next.visual)?;
-            }
             self.geometry = geometry.clone();
-            let shift = offset - next.scroll.target_offset();
-            let old = std::mem::replace(&mut self.body, next);
-            if morph {
-                morph_blocks(animator, &old, &self.body, shift)?;
-            }
-            if !(feedback_changed && same_language) {
-                self.visual.Children()?.Remove(&old.visual)?;
-            }
             let opening = matches!(
                 next_layout.content,
                 ContentKey::Settings {
@@ -222,6 +180,16 @@ impl SettingsView {
                     ..
                 }
             );
+            let expanding = match (&self.layout.content, &next_layout.content) {
+                (
+                    ContentKey::Settings { managing: old, .. },
+                    ContentKey::Settings {
+                        managing: Some(key),
+                        ..
+                    },
+                ) if *old != Some(*key) => Some(*key),
+                _ => None,
+            };
             self.layout = next_layout;
             if opening {
                 let bottom = if SettingsAction::confirm_qr_shortcut()
@@ -232,9 +200,22 @@ impl SettingsView {
                     SettingsAction::ConfirmFileShortcut
                 };
                 self.reveal(animator, bottom, now)?;
+            } else if let Some(key) = expanding {
+                // Keep the phone header and its save options together when a
+                // previously expanded phone above the new one collapses.
+                let bounds = |action| self.body.action_bounds(action);
+                if let Some(phone) = bounds(SettingsAction::ManagePhone(key))
+                    && let Some(last) = bounds(SettingsAction::Toggle(SettingSwitch::ZipSingleFile))
+                        .or_else(|| bounds(SettingsAction::FileMode(false)))
+                {
+                    let top = phone.y - 14.;
+                    let area = Rect::new(0., top, WIDTH, last.bottom() - top);
+                    self.body.scroll.reveal(animator, area, now)?;
+                }
             }
         }
         if self.policy != animator.policy() && !animator.policy().allows_motion() {
+            self.body.finish_motion(animator, now)?;
             let target = self.body.scroll.target_offset();
             self.body.scroll.scroll_to(animator, target, now)?;
         }
@@ -244,7 +225,8 @@ impl SettingsView {
         let status = state.connection_status();
         let language = self.layout.language;
         if let Some(pill) = self.body.pill.as_mut() {
-            pill.set_status(scene, animator, status, &pill_label(language, status))?;
+            let (status, title) = settings_pill(state, status);
+            pill.set_status(scene, animator, status, &title)?;
         }
         if !matches!(connection.phase, ConnectionPhase::Connected { .. }) {
             self.progress_complete_until = None;
@@ -270,7 +252,7 @@ impl SettingsView {
                 label.set(scene, &update_card::detail(language, update))?;
             }
         }
-        for control in &mut self.body.controls {
+        for control in self.body.iter_mut() {
             if let SettingsAction::Toggle(setting) = control.action
                 && let Input::Toggle { toggle, .. } = &mut control.input
             {
@@ -282,12 +264,12 @@ impl SettingsView {
     }
 
     pub fn controls(&self, now: Instant) -> impl Iterator<Item = ControlInfo<'_>> {
-        self.body.controls.iter().map(move |control| ControlInfo {
+        self.body.iter().map(move |(control, block)| ControlInfo {
             action: control.action,
             label: &control.label,
             role: control.role(),
             enabled: control.enabled(),
-            bounds: control.visible_bounds(&self.body.scroll, now),
+            bounds: control.visible_bounds(&self.body.scroll, block, now),
         })
     }
 
@@ -307,7 +289,8 @@ impl SettingsView {
         now: Instant,
     ) -> Result<()> {
         let hover = point.and_then(|point| self.hit_test(point, now));
-        for control in &mut self.body.controls {
+        let hover_color = self.body.hover_color;
+        for control in self.body.iter_mut() {
             let interaction = if hover == Some(control.action) {
                 if hover == pressed {
                     Interaction::Pressed
@@ -317,7 +300,7 @@ impl SettingsView {
             } else {
                 Interaction::Idle
             };
-            control.set_interaction(animator, interaction, self.body.hover_color)?;
+            control.set_interaction(animator, interaction, hover_color)?;
         }
         Ok(())
     }
@@ -340,13 +323,8 @@ impl SettingsView {
         action: SettingsAction,
         now: Instant,
     ) -> Result<()> {
-        if let Some(control) = self
-            .body
-            .controls
-            .iter()
-            .find(|control| control.scrolled && control.action == action && control.enabled())
-        {
-            self.body.scroll.reveal(animator, control.bounds(), now)?;
+        if let Some(bounds) = self.body.action_bounds(action) {
+            self.body.scroll.reveal(animator, bounds, now)?;
         }
         Ok(())
     }
@@ -361,6 +339,8 @@ struct LayoutKey {
 #[derive(PartialEq, Eq)]
 enum ContentKey {
     Settings {
+        phones: Vec<super::PhoneView>,
+        managing: Option<i64>,
         device: Option<DeviceInfo>,
         retry: Option<&'static str>,
         confirming: bool,
@@ -387,6 +367,8 @@ impl LayoutKey {
         let connection = state.connection();
         let content = match screen {
             SettingsScreen::Settings => ContentKey::Settings {
+                phones: state.phones.clone(),
+                managing: state.managing,
                 device: connection.device.clone(),
                 retry: state
                     .can_activate(SettingsAction::Retry)
@@ -430,23 +412,15 @@ struct Body {
     live_activity: Option<LiveLabel>,
     update_progress: Option<ProgressBar>,
     update_detail: Option<LiveLabel>,
-    /// Scrolled content in the order it was built, for `morph_blocks`.
+    fixed: ContainerVisual,
+    inline: ContainerVisual,
+    start: f32,
     blocks: Vec<Block>,
+    exiting: Vec<Block>,
 }
 
-/// A run of scrolled content that moves as one when the page is rebuilt:
-/// a section title, a row, a card, or a group's background.
-struct Block {
-    key: String,
-    /// Differs whenever anything drawn in the block differs. A block whose
-    /// signature is unchanged only moves; otherwise it crossfades as it moves.
-    sig: String,
-    visual: Visual,
-    /// Top edge in content coordinates; the visual itself sits at offset zero.
-    top: f32,
-    /// A group background, which resizes instead of fading.
-    card: Option<(RoundedRectangle, Rect)>,
-}
+mod reflow;
+use reflow::Block;
 
 impl Body {
     fn new(
@@ -455,7 +429,7 @@ impl Body {
         state: &SettingsState,
         key: &LayoutKey,
         geometry: &SettingsLayout,
-        pill_from: Option<(Status, String)>,
+        now: Instant,
     ) -> Result<Self> {
         let viewport = geometry.viewport;
         let mut body = Self {
@@ -471,31 +445,43 @@ impl Body {
             live_activity: None,
             update_progress: None,
             update_detail: None,
-            blocks: Vec::new(),
+            fixed: scene.compositor().CreateContainerVisual()?,
+            inline: scene.compositor().CreateContainerVisual()?,
+            start: 0.,
+            blocks: vec![],
+            exiting: vec![],
         };
         body.visual.Children()?.InsertAtTop(body.scroll.visual())?;
-        let mut build = Builder {
-            measure: crate::composition::TextMeasurer::new()?,
-            scene,
-            animator,
-            state,
-            language: key.language,
-            body: &mut body,
-            block: None,
-            pill_from,
-        };
-        if matches!(key.content, ContentKey::Settings { .. }) {
-            // The pill animates itself, so the header never needs a crossfade.
-            build.begin("head".into(), String::new(), 0.0)?;
-        }
-        let start = build.feedback(geometry)?;
-        let bottom = match key.content {
-            ContentKey::Settings { confirming, .. } => build.settings(confirming, start)?,
-            ContentKey::Guide { complete, .. } => build.guide(complete, start)?,
-        };
+        body.visual.Children()?.InsertAtTop(&body.fixed)?;
         body.scroll
-            .set_content_height(bottom + 8.0, Instant::now())?;
+            .content()
+            .Children()?
+            .InsertAtTop(&body.inline)?;
+        body.refresh(scene, animator, state, key, geometry, true, now)?;
         Ok(body)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Control, Option<&Block>)> {
+        self.controls.iter().map(|c| (c, None)).chain(
+            self.blocks
+                .iter()
+                .flat_map(|row| row.controls.iter().map(move |c| (c, Some(row)))),
+        )
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Control> {
+        self.controls
+            .iter_mut()
+            .chain(self.blocks.iter_mut().flat_map(|b| &mut b.controls))
+    }
+
+    fn action_bounds(&self, action: SettingsAction) -> Option<Rect> {
+        self.iter()
+            .find(|(c, _)| c.scrolled && c.action == action && c.enabled())
+            .map(|(c, b)| {
+                c.bounds()
+                    .translated(Vector2::new(0., b.map_or(0., |b| b.top)))
+            })
     }
 }
 
@@ -509,61 +495,17 @@ struct Builder<'a> {
     /// The block that scrolled content is drawn into, if any.
     block: Option<ContainerVisual>,
     /// What the previous page's status pill showed, to animate from.
-    pill_from: Option<(Status, String)>,
+    cached: Vec<Block>,
+    frame: bool,
 }
 
 impl Builder<'_> {
     fn target(&self, scrolled: bool) -> &ContainerVisual {
         if scrolled || self.body.scroll_all {
-            self.block
-                .as_ref()
-                .unwrap_or_else(|| self.body.scroll.content())
+            self.block.as_ref().unwrap_or(&self.body.inline)
         } else {
-            &self.body.visual
+            &self.body.fixed
         }
-    }
-
-    /// Starts a block: scrolled content drawn until the next `begin` or `end`
-    /// goes into it. `top` is where its content starts.
-    fn begin(&mut self, key: String, sig: String, top: f32) -> Result<()> {
-        let visual = holder(self.scene, Rect::new(0.0, 0.0, WIDTH, 1.0))?;
-        self.body
-            .scroll
-            .content()
-            .Children()?
-            .InsertAtTop(&visual)?;
-        self.body.blocks.push(Block {
-            key,
-            sig,
-            visual: visual.cast()?,
-            top,
-            card: None,
-        });
-        self.block = Some(visual);
-        Ok(())
-    }
-
-    fn end(&mut self) {
-        self.block = None;
-    }
-
-    /// A group background behind rows already drawn, as its own block.
-    fn group_card(&mut self, key: String, bounds: Rect) -> Result<()> {
-        self.end();
-        let card = shape(self.scene, bounds, 16.0, self.scene.theme().card)?;
-        self.body
-            .scroll
-            .content()
-            .Children()?
-            .InsertAtBottom(&card.visual)?;
-        self.body.blocks.push(Block {
-            key,
-            sig: String::new(),
-            visual: card.visual.cast()?,
-            top: bounds.y,
-            card: Some((card, bounds)),
-        });
-        Ok(())
     }
 
     fn add_button(
@@ -658,8 +600,17 @@ impl Control {
         }
     }
 
-    fn visible_bounds(&self, scroll: &ScrollView, now: Instant) -> Option<Rect> {
-        let bounds = self.bounds();
+    fn visible_bounds(
+        &self,
+        scroll: &ScrollView,
+        block: Option<&Block>,
+        now: Instant,
+    ) -> Option<Rect> {
+        let mut bounds = self.bounds();
+        if let Some(block) = block {
+            let area = block.bounds_at(now);
+            bounds = bounds.translated(area.origin()).intersect(area)?;
+        }
         if self.scrolled {
             scroll
                 .layout()
@@ -721,93 +672,6 @@ impl Control {
     }
 }
 
-/// Old and new page share their geometry except for a few rows. Rows that
-/// kept their content glide to their new place; changed rows crossfade while
-/// they move; new rows fade in after the others start moving, removed rows
-/// fade out where they were; group backgrounds grow or shrink. `shift` is how
-/// far the new page scrolled less than the old one, so nothing jumps on screen.
-fn morph_blocks(animator: &Animator, old: &Body, next: &Body, shift: f32) -> Result<()> {
-    const MOVE: Tween = Tween::new(240);
-    const APPEAR: Tween = Tween::delayed(180, 80);
-    const VANISH: Tween = Tween::new(140).exit();
-    let content = next.scroll.content();
-    let children = content.Children()?;
-    let old_children = old.scroll.content().Children()?;
-    // Moves an old visual into the new page at the same place on screen.
-    let adopt = |visual: &Visual| -> Result<Vector3> {
-        old_children.Remove(visual)?;
-        let at = visual.Offset()?;
-        let at = Vector3::new(at.X, at.Y - shift, at.Z);
-        visual.SetOffset(at)?;
-        Ok(at)
-    };
-    for block in &next.blocks {
-        let previous = old.blocks.iter().find(|previous| previous.key == block.key);
-        if let Some((card, to)) = &block.card {
-            if let Some((_, from)) = previous.and_then(|previous| previous.card.as_ref()) {
-                let from = from.translated(Vector2::new(0.0, -shift));
-                if from != *to {
-                    card.geometry.SetSize(from.size())?;
-                    card.visual.SetSize(from.size())?;
-                    card.visual.SetOffset(xy(from.x, from.y))?;
-                    animator.animate_v2(
-                        &card.geometry.cast()?,
-                        h!("Size"),
-                        to.size(),
-                        MOVE,
-                        |size| card.geometry.SetSize(size),
-                    )?;
-                    animator.animate_v2(
-                        &card.visual.cast()?,
-                        h!("Size"),
-                        to.size(),
-                        MOVE,
-                        |size| card.visual.SetSize(size),
-                    )?;
-                    animator.offset(&card.visual, xy(to.x, to.y), MOVE)?;
-                }
-            } else {
-                block.visual.SetOpacity(0.0)?;
-                animator.opacity(&block.visual, 1.0, APPEAR)?;
-            }
-            continue;
-        }
-        let Some(previous) = previous else {
-            block.visual.SetOpacity(0.0)?;
-            animator.opacity(&block.visual, 1.0, APPEAR)?;
-            continue;
-        };
-        let start = previous.top - shift - block.top;
-        if start != 0.0 {
-            block.visual.SetOffset(xy(0.0, start))?;
-            animator.offset(&block.visual, xy(0.0, 0.0), MOVE)?;
-        }
-        if previous.sig != block.sig {
-            // The new copy fades in over the old one while both move together.
-            let at = adopt(&previous.visual)?;
-            children.InsertBelow(&previous.visual, &block.visual)?;
-            block.visual.SetOpacity(0.0)?;
-            animator.opacity(&block.visual, 1.0, crate::page_transition::CROSSFADE_IN)?;
-            let end = Vector3::new(at.X, at.Y - start, at.Z);
-            animator.detach_after(content, &previous.visual, || {
-                animator.offset(&previous.visual, end, MOVE)?;
-                animator.opacity(&previous.visual, 0.0, crate::page_transition::CROSSFADE_OUT)
-            })?;
-        }
-    }
-    for previous in &old.blocks {
-        if next.blocks.iter().any(|block| block.key == previous.key) {
-            continue;
-        }
-        adopt(&previous.visual)?;
-        children.InsertAtTop(&previous.visual)?;
-        animator.detach_after(content, &previous.visual, || {
-            animator.opacity(&previous.visual, 0.0, VANISH)
-        })?;
-    }
-    Ok(())
-}
-
 fn label(
     scene: &PopupScene,
     parent: &ContainerVisual,
@@ -866,6 +730,18 @@ fn icon(
 
 fn transparent(color: Color) -> Color {
     Color { A: 0, ..color }
+}
+
+fn settings_pill(state: &SettingsState, status: Status) -> (Status, String) {
+    let count = state.phones.iter().filter(|p| p.online).count();
+    if state.phones.len() > 1 && count > 0 {
+        (
+            Status::Connected,
+            tr!(state.language(), "已连接 {count} 台", count = count).into_owned(),
+        )
+    } else {
+        (status, pill_label(state.language(), status).into_owned())
+    }
 }
 
 fn pill_label(language: Language, status: Status) -> std::borrow::Cow<'static, str> {

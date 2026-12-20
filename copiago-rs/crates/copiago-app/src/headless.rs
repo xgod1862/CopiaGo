@@ -237,7 +237,10 @@ impl Host<'_> {
                 self.pending_offer.clear();
                 self.downloads.clear();
             }
-            DeviceEvent::PushResult(_, Ok(())) => self.log.event("push_complete", format_args!("")),
+            DeviceEvent::PushResult(_, Ok(())) => {
+                copiago_core::diagnostic::health::synced();
+                self.log.event("push_complete", format_args!(""));
+            }
             DeviceEvent::PushResult(_, Err(error)) => {
                 if error == PasteboardError::PushBusy {
                     self.sync.allow_resend();
@@ -429,6 +432,7 @@ impl Host<'_> {
                 };
                 match result {
                     Ok(()) => {
+                        copiago_core::diagnostic::health::synced();
                         self.sync.mark_written(self.clipboard.sequence_number());
                         self.log.event(
                             "pull_complete",

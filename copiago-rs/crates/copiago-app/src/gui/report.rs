@@ -65,6 +65,7 @@ impl Host<'_> {
         let mut text = String::new();
         let _ = writeln!(text, "CopiaGo 诊断信息");
         let _ = writeln!(text, "version={VERSION} {}", driver::system_summary());
+        let _ = writeln!(text, "{}", diagnostic::health::snapshot());
         write_connection(&mut text, connection, self.connection.vpn_adapter_active);
         // `iphone=` appears only once a phone connected in this run. A phone paired in
         // this run that never connected (issue #21) otherwise leaves no model or iOS.

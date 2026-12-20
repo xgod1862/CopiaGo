@@ -16,6 +16,8 @@ use std::{
 
 use windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA;
 
+pub mod health;
+
 /// Current log file name inside the data folder.
 pub const LOG_FILE: &str = "diagnostic.log";
 /// The previous log after rotation. Kept so a report still covers the last session.

@@ -540,6 +540,7 @@ impl Host<'_> {
                         started.elapsed().as_millis()
                     ));
                 } else {
+                    diagnostic::health::synced();
                     diagnostic::event(format_args!(
                         "event=push_complete id={id} duration_ms={} kind={} manual={}",
                         started.elapsed().as_millis(),
@@ -783,6 +784,7 @@ impl Host<'_> {
             || Message::new(""),
             |thumbnail| self.record_clip(Source::Phone, clip, thumbnail),
         );
+        diagnostic::health::synced();
         diagnostic::event(format_args!(
             "event=pull_complete kind={} bytes={bytes} while_disconnected={stale}",
             kind.as_str()
@@ -840,6 +842,7 @@ impl Host<'_> {
         let kind = clip_kind(clip);
         match result {
             Ok(()) => {
+                diagnostic::health::synced();
                 self.set_status(
                     message!(
                         "已使用 iPhone 上的{kind} · 可直接粘贴",

@@ -255,6 +255,9 @@ pub(super) fn clip_kind(clip: &Clip) -> SyncKind {
 }
 
 #[cfg(test)]
+mod broadcast;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -79,6 +79,72 @@ fn disabling_recording_preserves_history_and_explicit_deletes_are_scoped() {
 }
 
 #[test]
+fn multi_device_history_can_filter_by_phone_without_rewriting_old_payloads() -> io::Result<()> {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    assert!(add_text(&history, Source::Phone, "legacy"));
+    assert!(add_text(&history, Source::Pc, "desktop"));
+    let legacy_id = history.entries(Source::Phone)?[0].id;
+    let db = history.connect(true)?;
+    // Experiment only: migrate the test database, not the production schema.
+    db.transaction(|db| {
+        db.execute(c"ALTER TABLE items ADD COLUMN device_key TEXT", &[])?;
+        db.execute(
+            c"CREATE INDEX items_by_device ON items(source, device_key, id)",
+            &[],
+        )
+    })?;
+
+    // Simulate two local copies of identical text on distinct phones. Each
+    // needs its own history row even if the clipboard payload is the same.
+    let insert = |device: &str, kind: &str, content: &[u8]| {
+        let sealed = protect_history(content)?;
+        db.execute(
+            c"INSERT INTO items (created, kind, preview, payload, source, device_key)
+              VALUES ('2026-12-20T12:00', ?, ?, ?, 'phone', ?)",
+            &[
+                Param::Text(kind),
+                Param::Blob(&sealed),
+                Param::Blob(&sealed),
+                Param::Text(device),
+            ],
+        )
+    };
+    insert("A", "text", b"same")?;
+    insert("B", "text", b"same")?;
+    insert("A", "image", b"image fixture")?;
+    let ids = |device: &str, kind: &str| -> io::Result<Vec<i64>> {
+        let mut query = db.prepare(
+            c"SELECT id FROM items WHERE source='phone' AND device_key=? AND kind=? ORDER BY id DESC",
+            &[Param::Text(device), Param::Text(kind)],
+        )?;
+        let mut result = Vec::new();
+        while let Some(mut row) = query.next()? {
+            result.push(row.integer(0)?);
+        }
+        Ok(result)
+    };
+    let a = ids("A", "text")?;
+    let b = ids("B", "text")?;
+    assert_eq!((a.len(), b.len()), (1, 1));
+    assert_ne!(a, b);
+    assert_eq!(ids("A", "image")?.len(), 1);
+    assert!(ids("B", "image")?.is_empty());
+    assert_eq!(history.entries(Source::Phone)?.len(), 4);
+    assert!(history.get(legacy_id)? == Some(StoredClip::Text("legacy".into())));
+
+    db.execute(
+        c"DELETE FROM items WHERE source='phone' AND device_key=?",
+        &[Param::Text("A")],
+    )?;
+    assert_eq!(history.entries(Source::Phone)?.len(), 2);
+    assert!(history.get(legacy_id)?.is_some());
+    assert!(history.get(b[0])? == Some(StoredClip::Text("same".into())));
+    assert_eq!(history.entries(Source::Pc)?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn concurrent_writes_migrate_the_legacy_schema_once_and_deduplicate() {
     let dir = TestDir::new();
     let history = history(&dir);

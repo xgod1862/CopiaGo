@@ -7,6 +7,10 @@ use copiago_core::{
 };
 use idevice::remote_pairing::{RemotePairingLockdownService, errors::RemotePairingError};
 use idevice::usbmuxd::errors::UsbmuxdError;
+use tokio::{
+    sync::Notify,
+    time::{Duration, sleep, timeout},
+};
 use tracing::{Dispatch, instrument::WithSubscriber};
 
 use super::{
@@ -86,13 +90,14 @@ impl From<IdeviceError> for PairingError {
 
 pub(crate) async fn pair_over_usb(
     addr: &UsbmuxdAddr,
+    arrival: &Notify,
     data_dir: &Path,
     allow_developer_setup: bool,
     prompt: impl Fn(Message) -> ControlFlow<()>,
 ) -> Result<DeviceInfo, PairingError> {
     // idevice diagnostics include the underlying pairing payloads.
     async {
-        let provider = single_usb_provider(addr).await.map_err(PairingError::Usb)?;
+        let provider = pairing_provider(addr, arrival, &prompt).await?;
         let result = pair(&provider, data_dir, prompt).await;
         if allow_developer_setup
             && matches!(
@@ -107,6 +112,43 @@ pub(crate) async fn pair_over_usb(
     }
     .with_subscriber(Dispatch::none())
     .await
+}
+
+/// After installing Apple support its port can be ready before the USB
+/// interfaces bind. Only wait during an explicit pairing, never on Wi-Fi
+/// fallback or on an ambiguous device list.
+pub(super) async fn pairing_provider(
+    addr: &UsbmuxdAddr,
+    arrival: &Notify,
+    prompt: &impl Fn(Message) -> ControlFlow<()>,
+) -> Result<UsbmuxdProvider, PairingError> {
+    match single_usb_provider(addr).await {
+        Err(UsbProbeError::NoUsbDevice) => {}
+        other => return other.map_err(PairingError::Usb),
+    }
+    if prompt(message!(
+        "正在等待 Apple 服务识别 iPhone。请解锁手机，重新插拔数据线，识别后会自动继续。"
+    ))
+    .is_break()
+    {
+        return Err(PairingError::Stopped);
+    }
+    timeout(Duration::from_secs(10), async {
+        loop {
+            // Unlocking doesn't always trigger an attach event.
+            tokio::select! {
+                () = arrival.notified() => {}
+                () = sleep(Duration::from_secs(1)) => {}
+            }
+            match single_usb_provider(addr).await {
+                Err(UsbProbeError::NoUsbDevice) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(UsbProbeError::NoUsbDevice))
+    .map_err(PairingError::Usb)
 }
 
 async fn pair(

@@ -21,7 +21,7 @@ use idevice::{
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice, UsbmuxdListenEvent},
 };
 use tokio::{
-    sync::mpsc,
+    sync::{Notify, mpsc},
     time::{sleep, timeout},
 };
 use tracing::{Dispatch, instrument::WithSubscriber};
@@ -360,11 +360,15 @@ fn sanitize(detail: &str) -> String {
     output.chars().take(160).collect()
 }
 
-/// UsbMux attach eligibility is read at fallback time. A detach can also end
-/// the corresponding active USB session before its next pasteboard poll.
-pub(crate) async fn listen_usb_detach(addr: &UsbmuxdAddr, detached: mpsc::Sender<u32>) {
+/// Attach only wakes a pending first pairing. Always re-list before choosing a
+/// phone: a restarted service replays attaches and can reuse device IDs.
+pub(crate) async fn listen_usb_events(
+    addr: &UsbmuxdAddr,
+    arrival: &Notify,
+    detached: mpsc::Sender<u32>,
+) {
     loop {
-        let _ = listen_once(addr, &detached)
+        let _ = listen_once(addr, arrival, &detached)
             .with_subscriber(Dispatch::none())
             .await;
         sleep(LISTEN_RETRY).await;
@@ -373,6 +377,7 @@ pub(crate) async fn listen_usb_detach(addr: &UsbmuxdAddr, detached: mpsc::Sender
 
 async fn listen_once(
     addr: &UsbmuxdAddr,
+    arrival: &Notify,
     detached: &mpsc::Sender<u32>,
 ) -> Result<(), UsbProbeError> {
     let mut mux = timeout(PROBE_TIMEOUT, addr.connect(0))
@@ -384,10 +389,12 @@ async fn listen_once(
         .map_err(|_| UsbProbeError::Timeout)?
         .map_err(|_| UsbProbeError::Usbmuxd)?;
     while let Some(event) = stream.next().await {
-        if let UsbmuxdListenEvent::Disconnected(id) = event.map_err(|_| UsbProbeError::Usbmuxd)?
-            && detached.send(id).await.is_err()
-        {
-            break;
+        match event.map_err(|_| UsbProbeError::Usbmuxd)? {
+            UsbmuxdListenEvent::Connected(device) if device.connection_type == Connection::Usb => {
+                arrival.notify_one()
+            }
+            UsbmuxdListenEvent::Disconnected(id) if detached.send(id).await.is_err() => break,
+            _ => {}
         }
     }
     Ok(())

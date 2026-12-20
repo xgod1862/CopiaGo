@@ -26,7 +26,7 @@ use crate::{
     ConnState, DeviceCommand, DeviceEvent, FileTransferError, PasteboardError, UsbProbeError,
     WifiProbeError,
     pasteboard::PasteboardState,
-    usb::{PairingError, listen_usb_detach},
+    usb::{PairingError, listen_usb_events},
     wifi::PairedDevice,
 };
 
@@ -134,6 +134,7 @@ pub async fn run_device(
 ) {
     let addr = UsbmuxdAddr::default();
     let backend = native::NativeDevice {
+        usb_arrival: tokio::sync::Notify::new(),
         data_dir,
         addr: &addr,
         options,
@@ -149,7 +150,7 @@ pub async fn run_device(
     };
     tokio::select! {
         () = run(&backend, &mut inputs, &emit) => {}
-        () = listen_usb_detach(&addr, detached) => {}
+        () = listen_usb_events(&addr, &backend.usb_arrival, detached) => {}
     }
 }
 

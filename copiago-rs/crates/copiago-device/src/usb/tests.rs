@@ -26,20 +26,23 @@ fn run(test: impl Future<Output = ()>) {
         });
 }
 
-async fn mock_mux(
-    respond: impl FnOnce(UsbmuxdServerRequest) -> Vec<UsbmuxdServerResponse> + Send + 'static,
-) -> (UsbmuxdAddr, JoinHandle<()>) {
+async fn mock_device_lists(lists: Vec<Vec<Value>>) -> (UsbmuxdAddr, JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = UsbmuxdAddr::TcpSocket(listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let size = socket.read_u32_le().await.unwrap();
-        assert!((16..4096).contains(&size));
-        let mut packet = vec![0; size as usize];
-        packet[..4].copy_from_slice(&size.to_le_bytes());
-        socket.read_exact(&mut packet[4..]).await.unwrap();
-        let request = RawPacket::try_from(packet.as_slice()).unwrap();
-        for response in respond(UsbmuxdServerRequest::decode(&request).unwrap()) {
+        for list in lists {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let size = socket.read_u32_le().await.unwrap();
+            assert!((16..4096).contains(&size));
+            let mut packet = vec![0; size as usize];
+            packet[..4].copy_from_slice(&size.to_le_bytes());
+            socket.read_exact(&mut packet[4..]).await.unwrap();
+            let request = RawPacket::try_from(packet.as_slice()).unwrap();
+            assert!(matches!(
+                UsbmuxdServerRequest::decode(&request).unwrap(),
+                UsbmuxdServerRequest::ListDevices
+            ));
+            let response = UsbmuxdServerResponse::DeviceList(list);
             socket
                 .write_all(&Vec::from(response.into_packet(request.tag)))
                 .await
@@ -65,30 +68,70 @@ fn mux_device_for(device_id: u32, transport: &str, serial: &str) -> Value {
     ]))
 }
 
-async fn mock_device_list(devices: Vec<Value>) -> (UsbmuxdAddr, JoinHandle<()>) {
-    mock_mux(|request| {
-        assert!(matches!(request, UsbmuxdServerRequest::ListDevices));
-        vec![UsbmuxdServerResponse::DeviceList(devices)]
-    })
-    .await
+#[test]
+fn initial_pairing_allows_time_for_the_new_service_to_enumerate() {
+    run(async {
+        let (addr, task) = mock_device_lists(vec![
+            vec![],
+            vec![mux_device(2, "USB"), mux_device(3, "USB")],
+        ])
+        .await;
+        let local = LocalFixture::new();
+        let result = pair_over_usb(&addr, &Notify::new(), &local.root, true, |_| {
+            ControlFlow::Continue(())
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err(PairingError::Usb(UsbProbeError::MultipleUsbDevices(2)))
+        );
+        task.await.unwrap();
+    });
 }
 
 #[test]
-fn pairing_stops_before_prompt_or_writes_when_usb_selection_is_ambiguous() {
+fn an_arrival_rechecks_the_full_list_before_trust() {
     run(async {
-        let cases = [
-            (vec![mux_device(4, "Network")], UsbProbeError::NoUsbDevice),
-            (
-                vec![mux_device(4, "USB"), mux_device(5, "USB")],
-                UsbProbeError::MultipleUsbDevices(2),
-            ),
-        ];
+        let (addr, task) = mock_device_lists(vec![
+            vec![mux_device(1, "Network")],
+            vec![mux_device(2, "USB")],
+        ])
+        .await;
+        let arrival = Notify::new();
+        let prompt = |_| {
+            arrival.notify_one();
+            ControlFlow::Continue(())
+        };
+        let ready = pairing::pairing_provider(&addr, &arrival, &prompt);
+        let provider = timeout(Duration::from_millis(800), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(provider.udid, UDID);
+        task.await.unwrap();
+    });
+}
+
+#[test]
+fn pairing_stops_before_trust_or_writes_when_usb_selection_is_ambiguous() {
+    run(async {
         let local = LocalFixture::new();
-        for (devices, expected) in cases {
-            let (addr, task) = mock_device_list(devices).await;
-            let result =
-                pair_over_usb(&addr, &local.root, true, |_| panic!("prompted for trust")).await;
-            assert_eq!(result, Err(PairingError::Usb(expected)));
+        for devices in [
+            vec![mux_device(4, "Network")],
+            vec![mux_device(4, "USB"), mux_device(5, "USB")],
+        ] {
+            let multiple = devices.len() > 1;
+            let (addr, task) = mock_device_lists(vec![devices]).await;
+            let result = pair_over_usb(&addr, &Notify::new(), &local.root, true, |_| {
+                ControlFlow::Break(())
+            })
+            .await;
+            let expected = if multiple {
+                PairingError::Usb(UsbProbeError::MultipleUsbDevices(2))
+            } else {
+                PairingError::Stopped
+            };
+            assert_eq!(result, Err(expected));
             assert!(
                 fs::read_dir(local.root.join(DEVICE_DATA_DIR))
                     .unwrap()

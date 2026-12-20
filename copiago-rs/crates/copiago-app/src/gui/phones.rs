@@ -266,6 +266,7 @@ impl Host<'_> {
         for key in stopped {
             self.with_phone(key, |host| {
                 host.file_disconnected();
+                host.interrupt_broadcasts();
                 host.phone.pushes.interrupt("worker_exit");
                 host.phone.offer.clear();
                 let mut connection = host.phone.settings.connection().clone();

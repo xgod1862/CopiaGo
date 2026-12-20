@@ -357,9 +357,9 @@ fn file_hint_actions_follow_the_sent_row_not_the_selection() {
     for mark in [SendMark::Sent, SendMark::Saved, SendMark::Sending] {
         page.mark_send(id, mark);
         page.show_file_hint(id, FileHint::Paste);
-        assert!(page.sent.is_some());
+        assert_eq!(page.send_mark_for(id), Some(mark));
         page.clear_send_target();
-        assert!(page.sent.is_none());
+        assert_eq!(page.send_mark_for(id), None);
         assert_eq!(page.current_file_hint(), None);
         assert_eq!(page.activate(retry, now), None);
     }
@@ -734,4 +734,27 @@ fn multi_device_files_keep_independent_retries_and_retire_only_one_target() {
     page.retire_phone(101);
     assert!(!page.can_activate(HistoryAction::RetryFile(11)));
     assert!(page.can_activate(HistoryAction::RetryFile(12)));
+}
+
+#[test]
+fn finishing_one_send_does_not_enable_another_busy_row() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_entries(HistoryList::default(), history(&[21, 20], true));
+    let a = HistoryRowId {
+        source: Source::Pc,
+        id: 21,
+    };
+    let b = HistoryRowId { id: 20, ..a };
+    page.sending(a);
+    page.sending(b);
+    page.sent(b);
+    assert_eq!(page.send_mark_for(a), Some(SendMark::Sending));
+    let send = HistoryTarget::Action(HistoryAction::Send(a));
+    assert_eq!(page.activate(send, Instant::now()), None);
+    page.send_failed(a);
+    assert_eq!(page.send_mark_for(b), Some(SendMark::Sent));
+    assert_eq!(
+        page.activate(send, Instant::now()),
+        Some(HistoryAction::Send(a))
+    );
 }

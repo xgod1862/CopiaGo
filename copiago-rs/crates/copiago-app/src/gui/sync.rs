@@ -20,6 +20,9 @@ use crate::clipboard::{PhoneClip, PushQueueError, clip_kind, superseded};
 
 use super::{Host, images::Operation};
 
+mod broadcast;
+pub(super) use broadcast::Broadcasts;
+
 enum ImageTarget {
     Phone { observed_at: Instant },
     Latest,
@@ -372,14 +375,22 @@ impl Host<'_> {
         source: Option<i64>,
         targets: Vec<i64>,
     ) {
+        let manual = row.map(|row| {
+            self.history_page.sending(row);
+            self.broadcasts.begin(row, kind, &targets)
+        });
         crate::clipboard::fan_out(clip, targets, source, |key, copy| {
+            let mut online = false;
             self.with_phone(key, |host| {
-                if !host.phone.online() {
-                    return;
+                if host.phone.online() {
+                    online = true;
+                    let id = manual.unwrap_or_else(|| host.phone.pushes.allocate());
+                    host.enqueue(id, copy, kind, row);
                 }
-                let id = host.phone.pushes.allocate();
-                host.enqueue(id, copy, kind, row);
             });
+            if !online && let Some(id) = manual {
+                self.recipient_result(id, key, Some(message!("iPhone 未连接，无法发送")));
+            }
         });
     }
 
@@ -417,9 +428,6 @@ impl Host<'_> {
                     kind.as_str(),
                     manual
                 ));
-                if let Some(row) = row {
-                    self.history_page.sending(row);
-                }
                 // Text arrives at once; announce only what the user may wait for.
                 if kind != SyncKind::File && (row.is_some() || kind != SyncKind::Text) {
                     let notice = message!("正在发送{kind}到 iPhone…", kind = kind_name(kind));
@@ -449,10 +457,8 @@ impl Host<'_> {
                     };
                     if delivery.is_some() {
                         self.fail_file(id, notice, Some(crate::file_task::Retry::Same));
-                    } else if let Some(row) = row {
-                        self.history_page.send_failed(row);
-                        self.preview_send_feedback(Some(row), &notice);
-                        self.report_send(notice);
+                    } else if row.is_some() {
+                        self.recipient_result(id, self.phone.key, Some(notice));
                     }
                 }
             }
@@ -460,6 +466,9 @@ impl Host<'_> {
     }
 
     pub(super) fn send_from_history(&mut self, row: HistoryRowId) {
+        if self.broadcasts.busy(row) {
+            return;
+        }
         self.images.cancel(Operation::SendHistory);
         if !self.any_online() {
             diagnostic::event(format_args!(
@@ -592,14 +601,11 @@ impl Host<'_> {
                     return;
                 }
                 self.invalidate_paste();
-                let notice = message!("已发送{kind}到 iPhone", kind = kind_name(kind));
-                self.preview_send_feedback(row, &notice);
-                if let Some(id) = row {
-                    self.history_page.sent(id);
-                    if !self.popup.visible() {
-                        self.notify(&notice, false, NotificationKind::Standard);
-                    }
+                if row.is_some() {
+                    self.recipient_result(id, self.phone.key, None);
+                    return;
                 }
+                let notice = message!("已发送{kind}到 iPhone", kind = kind_name(kind));
                 self.set_status(notice, StatusTone::Success);
             }
             Err(error) => {
@@ -635,11 +641,11 @@ impl Host<'_> {
                     }
                     return;
                 }
-                if let Some(id) = row {
-                    self.history_page.send_failed(id);
-                }
                 let notice = push_error(error, kind);
-                self.preview_send_feedback(row, &notice);
+                if row.is_some() {
+                    self.recipient_result(id, self.phone.key, Some(notice));
+                    return;
+                }
                 self.notify(&notice, true, NotificationKind::Standard);
                 self.set_status(notice, StatusTone::Warning);
             }

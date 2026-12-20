@@ -508,6 +508,7 @@ impl Host<'_> {
         }
         self.phone.settings.complete_forget(success);
         diagnostic::event(format_args!("event=forget success={success}"));
+        self.interrupt_broadcasts();
         super::sync::retire_forgotten_session(
             &mut self.phone.outgoing,
             &mut self.phone.offer,

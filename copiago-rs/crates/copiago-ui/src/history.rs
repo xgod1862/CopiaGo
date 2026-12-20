@@ -396,7 +396,7 @@ pub struct HistoryPage {
     revision: u64,
     clear_until: Option<Instant>,
     copied: Option<(HistoryRowId, u64)>,
-    sent: Option<(HistoryRowId, u64, SendMark)>,
+    sent: Vec<(HistoryRowId, u64, SendMark)>,
     status: HistoryStatus,
     /// When the phone dropped, for the banner's grace period and minute count.
     disconnected_at: Option<Instant>,
@@ -432,7 +432,7 @@ impl HistoryPage {
             revision: 0,
             clear_until: None,
             copied: None,
-            sent: None,
+            sent: Vec::new(),
             status: HistoryStatus::default(),
             disconnected_at: None,
             initial_wait: None,
@@ -857,10 +857,12 @@ impl HistoryPage {
             self.record(id)
                 .is_some_and(|item| item.revision == revision)
         });
-        self.sent = self.sent.filter(|&(id, revision, _)| {
+        let mut sent = std::mem::take(&mut self.sent);
+        sent.retain(|&(id, revision, _)| {
             self.record(id)
                 .is_some_and(|item| item.revision == revision)
         });
+        self.sent = sent;
     }
 
     pub fn filter(&self) -> Filter {
@@ -949,7 +951,7 @@ impl HistoryPage {
         if self.copied.is_some_and(|(copied, _)| copied == id) {
             hash ^= 2;
         }
-        if let Some((_, _, mark)) = self.sent.filter(|(sent, _, _)| *sent == id) {
+        if let Some(mark) = self.send_mark_for(id) {
             hash ^= 4 + mark as u64 * 8;
         }
         if let Some((_, _, hint)) = self.file_hint.filter(|(row, _, _)| *row == id) {
@@ -1182,30 +1184,34 @@ impl HistoryPage {
     /// Ends a send whose result will never arrive, such as one interrupted by
     /// forgetting the phone, so its row can be sent again.
     pub fn cancel_sending(&mut self) {
-        self.sent = self.sent.filter(|&(_, _, mark)| mark != SendMark::Sending);
+        self.sent.retain(|&(_, _, mark)| mark != SendMark::Sending);
     }
 
     /// Completed marks and paste instructions describe only the previous phone.
     pub fn clear_send_target(&mut self) {
-        self.sent = None;
+        self.sent.clear();
         self.file_hint = None;
     }
 
     /// A cancelled file must not clear a concurrent text or image send mark.
     pub fn cancel_send(&mut self, row: HistoryRowId) {
-        if matches!(self.sent, Some((id, _, SendMark::Sending)) if id == row) {
-            self.sent = None;
-        }
+        self.sent
+            .retain(|&(id, _, mark)| id != row || mark != SendMark::Sending);
     }
 
     /// Bind the outcome to this row revision only.
     pub fn mark_send(&mut self, id: HistoryRowId, mark: SendMark) {
-        self.sent = self.record(id).map(|item| (id, item.revision, mark));
+        self.sent.retain(|&(row, _, _)| row != id);
+        if let Some(item) = self.record(id) {
+            self.sent.push((id, item.revision, mark));
+        }
     }
 
     pub(crate) fn send_mark(&self, id: HistoryRowId, revision: u64) -> Option<SendMark> {
         self.sent
-            .filter(|&(sent, sent_revision, _)| sent == id && sent_revision == revision)
+            .iter()
+            .copied()
+            .find(|&(sent, sent_revision, _)| sent == id && sent_revision == revision)
             .map(|(_, _, mark)| mark)
     }
 
@@ -1342,9 +1348,8 @@ impl HistoryPage {
         if matches!(self.file_hint, Some((id, _, FileHint::Paste | FileHint::Unzip)) if id == row) {
             self.clear_file_hint();
         }
-        if matches!(self.sent, Some((id, _, SendMark::Sent)) if id == row) {
-            self.sent = None;
-        }
+        self.sent
+            .retain(|&(id, _, mark)| id != row || mark != SendMark::Sent);
     }
 
     pub fn clear_file_hint(&mut self) {
@@ -1374,7 +1379,7 @@ impl HistoryPage {
             HistoryAction::Send(id) => {
                 self.can_send(id)
                     && self.visible(id)
-                    && !matches!(self.sent, Some((sent, _, SendMark::Sending)) if sent == id)
+                    && self.send_mark_for(id) != Some(SendMark::Sending)
             }
             HistoryAction::Enable(source) => !self.list(source).enabled,
             HistoryAction::RespondToOffer { id, .. } => self

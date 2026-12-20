@@ -347,6 +347,7 @@ impl Host<'_> {
             self.phone.outgoing.allow_resend();
             self.file_disconnected();
             if matches!(previous, ConnectionPhase::Connected { .. }) {
+                self.interrupt_broadcasts();
                 self.images.cancel_phone(self.phone.key);
                 if !self.peers.values().any(super::phones::Phone::online) {
                     self.images.cancel_session(self.phone.key);

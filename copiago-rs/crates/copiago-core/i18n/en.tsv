@@ -109,6 +109,8 @@ iPhone 未连接，无法发送	Connect your iPhone before sending items.
 无法读取这条历史	Could not read this history item.
 发送到 iPhone 失败	Could not send to iPhone.
 已发送{kind}到 iPhone	Sent {kind} to iPhone.
+已发送{kind}到 {sent} 台 iPhone	Sent {kind} to {sent} iPhones.
+已发送到 {sent} 台 iPhone，{failed} 台发送失败	Sent to {sent} iPhone(s). Failed on {failed}.
 无法更改开机启动	Could not change the startup setting.
 同步进程已停止，请重新打开应用	Sync has stopped. Reopen CopiaGo.
 大小未知	Unknown size

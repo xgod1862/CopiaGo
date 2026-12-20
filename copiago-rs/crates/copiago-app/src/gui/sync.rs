@@ -271,6 +271,7 @@ impl Host<'_> {
         }
         self.images.cancel(Operation::ReadWindows);
         let targets = self.online_keys();
+        let observed_at = now;
         if let Some(reader) = self.clipboard.image_reader() {
             let revision = self.images.history_revision(Source::Pc);
             self.images.submit(
@@ -289,13 +290,27 @@ impl Host<'_> {
                 move |host, (read, thumbnail), now| {
                     if !superseded(sequence, host.clipboard.sequence_number()) {
                         let record = record && host.images.history_revision(Source::Pc) == revision;
-                        host.finish_windows_copy(read, record, thumbnail, now, targets);
+                        host.finish_windows_copy(
+                            read,
+                            record,
+                            thumbnail,
+                            now,
+                            targets,
+                            observed_at,
+                        );
                     }
                 },
             );
             return;
         }
-        self.finish_windows_copy(self.clipboard.read(), record, Ok(Vec::new()), now, targets);
+        self.finish_windows_copy(
+            self.clipboard.read(),
+            record,
+            Ok(Vec::new()),
+            now,
+            targets,
+            observed_at,
+        );
     }
 
     fn finish_windows_copy(
@@ -305,6 +320,7 @@ impl Host<'_> {
         thumbnail: Thumbnail,
         now: Instant,
         targets: Vec<i64>,
+        observed_at: Instant,
     ) {
         let read = match read {
             Ok(read) => read,
@@ -337,7 +353,7 @@ impl Host<'_> {
         };
         // A password manager asked that its copies not be kept; send them only.
         if action.record {
-            self.record_clip(Source::Pc, &action.clip, thumbnail);
+            self.record_clip(Source::Pc, &action.clip, thumbnail, observed_at);
             if self.popup.visible() {
                 self.refresh_entries();
                 self.redraw(now);
@@ -691,13 +707,14 @@ impl Host<'_> {
                         },
                         move |host, (clip, thumbnail), _| {
                             host.with_phone(key, |owner| {
-                                let note = owner.record_clip(Source::Phone, &clip, thumbnail);
+                                let note =
+                                    owner.record_clip(Source::Phone, &clip, thumbnail, observed_at);
                                 owner.finish_hold(kind, stale, note, trace);
                             });
                         },
                     );
                 } else {
-                    let note = self.record_clip(Source::Phone, held, Ok(Vec::new()));
+                    let note = self.record_clip(Source::Phone, held, Ok(Vec::new()), observed_at);
                     self.finish_hold(kind, stale, note, trace);
                 }
             }
@@ -707,7 +724,7 @@ impl Host<'_> {
             }
             PhoneClip::Write(clip, _) => {
                 let result = self.write_clip(&clip);
-                self.finish_pull(&clip, stale, result, Some(Ok(Vec::new())), trace);
+                self.finish_pull(&clip, observed_at, result, Some(Ok(Vec::new())), trace);
             }
         }
     }
@@ -813,11 +830,11 @@ impl Host<'_> {
                         ));
                         // An independent phone may already have won the system
                         // clipboard. Keep this source in the merged history.
-                        if matches!(target, ImageTarget::Phone { .. })
+                        if let ImageTarget::Phone { observed_at } = target
                             && let Some(thumbnail) = thumbnail {
                             host.with_phone(key, |owner| {
                                 if owner.phone.history_epoch == epoch {
-                                    owner.record_clip(Source::Phone, &clip, thumbnail);
+                                    owner.record_clip(Source::Phone, &clip, thumbnail, observed_at);
                                     if owner.popup.visible() { owner.refresh_entries(); }
                                 }
                             });
@@ -835,10 +852,10 @@ impl Host<'_> {
                     ImageTarget::Phone { .. } | ImageTarget::Latest => {
                         host.with_phone(key, |owner| {
                             let thumbnail = thumbnail.filter(|_| owner.phone.history_epoch == epoch);
-                            if matches!(target, ImageTarget::Latest) {
-                                owner.finish_latest(&clip, result, thumbnail);
+                            if let ImageTarget::Phone { observed_at } = target {
+                                owner.finish_pull(&clip, observed_at, result, thumbnail, trace);
                             } else {
-                                owner.finish_pull(&clip, false, result, thumbnail, trace);
+                                owner.finish_latest(&clip, result, thumbnail);
                             }
                         });
                     }
@@ -891,7 +908,7 @@ impl Host<'_> {
     fn finish_pull(
         &mut self,
         clip: &Clip,
-        stale: bool,
+        observed_at: Instant,
         result: Result<(), ClipboardError>,
         thumbnail: Option<Thumbnail>,
         trace: ImageTrace,
@@ -904,7 +921,7 @@ impl Host<'_> {
                 kind.as_str(),
                 error.diagnostic_fields()
             ));
-            let saved_to_history = self.save_failed_copy(clip, &error, thumbnail);
+            let saved_to_history = self.save_failed_copy(clip, &error, thumbnail, observed_at);
             if saved_to_history && self.popup.visible() {
                 self.refresh_entries();
             }
@@ -915,11 +932,11 @@ impl Host<'_> {
         }
         let note = thumbnail.map_or_else(
             || Message::new(""),
-            |thumbnail| self.record_clip(Source::Phone, clip, thumbnail),
+            |thumbnail| self.record_clip(Source::Phone, clip, thumbnail, observed_at),
         );
         diagnostic::health::synced();
         diagnostic::event(format_args!(
-            "event=pull_complete kind={} bytes={bytes} while_disconnected={stale}{trace}",
+            "event=pull_complete kind={} bytes={bytes} while_disconnected=false{trace}",
             kind.as_str()
         ));
         let notice = message!(
@@ -960,6 +977,7 @@ impl Host<'_> {
         clip: &Clip,
         error: &ClipboardError,
         thumbnail: Option<Thumbnail>,
+        observed_at: Instant,
     ) -> bool {
         matches!(error, ClipboardError::Win32(_))
             && self.phone.settings.settings().history
@@ -967,6 +985,7 @@ impl Host<'_> {
                 matches!(
                     self.history
                         .for_phone(self.phone.key)
+                        .observed_at(observed_at)
                         .add(Source::Phone, clip, |_, _, _| thumbnail),
                     Ok(true)
                 )
@@ -992,7 +1011,8 @@ impl Host<'_> {
                 );
             }
             Err(error) => {
-                let saved_to_history = self.save_failed_copy(clip, &error, thumbnail);
+                let saved_to_history =
+                    self.save_failed_copy(clip, &error, thumbnail, Instant::now());
                 self.set_status(
                     clipboard_error(error, saved_to_history),
                     StatusTone::Warning,
@@ -1040,7 +1060,13 @@ impl Host<'_> {
         Ok(HistoryCopy::Published)
     }
 
-    fn record_clip(&self, source: Source, clip: &Clip, thumbnail: Thumbnail) -> Message {
+    fn record_clip(
+        &self,
+        source: Source,
+        clip: &Clip,
+        thumbnail: Thumbnail,
+        observed_at: Instant,
+    ) -> Message {
         let settings = self.phone.settings.settings();
         let record = match source {
             Source::Phone => settings.history,
@@ -1050,6 +1076,7 @@ impl Host<'_> {
             history_note(
                 self.history
                     .for_phone(self.phone.key)
+                    .observed_at(observed_at)
                     .add(source, clip, |_, _, _| thumbnail),
             )
         } else {

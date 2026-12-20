@@ -893,6 +893,7 @@ impl HistoryPage {
                     source: source.into(),
                     id: record.entry.id,
                     created: &record.entry.created,
+                    observed_ns: record.entry.observed_ns,
                     revision: self.row_revision(HistoryRowId {
                         source,
                         id: record.entry.id,
@@ -1475,6 +1476,7 @@ fn replace(list: &mut List, snapshot: HistoryList, revision: &mut u64) {
                 .find(|old| {
                     old.entry.id == entry.id
                         && old.entry.created == entry.created
+                        && old.entry.observed_ns == entry.observed_ns
                         && old.entry.kind == entry.kind
                         && old.entry.chars == entry.chars
                         && old.entry.size == entry.size

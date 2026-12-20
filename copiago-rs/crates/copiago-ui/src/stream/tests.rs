@@ -13,6 +13,7 @@ fn entry(source: Source, id: i64, created: &'static str) -> EntryRef<'static> {
         source,
         id,
         created,
+        observed_ns: 0,
         revision: 0,
     }
 }
@@ -522,4 +523,19 @@ fn a_clipboard_paste_is_sent_not_saved() {
 fn an_unopened_file_shows_no_size() {
     let queued = card(vec![row("a.pdf", 0, RowState::Queued)], false);
     assert_eq!(zh(queued.detail(&queued.rows[0])), "");
+}
+
+#[test]
+fn mixed_sources_sort_by_observation_before_insert_id() {
+    let stamp = "2026-12-20T12:00";
+    let mut image = entry(Source::Phone, 103, stamp);
+    image.observed_ns = 1;
+    let mut text = entry(Source::Pc, 102, stamp);
+    text.observed_ns = 2;
+    let rows = build(
+        [text, image, entry(Source::Phone, 101, stamp)],
+        &[],
+        Filter::All,
+    );
+    assert_eq!(keys(&rows)[1..], [phone(101), phone(103), pc(102)]);
 }

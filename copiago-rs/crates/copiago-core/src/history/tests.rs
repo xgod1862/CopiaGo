@@ -337,3 +337,34 @@ fn pc_file_references_are_encrypted_deduplicated_and_distinct_from_phone_files()
     Settings::update(root, SettingsChange::FileShortcut(true)).unwrap();
     assert!(Settings::read(root).unwrap().file_shortcut);
 }
+
+#[test]
+fn late_thumbnail_keeps_its_copy_time_and_is_pruned_before_newer_text() {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let now = Instant::now();
+    let earlier = now - std::time::Duration::from_secs(121);
+    let a = history.for_phone(1);
+    let b = history.for_phone(2);
+    assert!(add_text(&b.clone().observed_at(now), Source::Phone, "new"));
+    let image = Clip::Image {
+        bytes: vec![1, 2],
+        uti: String::new(),
+    };
+    a.observed_at(earlier)
+        .add(Source::Phone, &image, |_, _, _| Ok(vec![3]))
+        .unwrap();
+    let rows = history.entries(Source::Phone).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].device_key, rows[1].device_key), (2, 1));
+    assert!(rows[0].id < rows[1].id);
+    assert!(rows[0].observed_ns > rows[1].observed_ns);
+    assert_eq!(rows[1].created, history_time(earlier).0);
+    assert_ne!(rows[0].created, rows[1].created);
+    for i in 1..MAX_ITEMS {
+        add_text(&b, Source::Phone, &i.to_string());
+    }
+    let rows = history.entries(Source::Phone).unwrap();
+    assert_eq!(rows.len(), MAX_ITEMS);
+    assert!(rows.iter().all(|r| r.device_key == 2));
+}

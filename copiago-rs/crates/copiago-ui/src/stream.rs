@@ -77,6 +77,7 @@ pub enum Key {
 pub struct EntryRef<'a> {
     pub source: Source,
     pub id: i64,
+    pub observed_ns: i64,
     /// `created` from the history store, local time to the minute.
     pub created: &'a str,
     pub revision: u64,
@@ -112,31 +113,28 @@ pub struct Item {
 
 /// Builds the visible stream, oldest first, with time labels between gaps.
 ///
-/// Entries are ordered by id. Events are placed by time; an event in the same
+/// Entries are ordered by observation time, then id for ties and legacy rows. Events are placed by time; an event in the same
 /// minute as an entry follows it, since events are recorded as they happen.
-/// Entries whose time cannot be parsed keep their id order and never start a
+/// Entries whose time cannot be parsed keep their relative order and never start a
 /// time label of their own.
 pub fn build<'a>(
     entries: impl IntoIterator<Item = EntryRef<'a>>,
     events: &[EventRef],
     filter: Filter,
 ) -> Vec<Item> {
-    let mut entries: Vec<_> = entries
+    let mut ordered: Vec<_> = entries
         .into_iter()
         .filter(|entry| filter.admits(Some(entry.source)))
-        .map(|entry| Item {
-            key: Key::Entry {
-                source: entry.source,
-                id: entry.id,
-            },
-            revision: entry.revision,
-            side: Some(entry.source),
-            at: parse_created(entry.created),
-        })
         .collect();
-    entries.sort_by_key(|item| match item.key {
-        Key::Entry { id, .. } => id,
-        _ => unreachable!("only entries are collected here"),
+    ordered.sort_by_key(|entry| (entry.observed_ns, entry.id));
+    let entries = ordered.into_iter().map(|entry| Item {
+        key: Key::Entry {
+            source: entry.source,
+            id: entry.id,
+        },
+        revision: entry.revision,
+        side: Some(entry.source),
+        at: parse_created(entry.created),
     });
     let mut events: Vec<_> = events
         .iter()

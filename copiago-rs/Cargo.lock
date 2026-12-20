@@ -228,7 +228,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "copiago-app"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "copiago-core",
  "copiago-device",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "copiago-core"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "chrono",
  "serde_json",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "copiago-ddi"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "copiago-core",
  "copiago-win",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "copiago-device"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "base64 0.22.1",
  "copiago-core",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "copiago-ui"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "chrono",
  "copiago-core",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "copiago-win"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "copiago-core",
  "serde_json",

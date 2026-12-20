@@ -192,7 +192,7 @@ impl ClipboardSync {
 
     /// These changes bypass receive_phone. Never offer a stale held copy or
     /// suppress the next PC copy just because it matched an earlier push.
-    pub(super) fn observe_device_event(&mut self, event: &DeviceEvent) {
+    pub(super) fn observe_device_event(&mut self, event: &DeviceEvent) -> bool {
         if matches!(
             event,
             DeviceEvent::ClipboardCleared
@@ -204,7 +204,9 @@ impl ClipboardSync {
         ) {
             self.allow_resend();
             self.pending_clip = None;
+            return true;
         }
+        false
     }
 
     pub(super) fn receive_phone(&mut self, clip: Clip, stale: bool, sequence: u32) -> PhoneClip {

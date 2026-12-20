@@ -306,6 +306,12 @@ fn post(handle: HWND, message: u32) -> bool {
 pub(super) struct WindowWaker(usize);
 
 impl WindowWaker {
+    pub(super) fn wake(&self) {
+        if self.0 != 0 {
+            post(with_exposed_provenance_mut(self.0), WM_NULL);
+        }
+    }
+
     pub(super) fn device_event(&self) -> bool {
         post(with_exposed_provenance_mut(self.0), WM_APP_DEVICE)
     }

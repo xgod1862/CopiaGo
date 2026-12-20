@@ -78,9 +78,12 @@ impl Host<'_> {
         {
             return;
         }
-        self.clipboard_sync.observe_device_event(&event);
+        if self.clipboard_sync.observe_device_event(&event) {
+            self.images.phone_changed();
+        }
         match event {
             DeviceEvent::FileTargetChanged(epoch) => {
+                self.images.cancel_session();
                 self.offer.clear();
                 self.history_notice = None;
                 self.sender.switch_target(epoch);
@@ -314,6 +317,8 @@ impl Host<'_> {
             self.clipboard_sync.connected(false);
             self.file_disconnected();
             if matches!(previous, ConnectionPhase::Connected { .. }) {
+                self.images.cancel(super::images::Operation::SendHistory);
+                self.images.cancel(super::images::Operation::ReadWindows);
                 self.connection.last_connected = Some(local_minute());
                 self.connection.disconnected_at = Some(now);
                 self.connection.icon_due = Some(now + ICON_GRACE);

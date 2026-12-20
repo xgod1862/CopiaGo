@@ -91,6 +91,7 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 无法打开浏览器	Could not open the browser.
 无法读取历史	Could not read clipboard history.
 无法复制这条历史	Could not copy this history item.
+图片处理失败，请重新复制	Could not process the image. Copy it again.
 无法删除这条历史	Could not delete this history item.
 无法清空历史	Could not clear clipboard history.
 无法保存同步设置	Could not save sync settings.

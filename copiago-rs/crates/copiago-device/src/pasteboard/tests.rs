@@ -343,6 +343,7 @@ fn assert_clip(event: Option<DeviceEvent>, expected: Clip) {
     let Some(DeviceEvent::Clip {
         clip,
         while_disconnected: false,
+        ..
     }) = event
     else {
         panic!("expected a clipboard event");
@@ -367,6 +368,23 @@ async fn unavailable_wrong_format_or_slow_jpeg_falls_back_to_png() {
                 .alternate_listing(heic_listing(128)),
         )
         .await;
+        let Some(DeviceEvent::Clip { image_trace, .. }) = &update.event else {
+            panic!()
+        };
+        let trace = image_trace.to_string();
+        let jpeg = if !delay.is_zero() {
+            "Timeout"
+        } else if data.is_some() {
+            "Invalid"
+        } else {
+            "Failed"
+        };
+        assert!(
+            trace.contains(&format!(
+                "heic=true jpeg={jpeg} png=Selected fallback=selected format=image/png"
+            )),
+            "{trace}"
+        );
         assert_clip(update.event, test_image(PNG, &png));
     }
 }
@@ -746,6 +764,7 @@ async fn notification_loss_keeps_polling_and_resumes_delivery_on_the_same_sessio
                 DeviceEvent::Clip {
                     clip: Clip::Text(text),
                     while_disconnected: false,
+                    ..
                 } => received.push(text),
                 _ => panic!("unexpected event"),
             }

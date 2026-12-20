@@ -28,6 +28,7 @@ mod rsd;
 pub(crate) use rsd::verify_push_round_trip;
 pub(crate) use rsd::{PASTEBOARD_SERVICE, WatchOptions, read_rsd_types, watch_rsd};
 
+pub use content::ImageTrace;
 use content::{PNG_UTI, Snapshot, Update, read_clip};
 pub use file_transfer::FileTransferError;
 

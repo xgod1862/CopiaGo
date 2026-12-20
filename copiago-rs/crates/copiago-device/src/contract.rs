@@ -29,6 +29,7 @@ pub enum DeviceEvent {
     Clip {
         clip: Clip,
         while_disconnected: bool,
+        image_trace: crate::ImageTrace,
     },
     UploadProgress(u64, UploadProgress),
     /// Transport result. A requested save has its own per-upload SaveReceipt.

@@ -11,6 +11,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 
+#[test]
+fn diagnostic_errors_drop_untrusted_text_but_keep_codec_and_os_codes() {
+    let error = ClipboardError::Win32(std::io::Error::other("secret filename"));
+    assert_eq!(error.diagnostic_fields(), "error=win32 os_code=None");
+    let error = ClipboardError::Win32(std::io::Error::from_raw_os_error(5));
+    assert_eq!(error.diagnostic_fields(), "error=win32 os_code=Some(5)");
+    let error = ClipboardError::ImageCodec(0xc00d5212u32 as i32);
+    assert_eq!(
+        error.diagnostic_fields(),
+        "error=codec code=0xc00d5212 missing_codec=true"
+    );
+}
+
 const TEXT: &str = "剪贴板\r\nCopiaGo 📋";
 const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\
     \x00\x02\x00\x00\x00\x02\x08\x06\x00\x00\x00\x72\xb6\x0d\x24\x00\x00\x00\

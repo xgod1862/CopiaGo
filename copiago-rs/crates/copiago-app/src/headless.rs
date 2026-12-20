@@ -20,7 +20,7 @@ use copiago_device::{
     ConnState, DeviceCommand, DeviceEvent, DeviceRunOptions, FileTransferError, HostSignal,
     PasteboardError,
 };
-use copiago_win::clipboard::Clipboard;
+use copiago_win::clipboard::{Clipboard, PreparedImage};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use self::files::{Answer, PendingOffer};
@@ -227,9 +227,10 @@ impl Host<'_> {
             DeviceEvent::Clip {
                 clip,
                 while_disconnected,
+                image_trace,
             } => {
                 self.pending_offer.clear();
-                self.on_phone_clipboard(clip, while_disconnected);
+                self.on_phone_clipboard(clip, while_disconnected, image_trace);
             }
             DeviceEvent::FileWriteStarted(_) => {}
             DeviceEvent::FileTargetChanged(epoch) => {
@@ -403,21 +404,28 @@ impl Host<'_> {
         }
     }
 
-    fn on_phone_clipboard(&mut self, clip: Clip, while_disconnected: bool) {
+    fn on_phone_clipboard(
+        &mut self,
+        clip: Clip,
+        while_disconnected: bool,
+        mut trace: copiago_device::ImageTrace,
+    ) {
         match self
             .sync
             .receive_phone(clip, while_disconnected, self.clipboard.sequence_number())
         {
             PhoneClip::Ignore => {}
             PhoneClip::Filtered(kind) => {
-                self.log
-                    .event("pull_filtered", format_args!("kind={}", kind.as_str()));
+                self.log.event(
+                    "pull_filtered",
+                    format_args!("kind={}{trace}", kind.as_str()),
+                );
             }
             PhoneClip::Hold(kind) => {
                 self.log.event(
                     "pull_held",
                     format_args!(
-                        "kind={} while_disconnected={while_disconnected}",
+                        "kind={} while_disconnected={while_disconnected}{trace}",
                         kind.as_str()
                     ),
                 );
@@ -425,7 +433,17 @@ impl Host<'_> {
             PhoneClip::Write(clip, kind) => {
                 let result = match clip {
                     Clip::Text(text) => self.clipboard.write_text(&text),
-                    Clip::Image { bytes, .. } => self.clipboard.write_image(&bytes),
+                    Clip::Image { bytes, .. } => {
+                        let start = Instant::now();
+                        let staged = PreparedImage::new(&bytes);
+                        trace.prepared(start.elapsed());
+                        staged.and_then(|image| {
+                            let start = Instant::now();
+                            let result = self.clipboard.publish_image(image, 0);
+                            trace.published(start.elapsed());
+                            result.map(|_| ())
+                        })
+                    }
                     Clip::File(_) | Clip::OutboundFile { .. } => {
                         unreachable!("the headless host only writes text and images")
                     }
@@ -437,14 +455,18 @@ impl Host<'_> {
                         self.log.event(
                             "pull_complete",
                             format_args!(
-                                "kind={} while_disconnected={while_disconnected}",
+                                "kind={} while_disconnected={while_disconnected}{trace}",
                                 kind.as_str()
                             ),
                         );
                     }
                     Err(error) => self.log.event(
                         "pull_failed",
-                        format_args!("kind={} reason={error}", kind.as_str()),
+                        format_args!(
+                            "kind={} {}{trace}",
+                            kind.as_str(),
+                            error.diagnostic_fields()
+                        ),
                     ),
                 }
             }

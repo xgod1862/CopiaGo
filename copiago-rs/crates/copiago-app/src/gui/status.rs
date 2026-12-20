@@ -127,7 +127,8 @@ impl Host<'_> {
             DeviceEvent::Clip {
                 clip,
                 while_disconnected,
-            } => self.on_phone_copy(clip, while_disconnected),
+                image_trace,
+            } => self.on_phone_copy(clip, while_disconnected, image_trace),
             DeviceEvent::ClipboardCleared => {
                 self.invalidate_paste();
                 self.clear_waiting_offer();

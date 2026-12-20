@@ -12,8 +12,8 @@ use crate::animation::{Animator, Tween};
 // page arrives over a short distance. A full crossfade of two moving pages looks busy.
 const PAGE_SHIFT_DIPS: f32 = 28.0;
 const PAGE_IN: Tween = Tween::new(320).enter();
-const PAGE_FADE_IN: Tween = Tween::delayed(200, 70);
-const PAGE_OUT: Tween = Tween::new(140).exit();
+const PAGE_OUT: Tween = Tween::new(96);
+const PAGE_FADE_IN: Tween = Tween::delayed(190, PAGE_OUT.duration_ms);
 pub(crate) const INDICATOR_MOTION: Tween = Tween::new(280);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,7 +66,7 @@ pub fn slide_indicator(animator: &Animator, indicator: &impl Interface, x: f32) 
     })
 }
 
-/// Crossfade content that changes in place. The caller publishes the new input model immediately.
+/// Exchange two text layers without showing both sets of glyphs on the same frame.
 pub fn crossfade(
     animator: &Animator,
     parent: &ContainerVisual,
@@ -78,10 +78,6 @@ pub fn crossfade(
         children.InsertAbove(incoming, outgoing)?;
         return children.Remove(outgoing);
     }
-    // The new content fades in over an opaque old copy, then the old copy fades out
-    // beneath it. Fading both at once dims every pixel the two share (at the midpoint
-    // they compose to about 70% opacity), so unchanged titles, tabs and buttons blink.
-    // Drawn this way, shared pixels stay put and only what changed transitions.
     incoming.SetOpacity(0.0)?;
     children.InsertAbove(incoming, outgoing)?;
     animator.opacity(incoming, 1.0, CROSSFADE_IN)?;
@@ -90,6 +86,5 @@ pub fn crossfade(
     })
 }
 
-pub(crate) const CROSSFADE_IN: Tween = Tween::new(180);
-/// Starts once the incoming copy is opaque, so it only shows where the new copy is empty.
-pub(crate) const CROSSFADE_OUT: Tween = Tween::delayed(120, 180);
+pub(crate) const CROSSFADE_OUT: Tween = Tween::new(85);
+pub(crate) const CROSSFADE_IN: Tween = Tween::delayed(145, CROSSFADE_OUT.duration_ms);

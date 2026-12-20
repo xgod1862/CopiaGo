@@ -173,12 +173,12 @@ impl StatusPill {
         next.SetOpacity(if moving { 0.0 } else { 1.0 })?;
         self.visual.Children()?.InsertAtTop(&next)?;
         if moving {
-            animator.opacity(&next, 1.0, Tween::delayed(220, 60))?;
+            animator.opacity(&next, 1.0, crate::page_transition::CROSSFADE_IN)?;
             animator.offset(&next, offset, PILL_TRANSITION.enter())?;
         }
         let old_offset = xy(self.label_offset.X, self.label_offset.Y - 6.0);
         animator.detach_after(&self.visual, &self.label, || {
-            animator.opacity(&self.label, 0.0, Tween::new(140).exit())?;
+            animator.opacity(&self.label, 0.0, crate::page_transition::CROSSFADE_OUT)?;
             animator.offset(&self.label, old_offset, Tween::new(180).exit())
         })?;
         self.label = next;

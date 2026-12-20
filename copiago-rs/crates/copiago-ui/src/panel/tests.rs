@@ -843,3 +843,39 @@ fn multi_device_filter_and_picker_are_independent_native_controls() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn filtered_rows_keep_their_layers_and_never_cross_during_a_rapid_reversal() -> Result<()> {
+    use crate::history::ContentFilter;
+    let _thread = CompositionThread::new()?;
+    let mut page = sample();
+    let layout = PanelLayout::new(&page, PREFERRED_HEIGHT);
+    let scene = PopupScene::offscreen(layout.bounds())?;
+    let mut now = Instant::now();
+    let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Full, now)?;
+    let anchored = |view: &PanelView| {
+        view.slots
+            .iter()
+            .find(|s| s.item.row == Some(pc(16)))
+            .unwrap()
+            .item
+            .root
+            .clone()
+    };
+    let last = anchored(&view);
+    for delay in [0, 32, 82, 65, 250, 240] {
+        now += Duration::from_millis(delay);
+        page.activate(HistoryTarget::Content(ContentFilter::Text), now);
+        view.refresh(&scene, &page, &layout, now)?;
+        assert_eq!(anchored(&view), last);
+        for ms in (0..=240).step_by(8) {
+            let time = now + Duration::from_millis(ms);
+            for pair in view.slots.windows(2) {
+                let a = pair[0].bounds_at(time);
+                let b = pair[1].bounds_at(time);
+                assert!(a.bottom() <= b.y + 0.001, "frame {ms}: {a:?} {b:?}");
+            }
+        }
+    }
+    Ok(())
+}

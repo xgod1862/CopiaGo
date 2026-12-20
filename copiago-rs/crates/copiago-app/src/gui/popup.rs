@@ -753,6 +753,7 @@ impl<'a> Popup<'a> {
         self.check_text_drag()?;
         let host = self.host.as_ref().unwrap();
         let scene = host.scene().unwrap();
+        let focused = host.focused_element().and_then(|id| self.target(id));
         let view = self.view.as_mut().unwrap();
         let mut previous = std::mem::take(&mut self.targets);
         let mut id_for = |target| {
@@ -841,7 +842,11 @@ impl<'a> Popup<'a> {
                 }
             }
         }
-        host.set_focus_elements(elements)
+        let moving = match (&view.body, focused) {
+            (Body::Settings(view), Some(Target::Settings(action))) => view.is_moving(action, now),
+            _ => false,
+        };
+        host.set_focus_elements_with_motion(elements, moving)
     }
 }
 
@@ -1021,11 +1026,11 @@ impl PageView {
         }
     }
 
-    /// Whether `refresh` can apply a layout whose viewport moved. Only the history page
-    /// can move its list in place, so transfer progress does not rebuild the page.
+    /// The settings rows and history viewport both reflow in place.
     fn can_refresh(&self, layout: &Layout) -> bool {
         match (&self.body, layout) {
             (Body::History(view), Layout::History(layout)) => view.can_refresh(layout),
+            (Body::Settings(_), Layout::Settings(_)) => true,
             _ => false,
         }
     }

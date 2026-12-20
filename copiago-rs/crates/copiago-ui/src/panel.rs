@@ -54,9 +54,7 @@ pub(crate) fn popup_height(available_height: f32) -> f32 {
 
 /// Item moves share one duration, so the stream reflows as one piece.
 const MOVE: Tween = ScrollView::SETTLE;
-const ENTER: Tween = Tween::delayed(220, 60).enter();
-const EXIT: Tween = Tween::new(140).exit();
-/// Text and icons replaced inside an item swap with the shared crossfade.
+const ENTER: Tween = Tween::new(170);
 const ACTIONS_IN: Tween = Tween::new(120);
 const ACTIONS_OUT: Tween = Tween::new(180);
 
@@ -143,6 +141,7 @@ pub struct PanelView {
     feedback: Toast,
     stream: Vec<stream::Item>,
     slots: Vec<Slot>,
+    closing: Vec<ContainerVisual>,
     /// A disabled source, or None for an empty combination of filters.
     empty: Vec<(Option<Source>, ItemVisual)>,
     language: Language,
@@ -210,6 +209,7 @@ impl PanelView {
             tooltip,
             stream: Vec::new(),
             slots: Vec::new(),
+            closing: Vec::new(),
             empty: Vec::new(),
             language: page.language(),
             layout: *layout,
@@ -328,6 +328,17 @@ impl PanelView {
         let next = page.stream();
         let changes = reconcile(&self.stream, &next);
         let content = self.scroll.content().clone();
+        let structural = changes
+            .iter()
+            .any(|change| !matches!(change, Change::Keep { .. }));
+        if structural || !self.animator.policy().allows_motion() {
+            for layer in self.closing.drain(..) {
+                if layer.Parent().is_ok() {
+                    content.Children()?.Remove(&layer)?;
+                }
+            }
+        }
+        let mut removing = Vec::new();
         let mut old: Vec<Option<Slot>> = std::mem::take(&mut self.slots)
             .into_iter()
             .map(Some)
@@ -344,7 +355,7 @@ impl PanelView {
                     if let Some(index) = index_of(&old, key)
                         && let Some(slot) = old[index].take()
                     {
-                        self.retire(&content, slot.item, animate)?;
+                        removing.push((index, slot));
                     }
                 }
                 Change::Keep { key, to, repaint } => {
@@ -379,15 +390,9 @@ impl PanelView {
                                 )?
                             {
                                 // Expanded or collapsed: the bubble resized in place.
-                            } else if animate {
-                                // New content fades in over the old, then the old leaves.
-                                crate::page_transition::crossfade(
-                                    &self.animator,
-                                    &content,
-                                    &slot.item.root,
-                                    &item.root,
-                                )?;
                             } else {
+                                // Only the new row follows the layout. Leaving the old text
+                                // behind at its former position can cover moving neighbors.
                                 content
                                     .Children()?
                                     .InsertAbove(&item.root, &slot.item.root)?;
@@ -417,15 +422,18 @@ impl PanelView {
                 }
             }
         }
-        for slot in old.into_iter().flatten() {
-            self.retire(&content, slot.item, animate)?;
+        for (index, slot) in old.into_iter().enumerate() {
+            if let Some(slot) = slot {
+                removing.push((index, slot));
+            }
         }
 
         let no_matches = page.content_filter().is_some()
             && !slots
                 .iter()
                 .any(|slot| matches!(slot.key, Key::Entry { .. } | Key::Offer(_) | Key::Batch(_)));
-        self.update_empty(scene, page, animate, no_matches)?;
+        let was_empty = !self.empty.is_empty();
+        self.update_empty(scene, page, no_matches)?;
         let empty_height: f32 = self.empty.iter().map(|(_, item)| item.height + GAP).sum();
 
         // Lay out, bottom-aligned like a conversation.
@@ -439,30 +447,90 @@ impl PanelView {
         }
         let mut top = EDGE;
         for (_, item) in &self.empty {
-            animate_to(&self.animator, &item.root, top, animate)?;
+            item.root.SetOffset(xy(0., top))?;
             top += item.height + GAP;
         }
-        for (index, slot) in slots.iter_mut().enumerate() {
-            let fresh = inserted.contains(&index);
-            let edges = Vector2::new(y, y + slot.item.height);
-            if fresh {
-                slot.edges = OffsetTransition::stationary(edges, now);
-                slot.item.root.SetOffset(xy(0.0, y + 8.0))?;
-                if animate && self.animator.policy().allows_motion() {
-                    slot.item.root.SetOpacity(0.0)?;
-                    self.animator.opacity(&slot.item.root, 1.0, ENTER)?;
-                    self.animator.offset(&slot.item.root, xy(0.0, y), ENTER)?;
-                } else {
-                    slot.item.root.SetOffset(xy(0.0, y))?;
-                }
-            } else if slot.edges.target() != edges {
-                if slot.y() != y {
-                    animate_to(&self.animator, &slot.item.root, y, animate)?;
-                }
-                let duration = self.animator.policy().duration_ms(MOVE.duration_ms);
-                slot.edges = OffsetTransition::new(slot.edges.at(now), edges, now, duration);
-            }
+        let moving = animate && self.animator.policy().allows_motion();
+        let shared = slots.len() > inserted.len() && !was_empty && self.empty.is_empty();
+        let start = y;
+        let mut destinations = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            destinations.push(Vector2::new(y, y + slot.item.height));
             y += slot.item.height + GAP;
+        }
+        // The stream is ordered. Open new rows from the next retained top,
+        // and close removed rows towards the previous retained bottom.
+        let mut boundary = slots
+            .iter()
+            .rev()
+            .find(|slot| slot.edges.target().Y > 0.)
+            .map_or(start, |slot| slot.edges.at(now).Y);
+        let mut moving_rows = false;
+        for (index, slot) in slots.iter_mut().enumerate().rev() {
+            let fresh = inserted.contains(&index);
+            let to = destinations[index];
+            let from = if fresh {
+                if moving {
+                    slot.item.root.SetOpacity(0.)?;
+                    self.animator.opacity(&slot.item.root, 1., ENTER)?;
+                }
+                if shared {
+                    Vector2::new(boundary, boundary)
+                } else {
+                    to
+                }
+            } else {
+                let current = slot.edges.at(now);
+                boundary = current.X;
+                current
+            };
+            if fresh
+                || slot.edges.target() != to
+                || (structural && from != to)
+                || (!moving && from != to)
+            {
+                let from = if moving && shared { from } else { to };
+                if from != to {
+                    moving_rows = true;
+                }
+                slot.edges = OffsetTransition::place_row(
+                    &slot.item.root,
+                    &self.animator,
+                    WIDTH,
+                    from,
+                    to,
+                    now,
+                )?;
+            }
+        }
+        for (index, slot) in removing {
+            if moving && shared && moving_rows {
+                let layer = slot.item.root;
+                let endpoint = self.stream[..index]
+                    .iter()
+                    .rev()
+                    .find_map(|item| {
+                        slots
+                            .iter()
+                            .find(|slot| slot.key == item.key)
+                            .map(|s| s.edges.target().Y)
+                    })
+                    .unwrap_or(start);
+                self.animator.detach_after(&content, &layer, || {
+                    OffsetTransition::place_row(
+                        &layer,
+                        &self.animator,
+                        WIDTH,
+                        slot.edges.at(now),
+                        Vector2::new(endpoint, endpoint),
+                        now,
+                    )?;
+                    Ok(())
+                })?;
+                self.closing.push(layer);
+            } else {
+                content.Children()?.Remove(&slot.item.root)?;
+            }
         }
         let content_height = (y - GAP + EDGE).max(viewport);
         self.batch_offset = page.active_batch().and_then(|card| {
@@ -512,22 +580,10 @@ impl PanelView {
         Ok(())
     }
 
-    fn retire(&self, content: &ContainerVisual, item: ItemVisual, animate: bool) -> Result<()> {
-        if animate {
-            let visual = item.root.clone();
-            self.animator.detach_after(content, &visual, || {
-                self.animator.opacity(&visual, 0.0, EXIT)
-            })
-        } else {
-            content.Children()?.Remove(&item.root)
-        }
-    }
-
     fn update_empty(
         &mut self,
         scene: &PopupScene,
         page: &HistoryPage,
-        animate: bool,
         no_matches: bool,
     ) -> Result<()> {
         let mut wanted: Vec<_> = [Source::Phone, Source::Pc]
@@ -548,7 +604,7 @@ impl PanelView {
             if wanted.contains(&source) {
                 kept.push((source, item));
             } else {
-                self.retire(&content, item, animate)?;
+                content.Children()?.Remove(&item.root)?;
             }
         }
         for source in wanted {
@@ -951,14 +1007,6 @@ fn item_y(item: &ItemVisual) -> f32 {
         .Offset()
         .map(|offset| offset.Y)
         .unwrap_or_default()
-}
-
-fn animate_to(animator: &Animator, visual: &ContainerVisual, y: f32, animate: bool) -> Result<()> {
-    if animate {
-        animator.offset(visual, xy(0.0, y), MOVE)
-    } else {
-        visual.SetOffset(xy(0.0, y))
-    }
 }
 
 fn interaction(

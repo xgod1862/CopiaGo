@@ -173,8 +173,10 @@ impl Context<'_> {
 
 impl ItemVisual {
     fn empty(scene: &PopupScene, height: f32) -> Result<Self> {
+        let root = holder(scene, Rect::new(0.0, 0.0, WIDTH, height.max(1.0)))?;
+        root.SetClip(&scene.compositor().CreateInsetClip()?)?;
         Ok(Self {
-            root: holder(scene, Rect::new(0.0, 0.0, WIDTH, height.max(1.0)))?,
+            root,
             height,
             row: None,
             name: String::new(),

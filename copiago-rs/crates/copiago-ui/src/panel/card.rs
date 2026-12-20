@@ -206,8 +206,8 @@ impl CardVisual {
         language: Language,
     ) -> Result<bool> {
         const MOVE: Tween = Tween::new(240);
-        const IN: Tween = Tween::delayed(180, 80);
-        const OUT: Tween = Tween::new(120).exit();
+        const IN: Tween = crate::page_transition::CROSSFADE_IN;
+        const OUT: Tween = crate::page_transition::CROSSFADE_OUT;
         let next = Shape::of(card, language, measure)?;
         if (next.rows, next.note, next.language)
             != (self.shape.rows, self.shape.note, self.shape.language)

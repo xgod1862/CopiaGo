@@ -21,7 +21,7 @@ use crate::composition::{Font, PopupScene, TextStyle, TextSurface};
 use windows::{
     UI::{Color, Composition::ContainerVisual},
     Win32::Foundation::E_INVALIDARG,
-    core::{Error, Result},
+    core::{Error, Interface, Result, h},
 };
 use windows_numerics::{Vector2, Vector3};
 
@@ -221,6 +221,37 @@ impl OffsetTransition {
             started,
             duration_ms,
         }
+    }
+
+    /// Animate an interval, clipping paint and hit testing at the same edges.
+    /// Both neighboring rows must use the same easing and start instant.
+    pub(crate) fn place_row(
+        layer: &ContainerVisual,
+        animator: &crate::animation::Animator,
+        width: f32,
+        from: Vector2,
+        to: Vector2,
+        now: Instant,
+    ) -> Result<Self> {
+        let timing = ScrollView::SETTLE;
+        let duration = if from == to {
+            0
+        } else {
+            animator.policy().duration_ms(timing.duration_ms)
+        };
+        let size = |edges: Vector2| Vector2::new(width, (edges.Y - edges.X).max(0.));
+        let start = if duration == 0 { to } else { from };
+        layer.SetOffset(xy(0., start.X))?;
+        layer.SetSize(size(start))?;
+        if duration > 0 {
+            animator.offset(layer, xy(0., to.X), timing)?;
+            if size(start) != size(to) {
+                animator.animate_v2(&layer.cast()?, h!("Size"), size(to), timing, |v| {
+                    layer.SetSize(v)
+                })?;
+            }
+        }
+        Ok(Self::new(from, to, now, duration))
     }
 
     pub(crate) fn stationary(offset: Vector2, now: Instant) -> Self {

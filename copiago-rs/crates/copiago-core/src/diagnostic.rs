@@ -16,6 +16,7 @@ use std::{
 
 use windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA;
 
+pub mod context;
 pub mod health;
 
 /// Current log file name inside the data folder.
@@ -98,11 +99,12 @@ pub fn event(details: fmt::Arguments<'_>) {
         return;
     };
     if let Ok(mut state) = log.write.lock() {
-        let line = format!(
+        let mut line = format!(
             "{} elapsed_ms={} {details}",
             utc_now(),
             log.start.elapsed().as_millis()
         );
+        context::annotate(&mut line);
         write_line(&log.path, &mut state, MAX_LOG_BYTES, &line);
     }
 }

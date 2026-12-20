@@ -112,22 +112,26 @@ impl Drop for Notifications {
     }
 }
 
-#[test]
-fn one_failure_summary_per_minute_keeps_latest_reason_and_total() {
+#[tokio::test(start_paused = true)]
+async fn one_failure_summary_per_minute_keeps_latest_reason_and_total() {
     let mut n = Notifications::default();
-    let start = Instant::now();
     for i in 0..1200 {
         let failure = Failure {
             step: "connect",
             reason: "timeout",
             code: i,
         };
-        n.note(start + Duration::from_millis(i as u64 * 100), failure);
+        n.note(Instant::now(), failure);
+        tokio::time::advance(Duration::from_millis(100)).await;
         let b = n.burst.as_ref().unwrap();
         assert_eq!(b.count, i as u64 + 1);
         assert_eq!(b.pending, i as u64 % 600);
         assert_eq!(b.last.code, i);
     }
+    assert_eq!(
+        n.burst.as_ref().unwrap().started.elapsed(),
+        Duration::from_secs(120)
+    );
     n.recovered();
     assert!(!n.recovering());
 }

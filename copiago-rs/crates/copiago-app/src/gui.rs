@@ -321,6 +321,7 @@ impl Host<'_> {
     }
 
     fn show(&mut self, screen: Screen, now: Instant, source: &'static str) {
+        diagnostic::context::mark(diagnostic::context::Step::Show);
         let screen = if screen == Screen::History && self.settings.connection().show_guide() {
             Screen::Guide
         } else {

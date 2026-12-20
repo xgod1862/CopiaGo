@@ -480,6 +480,9 @@ pub(super) async fn read_clip(
     let started = tokio::time::Instant::now();
     let mut trace = ImageTrace::default();
     trace.observe(&listing);
+    if trace.is_image() {
+        diagnostic::context::mark(diagnostic::context::Step::Read);
+    }
     let mut result = read_content(backend, listing, language, &mut trace).await;
     match result.as_mut().map(|update| &mut update.event) {
         Ok(Some(DeviceEvent::Clip {

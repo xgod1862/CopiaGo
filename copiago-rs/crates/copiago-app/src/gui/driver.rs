@@ -481,8 +481,16 @@ impl Process {
                     return Finish::Running;
                 }
                 let result = handle.take().map(JoinHandle::join);
+                let (outcome, code) = match &result {
+                    Some(Ok(Ok(code))) => ("exit", Some(*code)),
+                    Some(Ok(Err(error))) => {
+                        ("launch_failed", error.raw_os_error().map(|v| v as u32))
+                    }
+                    _ => ("worker_failed", None),
+                };
                 diagnostic::event(format_args!(
-                    "event=driver_job_finished job={job:?} result={result:?}"
+                    "event=driver_job_finished job={job:?} result={outcome} code={code:?} ok={}",
+                    matches!(result, Some(Ok(Ok(0))))
                 ));
                 match result {
                     Some(Ok(Ok(0))) => Finish::Succeeded,

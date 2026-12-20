@@ -70,6 +70,9 @@ fn is_issue(line: &str) -> bool {
                             | "developer_services_missing"
                             | "pasteboard_missing"
                             | "usb_ios_unsupported"
+                            | "usb_presence"
+                            | "tray_input_ignored"
+                            | "driver_job_still_pending"
                     )
             }
             "level" => matches!(value, "warn" | "warning" | "error" | "WARN" | "ERROR"),
@@ -165,6 +168,10 @@ fn issue_key(line: &str) -> String {
                 | "cause"
                 | "code"
                 | "os_code"
+                | "presence"
+                | "pnp_code"
+                | "timed_out"
+                | "format"
                 | "result"
                 | "transport_result"
                 | "save"

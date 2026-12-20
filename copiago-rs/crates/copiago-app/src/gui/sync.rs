@@ -311,7 +311,10 @@ impl Host<'_> {
         let read = match read {
             Ok(read) => read,
             Err(error) => {
-                diagnostic::event(format_args!("event=pc_read_failed error={error}"));
+                diagnostic::event(format_args!(
+                    "event=pc_read_failed {}",
+                    error.diagnostic_fields()
+                ));
                 if self.clipboard_sync.auto_push() {
                     self.set_status(clipboard_read_error(&error), StatusTone::Warning);
                 }
@@ -683,6 +686,7 @@ impl Host<'_> {
                 let Clip::Image { bytes, .. } = &clip else {
                     unreachable!()
                 };
+                diagnostic::context::mark(diagnostic::context::Step::Prepare);
                 let preparing = Instant::now();
                 let staged = PreparedImage::new(bytes);
                 let prepare_time = preparing.elapsed();
@@ -708,6 +712,7 @@ impl Host<'_> {
                 } else {
                     staged.and_then(|image| {
                         let start = Instant::now();
+                        diagnostic::context::mark(diagnostic::context::Step::Publish);
                         let result = host.clipboard.publish_image(image, sequence);
                         trace.published(start.elapsed());
                         result

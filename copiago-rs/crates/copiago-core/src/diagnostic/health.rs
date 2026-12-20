@@ -47,6 +47,7 @@ pub fn poll(ok: bool) {
 }
 
 pub fn notice() {
+    super::context::mark(super::context::Step::Notice);
     update(|h| h.last_notice = Some(Instant::now()));
 }
 
@@ -94,8 +95,9 @@ impl Health {
             None => "offline",
         };
         format!(
-            "event=sync_health uptime_s={uptime} transport={transport} sessions={} poll_ok={} poll_failed={} last_poll_ok_s={} last_notification_s={} last_sync_s={} retries={} retrying={}",
+            "event=sync_health uptime_s={uptime} transport={transport} sessions={} reconnects={} poll_ok={} poll_failed={} last_poll_ok_s={} last_notification_s={} last_sync_s={} retries={} retrying={}",
             self.sessions,
+            self.sessions.saturating_sub(1),
             self.ok,
             self.failed,
             age(self.last_poll),

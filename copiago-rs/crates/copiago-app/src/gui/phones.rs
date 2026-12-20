@@ -1,7 +1,7 @@
 //! The desktop owns one clipboard listener. Each phone owns its transport,
 //! command queue, pairing controls, receive offer and file task.
 use super::*;
-use copiago_core::i18n::message;
+use copiago_core::{files, history::StoredClip, i18n::message};
 use copiago_device::DeviceEvent;
 use copiago_ui::{
     history::HistoryRowId,
@@ -14,9 +14,12 @@ pub(super) fn next_task() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) struct PendingSend {
-    pub paths: Vec<PathBuf>,
-    pub row: Option<HistoryRowId>,
+pub(super) enum PendingSend {
+    Local {
+        paths: Vec<PathBuf>,
+        row: Option<HistoryRowId>,
+    },
+    Received(HistoryRowId),
 }
 
 pub(super) struct Phone {
@@ -310,9 +313,48 @@ impl Host<'_> {
                     )
                 };
                 self.history_page.pick_recipients(title, targets);
-                self.pending_send = Some(PendingSend { paths, row });
+                self.pending_send = Some(PendingSend::Local { paths, row });
             }
         }
+    }
+
+    pub(super) fn prepare_received_file(&mut self, row: HistoryRowId) {
+        let Some(entry) = self.history_page.entry(row).filter(|e| e.kind == "file") else {
+            return;
+        };
+        // A manual send may include the source phone. Never preselect it or its peers.
+        let title = String::from_utf8_lossy(&entry.preview)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        self.history_page.pick_recipients(title, self.online_keys());
+        self.pending_send = Some(PendingSend::Received(row));
+    }
+
+    fn received_for_send(&self, row: HistoryRowId) -> io::Result<PathBuf> {
+        let file = match self.history.get(row.id)? {
+            Some(StoredClip::File { name, bytes }) => {
+                files::restore_received(&self.data_dir, &name, &bytes)?
+            }
+            Some(StoredClip::Received { location }) => {
+                let local = self
+                    .history_page
+                    .entry(row)
+                    .and_then(|e| e.files.first())
+                    .and_then(|item| item.local.as_ref())
+                    .ok_or(io::ErrorKind::NotFound)?;
+                let file = files::open_received(&self.data_dir, &location)?;
+                if !local.with_path(|path| path == file.path())? {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                file
+            }
+            _ => return Err(io::ErrorKind::NotFound.into()),
+        };
+        let path = file.path().to_owned();
+        file.keep();
+        Ok(path)
     }
 
     pub(super) fn confirm_recipients(&mut self) {
@@ -320,15 +362,30 @@ impl Host<'_> {
         let Some(send) = self.pending_send.take() else {
             return;
         };
-        if send
-            .row
-            .is_some_and(|row| self.history_page.entry(row).is_none())
-        {
+        if recipients.is_empty() {
             return;
         }
+        let paths = match send {
+            PendingSend::Local { paths, row } => {
+                if row.is_some_and(|row| self.history_page.entry(row).is_none()) {
+                    return;
+                }
+                paths
+            }
+            PendingSend::Received(row) => {
+                if self.history_page.entry(row).is_none() {
+                    return;
+                }
+                let Ok(path) = self.received_for_send(row) else {
+                    self.report_send(message!("文件不可用或无法访问"));
+                    return;
+                };
+                vec![path]
+            }
+        };
         // The confirmed keys are immutable. Never reassign a lost target.
         for key in recipients {
-            self.with_phone(key, |host| host.send_to_phone(None, send.paths.clone()));
+            self.with_phone(key, |host| host.send_to_phone(None, paths.clone()));
         }
     }
 

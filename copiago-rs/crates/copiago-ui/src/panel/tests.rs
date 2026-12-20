@@ -587,7 +587,7 @@ fn reveal_file_keeps_existing_actions_and_bubble_clear_on_hover() -> Result<()> 
 }
 
 #[test]
-fn reveal_file_phone_button_is_named_and_outside_the_bubble() -> Result<()> {
+fn received_file_can_be_revealed_and_sent_to_any_phone_including_its_source() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let mut page = HistoryPage::new(Language::En);
     let row = HistoryRowId {
@@ -595,7 +595,7 @@ fn reveal_file_phone_button_is_named_and_outside_the_bubble() -> Result<()> {
         id: 1,
     };
     let entry = Entry {
-        device_key: 0,
+        device_key: 1,
         id: row.id,
         created: "2026-12-17T12:15".into(),
         kind: "file".into(),
@@ -637,6 +637,30 @@ fn reveal_file_phone_button_is_named_and_outside_the_bubble() -> Result<()> {
         view.hit(Vector2::new(rect.x + 14.0, rect.y + 14.0), now),
         Some(target)
     );
+    let send = HistoryTarget::Action(HistoryAction::Send(row));
+    let rect = bounds(&view, now, send);
+    assert!(rect.right() <= WIDTH);
+    assert_eq!(
+        view.hit(Vector2::new(rect.x + 14., rect.y + 14.), now),
+        Some(send)
+    );
+    assert_eq!(page.activate(send, now), Some(HistoryAction::Send(row)));
+    page.set_phones(
+        [1, 2]
+            .map(|key| crate::settings_page::PhoneView {
+                key,
+                title: format!("Phone {key}"),
+                detail: "USB".into(),
+                online: true,
+                file_busy: false,
+            })
+            .into(),
+    );
+    page.pick_recipients("notes.txt".into(), vec![1, 2]);
+    assert!(page.recipients.as_ref().unwrap().checked.is_empty());
+    page.activate(HistoryTarget::Recipient(1), now);
+    page.activate(HistoryTarget::Recipient(2), now);
+    assert_eq!(page.take_recipients(), [1, 2]);
     Ok(())
 }
 

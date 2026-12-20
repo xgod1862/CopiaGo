@@ -97,8 +97,17 @@ impl Menu {
         target: HistoryTarget,
         enabled: bool,
     ) -> Result<()> {
-        let button =
-            Button::text(scene, rect, style, name, scene.theme())?.with_enabled(enabled)?;
+        let button = if target == HistoryTarget::Sources {
+            Button::dropdown(
+                scene,
+                rect,
+                name,
+                self.state.as_ref().is_some_and(|s| s.sources),
+            )?
+        } else {
+            Button::text(scene, rect, style, name, scene.theme())?
+        }
+        .with_enabled(enabled)?;
         self.layer
             .as_ref()
             .unwrap()
@@ -162,7 +171,7 @@ impl Menu {
             scene,
             Rect::new(left, 14., right - left, 28.),
             ButtonStyle::Neutral,
-            &format!("{title}  ⌄"),
+            &title,
             HistoryTarget::Sources,
             true,
         )?;

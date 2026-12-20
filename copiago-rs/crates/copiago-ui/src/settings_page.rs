@@ -265,7 +265,7 @@ impl ConnectionState {
             && self.phase.busy()
         {
             return Message::new(match stage {
-                DdiStage::Download => "正在下载 iPhone 开发组件…",
+                DdiStage::Download => "正在将 iPhone 开发组件下载到电脑…",
                 DdiStage::Sign => "正在请求 Apple 签名…",
                 DdiStage::Install => "正在将开发者镜像安装到 iPhone…",
             });

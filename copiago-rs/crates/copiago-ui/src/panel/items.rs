@@ -740,7 +740,7 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
         TIP_COPY,
         ButtonStyle::Neutral,
     )];
-    if source == Source::Pc {
+    if ctx.page.can_send(id) {
         actions.push((
             HistoryAction::Send(id),
             '\u{E724}',

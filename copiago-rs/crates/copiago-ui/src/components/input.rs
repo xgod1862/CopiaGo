@@ -114,6 +114,35 @@ impl Button {
         Self::build(scene, bounds, bounds.height / 2.0, colors, surface)
     }
 
+    /// Keep the chevron in the Windows icon font and center the whole group.
+    pub(crate) fn dropdown(
+        scene: &PopupScene,
+        bounds: Rect,
+        label: &str,
+        expanded: bool,
+    ) -> Result<Self> {
+        let colors = ButtonStyle::Neutral.colors(scene.theme());
+        let icon = scene.icon(
+            if expanded { '\u{E70E}' } else { '\u{E70D}' },
+            11.0,
+            colors.ink,
+        )?;
+        let gap = 8.0;
+        let available = (bounds.width - 20.0 - gap - icon.size.X).max(1.0);
+        let title = text(scene, label, Font::Regular, 12.5, available, colors.ink)?;
+        let start = ((bounds.width - title.size.X - gap - icon.size.X) / 2.0).round();
+        let icon_x = start + title.size.X + gap;
+        let title_y = ((bounds.height - title.size.Y) / 2.0).round();
+        let button = Self::build(scene, bounds, bounds.height / 2.0, colors, title)?;
+        button.label.SetOffset(xy(start, title_y))?;
+        icon.visual.SetOffset(xy(
+            icon_x.round(),
+            ((bounds.height - icon.size.Y) / 2.0).round(),
+        ))?;
+        button.visual.Children()?.InsertAtTop(&icon.visual)?;
+        Ok(button)
+    }
+
     pub(crate) fn choice(
         scene: &PopupScene,
         right_center: Vector2,

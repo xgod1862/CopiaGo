@@ -488,7 +488,7 @@ impl Host<'_> {
             connection.progress,
             Some((copiago_core::ddi::DdiStage::Download, _))
         ) {
-            message!("正在下载 iPhone 开发组件…").render(language)
+            message!("正在将 iPhone 开发组件下载到电脑…").render(language)
         } else {
             detail.as_ref().unwrap_or(&default).render(language)
         };

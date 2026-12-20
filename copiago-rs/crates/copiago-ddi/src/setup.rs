@@ -36,7 +36,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(240);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupUpdate {
     Checking,
-    Downloading,
+    CheckingCache,
     Download(DownloadProgress),
     Preparing,
     Signing,
@@ -246,7 +246,7 @@ async fn download(
     kind: ImageKind,
     report: &mut impl FnMut(SetupUpdate) -> ControlFlow<()>,
 ) -> Result<PathBuf, SetupError> {
-    notify(report, SetupUpdate::Downloading)?;
+    notify(report, SetupUpdate::CheckingCache)?;
     let started = Instant::now();
     let cancel = CancelDownload(Arc::new(AtomicBool::new(false)));
     let worker_cancel = Arc::clone(&cancel.0);

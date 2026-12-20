@@ -961,6 +961,11 @@ impl HistoryPage {
         self.record(id).map(|record| &record.entry)
     }
 
+    pub(crate) fn can_send(&self, id: HistoryRowId) -> bool {
+        self.entry(id)
+            .is_some_and(|entry| id.source == Source::Pc || entry.kind == "file")
+    }
+
     pub(crate) fn can_reveal_file(&self, id: HistoryRowId) -> bool {
         self.entry(id)
             .is_some_and(|entry| entry.files.iter().any(|file| file.local.is_some()))
@@ -1366,7 +1371,7 @@ impl HistoryPage {
             HistoryAction::RevealFile(id) => self.visible(id) && self.can_reveal_file(id),
             // A second click while the phone has not answered would queue a duplicate.
             HistoryAction::Send(id) => {
-                id.source == Source::Pc
+                self.can_send(id)
                     && self.visible(id)
                     && !matches!(self.sent, Some((sent, _, SendMark::Sending)) if sent == id)
             }

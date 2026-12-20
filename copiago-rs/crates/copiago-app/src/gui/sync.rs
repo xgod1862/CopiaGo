@@ -451,6 +451,10 @@ impl Host<'_> {
             self.report_send(notice);
             return;
         }
+        if row.source == Source::Phone {
+            self.prepare_received_file(row);
+            return;
+        }
         let targets = self.online_keys();
         let clip = match self.history.get(row.id) {
             Err(err) => {

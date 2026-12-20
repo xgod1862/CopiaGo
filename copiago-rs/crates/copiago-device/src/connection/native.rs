@@ -353,10 +353,7 @@ fn setup_progress(
     }
     let (message, progress) = match update {
         SetupUpdate::Checking => (message!("正在检查 iPhone 开发者服务…"), None),
-        SetupUpdate::Downloading => (
-            message!("正在下载 iPhone 开发组件…"),
-            Some((DdiStage::Download, Progress::default())),
-        ),
+        SetupUpdate::CheckingCache => (message!("正在检查电脑上已有的 iPhone 开发组件…"), None),
         SetupUpdate::Download(event) => {
             let message = if event.switching_source {
                 message!(
@@ -366,7 +363,7 @@ fn setup_progress(
                 )
             } else if let Some(total) = event.progress.total_bytes {
                 message!(
-                    "正在下载文件 {index}/{count} · {received} / {total}",
+                    "正在下载到电脑 {index}/{count} · {received} / {total}",
                     index = event.index,
                     count = event.count,
                     received = human_size(event.progress.received_bytes),
@@ -374,7 +371,7 @@ fn setup_progress(
                 )
             } else {
                 message!(
-                    "正在下载文件 {index}/{count} · 已收到 {received}",
+                    "正在下载到电脑 {index}/{count} · 已收到 {received}",
                     index = event.index,
                     count = event.count,
                     received = human_size(event.progress.received_bytes),

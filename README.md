@@ -6,9 +6,9 @@ Copy on your iPhone and paste directly into Windows apps. Pair once over USB, th
 
 **[Download the Windows x64 installer or portable ZIP](https://github.com/xgod1862/CopiaGo/releases/latest)**
 
-**1.4.2** fixes a sync issue with text copied from Safari and Shortcuts. Filter clipboard history by source and content type, copy part of a text entry, preview an image, or locate a file in File Explorer. CopiaGo can follow the Windows theme or use your choice of light or dark mode.
+**CopiaGo 1.4.3 connects multiple iPhones to one Windows PC.** Copy text or an image on any connected iPhone to paste it on Windows. Turn on **Auto-sync to iPhone** to send permitted text and images from Windows to all connected iPhones. Sync between phones is optional.
 
-Select **Send files** to transfer files to your iPhone even with history turned off. If your iPhone is already paired, CopiaGo reconnects after an upgrade without a cable.
+When several iPhones are online, select **Send files** and choose one or more recipients. Filter clipboard history by device and content type together.
 
 | Clipboard history | Sync settings | First-time pairing |
 | --- | --- | --- |
@@ -46,6 +46,14 @@ Measured with a real iPhone connected over Wi-Fi on an isolated Windows 11 x64 d
 
 The installer and CopiaGo use your Windows display language to choose English or Simplified Chinese. In CopiaGo, open **Settings → Language** to follow Windows or choose a language manually.
 
+### Connect another iPhone
+
+1. Open CopiaGo in the Windows tray and select **Settings → My devices → ＋ Add device**. Connect the new iPhone by USB, unlock it and follow the pairing steps.
+2. To relay text and images through the PC, turn on **Sync between iPhones** in Settings. It is off by default. Both phones must be connected to the PC.
+3. Select **All devices** in history to show entries from the PC or one iPhone. This filter only changes what you see. Sync continues for all connected devices.
+
+Files stay out of automatic relay. To forward a file from an iPhone, hover over its history entry, click **Send to iPhone** and select the recipients. You can include the source phone. No phone is selected by default.
+
 ### If connecting fails
 
 When a step fails, CopiaGo shows the reason and what to do next. These problems can be fixed from inside the app:
@@ -60,7 +68,7 @@ If it still does not connect, select **Copy diagnostics** in the guide or Settin
 
 ### Upgrading
 
-**Already paired? No cable or manual reconnect is needed.** Run the new installer under the same Windows account. For a portable upgrade, extract the ZIP over your existing folder and keep the data folder. CopiaGo keeps your pairing, history and settings and reconnects on the same Wi-Fi network. Installations in the old default folder `%LOCALAPPDATA%\Programs\iPhoneClipboard` move to `%LOCALAPPDATA%\Programs\CopiaGo`. Custom install paths stay unchanged.
+**If you paired one iPhone, CopiaGo keeps that pairing on upgrade.** If your old data folder contains several pairing records, connect each iPhone by USB in turn to confirm it. Run the new installer under the same Windows account. For a portable upgrade, extract the ZIP over your existing folder and keep the data folder. CopiaGo keeps your pairing, history and settings and reconnects on the same Wi-Fi network. Installations in the old default folder `%LOCALAPPDATA%\Programs\iPhoneClipboard` move to `%LOCALAPPDATA%\Programs\CopiaGo`. Custom install paths stay unchanged.
 
 If Wi-Fi drops, the panel shows **Reconnecting**. CopiaGo retries automatically. You can also select **Continue** to try again immediately.
 
@@ -70,7 +78,9 @@ If Wi-Fi drops, the panel shows **Reconnecting**. CopiaGo retries automatically.
 | --- | --- | --- |
 | iPhone → Windows | Text, images, and files copied in the Files app | Syncs automatically; asks before files over 20 MB (adjustable in Settings); up to about 4 GB per file |
 | Windows → iPhone | Text and images | Turn on automatic sync in Settings, or send items from PC history |
-| Windows → iPhone | Local files | Click Send files in the tray panel with history off or on. You can also enable PC history, copy files and click Send on the PC tab. |
+| Windows → iPhone | Local files | Click Send files in the tray panel with history off or on. You can also enable PC history, copy files and click Send on the corresponding history entry. |
+
+In **Settings → My devices**, expand the iPhone and look for **How files are saved on iPhone**. Choose a save method for each phone. **Zip single files too** applies to all phones.
 
 - **Paste manually**. Keep your iPhone unlocked. Touch and hold an empty area in Files, tap Paste, then tap the ZIP to extract it. Turn off “Zip single files too” in Settings to send a single file directly. iOS may rename it. If Paste is missing, select **Send as ZIP** on the file card or history entry to retry once without changing your settings. Manual paste always uses one ZIP for multiple files, limited to 32 MiB after packing.
 - **Auto-save**. In Settings, under **How files are saved on iPhone**, select **Save automatically (recommended)**. Scan the QR code with the iPhone Camera or add [CopiaGo传文件 V2](https://www.icloud.com/shortcuts/774e8d2061d14a9197c4d320588b9b17). Rename any older copy first to keep it as a backup. Keep the new shortcut’s original name and click Added on the PC. Keep your iPhone unlocked and allow connection and saving when you recognize the transfer.
@@ -79,7 +89,7 @@ If Wi-Fi drops, the panel shows **Reconnecting**. CopiaGo retries automatically.
 - **Legacy mode**. Existing auto-save settings stay on the previous protocol. Click Add again to upgrade or Use legacy shortcut to keep the 1.4.0 behavior. Legacy small files replace the phone clipboard. A batch arrives as one ZIP to extract. Windows cannot confirm a legacy save.
 - PC history stores encrypted file references. CopiaGo reads local files when you click Send. Manual paste replaces the phone clipboard. Folders, network paths and reparse points are unsupported.
 - History for both directions is off by default. Once on, you can view, copy, send and clear it from the Windows tray panel. Files received from iPhone over 32 MB are not copied into history. Their entries point to the files in the `received` folder and disappear once those files are cleaned up.
-- Copies from password managers are sent to the iPhone by default. Turn off **Include password manager copies** in Settings to stop this. PC clipboard history never records them.
+- When auto-sync to iPhone is on, it includes copies from password managers by default and sends them to all connected iPhones. Turn off **Include password manager copies** in Settings to stop this. PC clipboard history never records them.
 - Image pasting depends on what the source app puts on the clipboard. If an app provides only text or a file name, save the image to Photos first and copy it there. Copying videos from the Photos app is not supported yet.
 - When your iPhone leaves the network, CopiaGo reconnects as soon as it is back, without opening the panel.
 

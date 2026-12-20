@@ -275,6 +275,7 @@ impl Host<'_> {
         }
         self.images.cancel(Operation::ReadWindows);
         if let Some(reader) = self.clipboard.image_reader() {
+            let revision = self.images.history_revision(Source::Pc);
             self.images.submit(
                 Operation::ReadWindows,
                 move || {
@@ -290,6 +291,7 @@ impl Host<'_> {
                 },
                 move |host, (read, thumbnail), now| {
                     if !superseded(sequence, host.clipboard.sequence_number()) {
+                        let record = record && host.images.history_revision(Source::Pc) == revision;
                         host.finish_windows_copy(read, record, thumbnail, now);
                     }
                 },
@@ -317,7 +319,7 @@ impl Host<'_> {
             }
         };
         if let copiago_win::clipboard::ClipboardRead::Files(paths) = &read.content {
-            if !read.marked {
+            if record && !read.marked {
                 self.record_files(paths, now);
             }
             return;
@@ -648,7 +650,7 @@ impl Host<'_> {
             }
             PhoneClip::Write(clip, _) => {
                 let result = self.write_clip(&clip);
-                self.finish_pull(&clip, stale, result, Ok(Vec::new()));
+                self.finish_pull(&clip, stale, result, Some(Ok(Vec::new())));
             }
         }
     }
@@ -660,6 +662,7 @@ impl Host<'_> {
             Operation::Phone
         };
         let record = op == Operation::Phone && self.settings.settings().history;
+        let revision = self.images.history_revision(Source::Phone);
         let started = Instant::now();
         self.images.cancel(Operation::Phone);
         self.images.cancel(Operation::CopyHistory);
@@ -703,6 +706,8 @@ impl Host<'_> {
                     }
                     Err(error) => Err(error),
                 };
+                let thumbnail = (record && host.images.history_revision(Source::Phone) == revision)
+                    .then_some(thumbnail);
                 match target {
                     ImageTarget::Phone { stale } => {
                         host.finish_pull(&clip, stale, result, thumbnail)
@@ -756,7 +761,7 @@ impl Host<'_> {
         clip: &Clip,
         stale: bool,
         result: Result<(), ClipboardError>,
-        thumbnail: Thumbnail,
+        thumbnail: Option<Thumbnail>,
     ) {
         let kind = clip_kind(clip);
         let bytes = payload_bytes(clip);
@@ -765,12 +770,7 @@ impl Host<'_> {
                 "event=pull_failed kind={} bytes={bytes} error={error}",
                 kind.as_str()
             ));
-            let saved_to_history = matches!(error, ClipboardError::Win32(_))
-                && self.settings.settings().history
-                && matches!(
-                    self.history.add(Source::Phone, clip, |_, _, _| thumbnail),
-                    Ok(true)
-                );
+            let saved_to_history = self.save_failed_copy(clip, &error, thumbnail);
             if saved_to_history && self.popup.visible() {
                 self.refresh_entries();
             }
@@ -779,7 +779,10 @@ impl Host<'_> {
             self.set_status(notice, StatusTone::Warning);
             return;
         }
-        let note = self.record_clip(Source::Phone, clip, thumbnail);
+        let note = thumbnail.map_or_else(
+            || Message::new(""),
+            |thumbnail| self.record_clip(Source::Phone, clip, thumbnail),
+        );
         diagnostic::event(format_args!(
             "event=pull_complete kind={} bytes={bytes} while_disconnected={stale}",
             kind.as_str()
@@ -809,14 +812,30 @@ impl Host<'_> {
             return;
         }
         let result = self.write_clip(&clip);
-        self.finish_latest(&clip, result, Ok(Vec::new()));
+        self.finish_latest(&clip, result, Some(Ok(Vec::new())));
+    }
+
+    fn save_failed_copy(
+        &self,
+        clip: &Clip,
+        error: &ClipboardError,
+        thumbnail: Option<Thumbnail>,
+    ) -> bool {
+        matches!(error, ClipboardError::Win32(_))
+            && self.settings.settings().history
+            && thumbnail.is_some_and(|thumbnail| {
+                matches!(
+                    self.history.add(Source::Phone, clip, |_, _, _| thumbnail),
+                    Ok(true)
+                )
+            })
     }
 
     fn finish_latest(
         &mut self,
         clip: &Clip,
         result: Result<(), ClipboardError>,
-        thumbnail: Thumbnail,
+        thumbnail: Option<Thumbnail>,
     ) {
         let kind = clip_kind(clip);
         match result {
@@ -830,12 +849,7 @@ impl Host<'_> {
                 );
             }
             Err(error) => {
-                let saved_to_history = matches!(error, ClipboardError::Win32(_))
-                    && self.settings.settings().history
-                    && matches!(
-                        self.history.add(Source::Phone, clip, |_, _, _| thumbnail),
-                        Ok(true)
-                    );
+                let saved_to_history = self.save_failed_copy(clip, &error, thumbnail);
                 self.set_status(
                     clipboard_error(error, saved_to_history),
                     StatusTone::Warning,

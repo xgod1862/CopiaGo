@@ -2,6 +2,8 @@
 //! destination is retained. The UI owns all decisions to publish or send.
 use std::{collections::VecDeque, io, sync::mpsc, thread, time::Instant};
 
+use copiago_core::history::Source;
+
 use super::Host;
 use crate::window::WindowWaker;
 
@@ -23,6 +25,8 @@ pub(super) struct Queue<T> {
     wake: WindowWaker,
     running: Option<(Option<Operation>, mpsc::Receiver<T>)>,
     waiting: VecDeque<(Operation, Work<T>)>,
+    phone_history: u64,
+    pc_history: u64,
 }
 
 impl<T: Send + 'static> Queue<T> {
@@ -31,11 +35,33 @@ impl<T: Send + 'static> Queue<T> {
             wake,
             running: None,
             waiting: VecDeque::new(),
+            phone_history: 0,
+            pc_history: 0,
         }
     }
 
     pub(super) fn pending(&self) -> bool {
         self.running.is_some() || !self.waiting.is_empty()
+    }
+
+    pub(super) fn history_revision(&self, source: Source) -> u64 {
+        match source {
+            Source::Phone => self.phone_history,
+            Source::Pc => self.pc_history,
+        }
+    }
+
+    /// A clear or opt-out invalidates only the history side effect. Clipboard
+    /// publication and automatic sends still belong to the current copy.
+    pub(super) fn invalidate_history(&mut self, source: Source) {
+        let revision = match source {
+            Source::Phone => {
+                self.cancel(Operation::HeldHistory);
+                &mut self.phone_history
+            }
+            Source::Pc => &mut self.pc_history,
+        };
+        *revision = revision.wrapping_add(1);
     }
 
     pub(super) fn cancel(&mut self, op: Operation) {
@@ -175,6 +201,38 @@ mod tests {
         tx.send(()).unwrap();
         assert_eq!(next(&mut queue), 3);
         assert_eq!(next(&mut queue), 4);
+        assert!(!queue.pending());
+    }
+
+    #[test]
+    fn clearing_one_history_keeps_sync_and_invalidates_only_earlier_records_for_that_source() {
+        for source in [Source::Phone, Source::Pc] {
+            let mut queue = Queue::new(WindowWaker::default());
+            let phone = queue.history_revision(Source::Phone);
+            let pc = queue.history_revision(Source::Pc);
+            queue.push(Operation::Phone, Box::new(move || (Source::Phone, phone)));
+            queue.push(Operation::ReadWindows, Box::new(move || (Source::Pc, pc)));
+            assert!(queue.poll().unwrap().is_none());
+            queue.invalidate_history(source);
+            for expected in [Source::Phone, Source::Pc] {
+                let (completed, revision) = next(&mut queue);
+                assert_eq!(completed, expected);
+                assert_eq!(
+                    queue.history_revision(completed) == revision,
+                    completed != source
+                );
+            }
+            assert!(!queue.pending());
+        }
+    }
+
+    #[test]
+    fn clearing_pc_history_keeps_held_phone_history_until_its_own_clear() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::HeldHistory, Box::new(|| ()));
+        queue.invalidate_history(Source::Pc);
+        assert!(queue.pending());
+        queue.invalidate_history(Source::Phone);
         assert!(!queue.pending());
     }
 

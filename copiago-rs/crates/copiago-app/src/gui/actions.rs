@@ -160,10 +160,9 @@ impl Host<'_> {
                 if self.history.clear(Some(source)).is_err() {
                     self.set_status(message!("无法清空历史"), StatusTone::Warning);
                 } else {
+                    self.images.invalidate_history(source);
                     if source == Source::Pc {
                         self.remove_file_history(None);
-                    } else {
-                        self.images.cancel(Operation::HeldHistory);
                     }
                     self.refresh_entries();
                 }
@@ -317,7 +316,8 @@ impl Host<'_> {
             return;
         }
         match &change {
-            SettingsChange::History(false) => self.images.cancel(Operation::HeldHistory),
+            SettingsChange::History(false) => self.images.invalidate_history(Source::Phone),
+            SettingsChange::PcHistory(false) => self.images.invalidate_history(Source::Pc),
             SettingsChange::Pull(_) | SettingsChange::PullTypes(_) => {
                 self.images.cancel(Operation::Phone)
             }

@@ -2,7 +2,7 @@
 
 **已完成 · [CopiaGo 1.4.1](https://github.com/xgod1862/CopiaGo/releases/tag/v1.4.1) 已发布**
 
-从 1.4.0 升级后，已配对的设备可以沿用原配对。要使用逐个保存和保存回执，请按[文件发送指南](../copiago-rs/docs/qa/windows-to-iphone.md)添加新版「CopiaGo传文件」。旧版快捷指令仍可使用。
+从 1.4.0 升级后，已配对的设备可以沿用原配对。要使用逐个保存和保存回执，请按[文件发送指南](qa/windows-to-iphone.md)添加新版「CopiaGo传文件」。旧版快捷指令仍可使用。
 
 ## 本期交付
 
@@ -14,7 +14,7 @@
 
 ## 验证记录
 
-[Windows 与 iPhone 联调记录](../copiago-rs/docs/qa/windows-20261216.md)涵盖文件发送、保存回执和批量重试。[无线恢复记录](../copiago-rs/docs/qa/windows-20261217-reconnect.md)记录了原配对升级、手动开关手机 Wi-Fi 和受控故障测试。
+[Windows 与 iPhone 联调记录](qa/windows-20261216.md)涵盖文件发送、保存回执和批量重试。[无线恢复记录](qa/windows-20261217-reconnect.md)记录了原配对升级、手动开关手机 Wi-Fi 和受控故障测试。
 
 上面的勾选表示功能已交付。各项真机测试、模拟测试和未覆盖场景以联调记录为准。[原方案与验收清单](https://github.com/xgod1862/CopiaGo/blob/v1.4.1/docs/roadmap.md)保留在发布标签中。
 

@@ -1,6 +1,6 @@
 # CopiaGo Rust 实测指标
 
-每个阶段记录提交、Windows 版本、设备与连接条件、样本数和实测值。尚未验证的项目填写「未测」。目标见 [需求第 1 节与 F-PKG-4](../docs/rust-rewrite/REQUIREMENTS.md)。
+每个阶段记录提交、Windows 版本、设备与连接条件、样本数和实测值。尚未验证的项目填写「未测」。目标见 [需求第 1 节与 F-PKG-4](REQUIREMENTS.md)。
 
 | 阶段 / 提交 | EXE ≤ 6 MB | 安装包 ≤ 6 MB | 安装后 ≤ 12 MB | 托盘空闲 ≤ 10 MB | 弹窗打开 ≤ 20 MB | Wi‑Fi 冷启动到连上 ≤ 3 s |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -59,10 +59,10 @@
 
 ### 流式接收与上限
 
-- Python `device.py::_fetch` 先用 `allPromised` 校验 `(nonce, changeCount)`，再用 `PULL thresholdData((size or 512 MiB) + 1)`。Rust 沿用该路径，描述阶段仍用 256 KiB 阈值。探针另测 `RESOLVE`，用于比较同一文件在两种命令下的回复。[Python 文件接收](../source/iphone_clip/device.py)
+- Python `device.py::_fetch` 先用 `allPromised` 校验 `(nonce, changeCount)`，再用 `PULL thresholdData((size or 512 MiB) + 1)`。Rust 沿用该路径，描述阶段仍用 256 KiB 阈值。探针另测 `RESOLVE`，用于比较同一文件在两种命令下的回复。[Python 文件接收](https://github.com/xgod1862/CopiaGo/blob/v1.2.0/source/iphone_clip/device.py)
 - `idevice 0.1.68` 的 `RemoteXpcClient::recv` 聚合整个回复，解码 XPC Data 时分配数据，再复制进 plist。类型化 `resolve` 还会把 plist 字节复制成 `Vec<u8>`。直接使用上述接收 API 需要上游新增流式接口。[RemoteXPC 接收](https://raw.githubusercontent.com/jkcoxson/idevice/d32c8189c51c2789496b0768039419c3705498c3/idevice/src/xpc/mod.rs) · [XPC 格式](https://raw.githubusercontent.com/jkcoxson/idevice/d32c8189c51c2789496b0768039419c3705498c3/idevice/src/xpc/format.rs) · [RESOLVE](https://raw.githubusercontent.com/jkcoxson/idevice/d32c8189c51c2789496b0768039419c3705498c3/idevice/src/services/core_device/pasteboard_service.rs)
-- CopiaGo 的文件接收器沿用 `idevice` 的隧道、RemoteXPC 握手和发送，按 HTTP/2 DATA 帧读取并写出目标 UTI，保持连接和回复流两级流控。当前实现可在锁定的 `idevice` 版本上流式落盘，无需打补丁。仅处理 `PULL_REPLY` 或 `DATA` 中的内联 XPC Data，独立文件流描述符单独报错。[流式接收实现](crates/copiago-device/src/pasteboard/file_transfer.rs) · [RFC 9113 流控](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9)
-- 保持文件上限 512 MiB。元数据回复上限为 2 MiB，包含文件的整个 XPC 消息体上限为 514 MiB，有效文件字节另按 512 MiB 限制。模拟覆盖分帧、连接与回复流窗口耗尽后续发、目标端背压、错误长度、超限、新的 change ID、截断和超时。USB 和 Wi‑Fi 真机吞吐与稳定性仍待验证，现有结果仅支持保留上限进入 T-DEV-08。[测试](crates/copiago-device/src/pasteboard/file_transfer/simulation/tests.rs)
+- CopiaGo 的文件接收器沿用 `idevice` 的隧道、RemoteXPC 握手和发送，按 HTTP/2 DATA 帧读取并写出目标 UTI，保持连接和回复流两级流控。当前实现可在锁定的 `idevice` 版本上流式落盘，无需打补丁。仅处理 `PULL_REPLY` 或 `DATA` 中的内联 XPC Data，独立文件流描述符单独报错。[流式接收实现](../../crates/copiago-device/src/pasteboard/file_transfer.rs) · [RFC 9113 流控](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9)
+- 保持文件上限 512 MiB。元数据回复上限为 2 MiB，包含文件的整个 XPC 消息体上限为 514 MiB，有效文件字节另按 512 MiB 限制。模拟覆盖分帧、连接与回复流窗口耗尽后续发、目标端背压、错误长度、超限、新的 change ID、截断和超时。USB 和 Wi‑Fi 真机吞吐与稳定性仍待验证，现有结果仅支持保留上限进入 T-DEV-08。[测试](../../crates/copiago-device/src/pasteboard/file_transfer/simulation/tests.rs)
 
 ### 本地协议模拟
 
@@ -83,7 +83,7 @@ Windows 11 Pro 26H2 build 26300.9974 x64、Rust 1.100.0、输出盘 NTFS。Relea
 
 ### 复现
 
-从 `copiago-rs` 运行以下命令。模拟只需临时目录，真机复验时使用同一 Windows 账户，将一台设备的 `remote_*.plist` 副本放入该目录的 `device-data`，有本地 lockdown 配对记录时一并复制。同一目录用 `icacls` 确认只有当前账户和 SYSTEM。探针从配对缓存读取，收到的样本使用另建的受保护目录和关闭即删除的文件。
+从仓库根目录运行以下命令。模拟只需临时目录，真机复验时使用同一 Windows 账户，将一台设备的 `remote_*.plist` 副本放入该目录的 `device-data`，有本地 lockdown 配对记录时一并复制。同一目录用 `icacls` 确认只有当前账户和 SYSTEM。探针从配对缓存读取，收到的样本使用另建的受保护目录和关闭即删除的文件。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -137,18 +137,18 @@ foreach ($size in 100, 500) {
 
 ## M2 · T-IMG-02 HEIC 方案评估
 
-采用方案 (b)。沿用内联 PNG、JPEG 优先级。选中 HEIC 且该条目声明替代格式时，按原始条目索引和 UTI 执行 `RESOLVE`，优先 PNG，其次 JPEG。每次请求前和采纳数据前以有界的 `allPromised` 复核原剪贴板变更标识（nonce 和 changeCount）。可选阶段总限时 6 秒，单次 `RESOLVE` 限时 2 秒。超长、签名明显不符或不可取的候选会跳过，最终可回退至原 HEIC 和 WIC。[拉取实现](crates/copiago-device/src/pasteboard/content.rs)
+采用方案 (b)。沿用内联 PNG、JPEG 优先级。选中 HEIC 且该条目声明替代格式时，按原始条目索引和 UTI 执行 `RESOLVE`，优先 PNG，其次 JPEG。每次请求前和采纳数据前以有界的 `allPromised` 复核原剪贴板变更标识（nonce 和 changeCount）。可选阶段总限时 6 秒，单次 `RESOLVE` 限时 2 秒。超长、签名明显不符或不可取的候选会跳过，最终可回退至原 HEIC 和 WIC。[拉取实现](../../crates/copiago-device/src/pasteboard/content.rs)
 
-复用 T-DEV-07 分帧接收器，有界元数据回复上限 2 MiB，`RESOLVE` 外层 XPC 正文上限 66 MiB，所选图片数据上限 64 MiB。图片长度校验通过后才按所需长度分配缓冲区。[分帧实现](crates/copiago-device/src/pasteboard/file_transfer.rs)
+复用 T-DEV-07 分帧接收器，有界元数据回复上限 2 MiB，`RESOLVE` 外层 XPC 正文上限 66 MiB，所选图片数据上限 64 MiB。图片长度校验通过后才按所需长度分配缓冲区。[分帧实现](../../crates/copiago-device/src/pasteboard/file_transfer.rs)
 
 定向修订与基线 `a25cf2f` 均在下述 Windows/Rust 环境使用 `cargo build --workspace --release --locked`，按 `Get-Item` 的 `Length` 比较 EXE。
 
 | 方案 | 在无系统 HEVC 解码器时的覆盖 | 体积和许可证 |
 | --- | --- | --- |
 | (a) 动态链接 libheif 和 libde265 | 本机既有 Pillow-HEIF 1.8.1 用 libheif 1.23.6 和 libde265 1.1.3 解出合成 HEIC。CopiaGo 独立 DLL 集成未测。 | 现有 Python wheel 中两个 DLL 合计 3,136,000 字节（2,176,000 和 960,000 字节）。这是参考构建大小，仅含解码器的发行构建体积未测。两库采用 LGPL，项目要求仅动态链接。发布依赖须覆盖对应源码与许可证，并允许替换兼容 DLL。<https://raw.githubusercontent.com/strukturag/libheif/v1.23.6/README.md> <https://raw.githubusercontent.com/strukturag/libheif/v1.23.6/COPYING> <https://raw.githubusercontent.com/strukturag/libde265/v1.1.3/COPYING> |
-| (b) 优先取手机提供的替代格式 | 选到 PNG 或 JPEG 时用 WIC 解码。只有 HEIC 数据时仍依赖 WIC 的系统编解码器。 | 新增 DLL 体积为 0 字节。初版与定向修订的 Release EXE 体积见上表。[WIC 解码实现](crates/copiago-win/src/image.rs) <https://learn.microsoft.com/en-us/windows/win32/wic/native-wic-codecs> <https://learn.microsoft.com/en-us/windows/win32/wic/heif-codec> |
+| (b) 优先取手机提供的替代格式 | 选到 PNG 或 JPEG 时用 WIC 解码。只有 HEIC 数据时仍依赖 WIC 的系统编解码器。 | 新增 DLL 体积为 0 字节。初版与定向修订的 Release EXE 体积见上表。[WIC 解码实现](../../crates/copiago-win/src/image.rs) <https://learn.microsoft.com/en-us/windows/win32/wic/native-wic-codecs> <https://learn.microsoft.com/en-us/windows/win32/wic/heif-codec> |
 
-Windows 侧数据来自初版 `d039a6a`。环境为 Windows 11 Pro 26H2 build 26300.9974、x64、Rust 1.100.0。当前测试账户通过 `Get-AppxPackage` 查到 `Microsoft.HEIFImageExtension 1.2.65.0`，无 HEVC 扩展。使用 Pillow 13.0.0 和既有 Pillow-HEIF 生成 160 × 96 的红绿合成图，JPEG 925 字节、HEIC 660 字节。独立 Release 测试进程运行 5 次，计时仅含剪贴板数据准备。[合成样本](crates/copiago-win/src/image/fixtures/)
+Windows 侧数据来自初版 `d039a6a`。环境为 Windows 11 Pro 26H2 build 26300.9974、x64、Rust 1.100.0。当前测试账户通过 `Get-AppxPackage` 查到 `Microsoft.HEIFImageExtension 1.2.65.0`，无 HEVC 扩展。使用 Pillow 13.0.0 和既有 Pillow-HEIF 生成 160 × 96 的红绿合成图，JPEG 925 字节、HEIC 660 字节。独立 Release 测试进程运行 5 次，计时仅含剪贴板数据准备。[合成样本](../../crates/copiago-win/src/image/fixtures/)
 
 | 测项 | 实测 |
 | --- | --- |
@@ -161,7 +161,7 @@ Windows 侧数据来自初版 `d039a6a`。环境为 Windows 11 Pro 26H2 build 26
 
 #### 复验
 
-在 `copiago-rs/` 运行以下命令，可复测本机编解码路径。检测到系统 HEIC 解码器时，同一个测试也会验证合成 HEIC 输出像素。
+在仓库根目录运行以下命令，可复测本机编解码路径。检测到系统 HEIC 解码器时，同一个测试也会验证合成 HEIC 输出像素。
 
 ```powershell
 Get-AppxPackage | Where-Object Name -Match 'HEIF|HEVC' | Select-Object Name, Version
@@ -190,7 +190,7 @@ cargo run --release --locked -p copiago-app -- --headless
 
 ### 复验
 
-沿用上节创建受保护的临时 `ICB_DATA_DIR`、配置工具链和准备测试配对记录的步骤。从 `copiago-rs` 运行。
+沿用上节创建受保护的临时 `ICB_DATA_DIR`、配置工具链和准备测试配对记录的步骤。从仓库根目录运行。
 
 ```powershell
 $env:TEMP = $env:ICB_DATA_DIR
@@ -221,7 +221,7 @@ Windows 11 Pro 26H2 build 26300.9974、x64、Rust 1.100.0。Release 下载探针
 | Cryptex | 18,045,645 | 2.304 s | 2,670,592 | 12,607,488 |
 | Personalized | 17,886,923 | 1.754 s | 2,621,440 | 12,566,528 |
 
-从 `copiago-rs` 运行 `cargo run --release --locked -p copiago-ddi --example ddi_download -- cryptex` 和同一命令的 `personalized`。在空临时目录应下载成功，重跑返回缓存。使用 `Get-FileHash -Algorithm SHA256` 逐项核对。[固定清单](crates/copiago-ddi/src/download/pinned.rs)
+从仓库根目录运行 `cargo run --release --locked -p copiago-ddi --example ddi_download -- cryptex` 和同一命令的 `personalized`。在空临时目录应下载成功，重跑返回缓存。使用 `Get-FileHash -Algorithm SHA256` 逐项核对。[固定清单](../../crates/copiago-ddi/src/download/pinned.rs)
 
 ## M3 · T-DDI-02 签名与挂载
 
@@ -234,7 +234,7 @@ Windows 11 Pro 26H2 build 26300.9974、x64、Rust 1.100.0。Release 下载探针
 
 ### 复验
 
-从 `copiago-rs` 运行。使用当前用户和 SYSTEM 专用的临时 `ICB_DATA_DIR`，并准备授权测试手机的配对记录。
+从仓库根目录运行。使用当前用户和 SYSTEM 专用的临时 `ICB_DATA_DIR`，并准备授权测试手机的配对记录。
 
 ```powershell
 $env:RUSTUP_HOME = 'E:\rust\rustup'
@@ -270,7 +270,7 @@ cargo build --release --locked -p copiago-device --example connection_probe
 
 两台显示器当前均为 96 DPI。T-UI-01 在实际屏幕验证模拟 150%/200% 的卡片为 588×678／784×904 像素，透明边缘和阴影落到另一进程底窗。T-UI-02 两个动画策略均按预期完成视觉树清理。T-WIN-02 保留实际 Explorer，仅删除自有测试图标再定向发送 `TaskbarCreated`，三次恢复为 2.520–4.344 ms，集成版再次实测为 2.394 ms。T-WIN-03 以稳定版 `1.1.0` 检测到 `1.2.0`，系统接受发布页打开。由 Python 三段数字版本规则决定，`2.0.0-beta` 查询后无提示。[1.2.0 发布页](https://github.com/xgod1862/CopiaGo/releases/tag/v1.2.0)
 
-历史页用合成数据做 Python 与 Rust 的四组原尺寸对照。合并后额外复验 50 条列表、原生失焦／恢复、Esc、跨进程 UIA，均通过。[历史页对照图](docs/history-comparison.png)
+历史页用合成数据做 Python 与 Rust 的四组原尺寸对照。合并后额外复验 50 条列表、原生失焦／恢复、Esc、跨进程 UIA，均通过。[历史页对照图](../images/history-comparison.png)
 
 ## M4 · T-APP-02 正式托盘宿主
 
@@ -303,7 +303,7 @@ iPhone 仍需在已授权的独立设备上完成 USB 信任、拒绝信任、�
 
 ### GUI 与计数器复验
 
-从 `copiago-rs/` 运行。以下命令创建只有当前用户和 SYSTEM 可访问的独立数据根，准备断线夹具并避免抢占前台焦点。删去该夹具的虚构配对文件后用 `--minimized` 启动，可检查无配对时自动打开引导。可在目录中预先放入当前 Windows 账户使用 Python 1.2.0 生成的合成 `history.sqlite3`，复验有记录时的工作集。
+从仓库根目录运行。以下命令创建只有当前用户和 SYSTEM 可访问的独立数据根，准备断线夹具并避免抢占前台焦点。删去该夹具的虚构配对文件后用 `--minimized` 启动，可检查无配对时自动打开引导。可在目录中预先放入当前 Windows 账户使用 Python 1.2.0 生成的合成 `history.sqlite3`，复验有记录时的工作集。
 
 ```powershell
 $env:RUSTUP_HOME = 'E:\rust\rustup'
@@ -355,7 +355,7 @@ Measure-CopiaGo $process.Id
 
 ## M5 · T-QA-01 审查前的稳定性与指标回归
 
-2026-11-24，Windows 11 Pro 26H2 build 26300.9974 x64，20 个逻辑处理器，Rust 1.100.0，Inno Setup 6.7.4。被测构建为 `79c16b3` 的 x64 Release `2.0.0-beta`。MB 按 1,000,000 字节计算，文件传输上限按 `MAX_FILE_BYTES` 的 512 MiB（536,870,912 字节）计算。[验收指标](../docs/rust-rewrite/REQUIREMENTS.md) · [文件上限](crates/copiago-core/src/files.rs)
+2026-11-24，Windows 11 Pro 26H2 build 26300.9974 x64，20 个逻辑处理器，Rust 1.100.0，Inno Setup 6.7.4。被测构建为 `79c16b3` 的 x64 Release `2.0.0-beta`。MB 按 1,000,000 字节计算，文件传输上限按 `MAX_FILE_BYTES` 的 512 MiB（536,870,912 字节）计算。[验收指标](REQUIREMENTS.md) · [文件上限](../../crates/copiago-core/src/files.rs)
 
 | 指标 | 验收线 | 最终构建实测 | 判定 |
 | --- | --- | --- | --- |
@@ -370,7 +370,7 @@ Measure-CopiaGo $process.Id
 | N-3 已连接空闲 CPU | 平均 < 0.1%，排除 2 s 元数据轮询 | 断线短测 109.375 ms CPU / 122.813 s，折合单逻辑核 0.089058%，整机 0.004453% | 待真机 |
 | N-4 24 h 内存 | 每小时采样，增长 < 2 MB 且无持续增长 | 断线收起后连续 61 点，首末样本相距 120.743 s。专用工作集变化 −139,264 字节，Private Bytes 变化 +77,824 字节 | 待 24 h 真机 |
 
-正式包以 `scripts/build.ps1 -IsccPath` 重新构建。隔离 TestId 实装和卸载均以退出码 0 完成。Release EXE、便携 ZIP 内 EXE 和 TestId 安装的 EXE 三者的 SHA-256 一致，为 `0F14A4012610A726B9358F5B2126D29D907AA688952411E7CD1D4B99C0741792`。ZIP 包括零字节 `portable-data`、`LICENSE` 及三份附带许可证。正式安装包只编译。安装体积为七个文件的 `Length` 之和。[构建和安装说明](README.md#安装包与便携版) · [构建脚本](scripts/build.ps1)
+正式包以 `scripts/build.ps1 -IsccPath` 重新构建。隔离 TestId 实装和卸载均以退出码 0 完成。Release EXE、便携 ZIP 内 EXE 和 TestId 安装的 EXE 三者的 SHA-256 一致，为 `0F14A4012610A726B9358F5B2126D29D907AA688952411E7CD1D4B99C0741792`。ZIP 包括零字节 `portable-data`、`LICENSE` 及三份附带许可证。正式安装包只编译。安装体积为七个文件的 `Length` 之和。[构建和安装说明](../development.md#安装包与便携版) · [构建脚本](../../scripts/build.ps1)
 
 ### 最终 EXE 的本机断线采样
 
@@ -384,13 +384,13 @@ Measure-CopiaGo $process.Id
 | 弹窗隐藏后 | 4,767,744–5,152,768 | 6,856,704–7,823,360 | 15–16 | 9 |
 | 隐藏后的断线短测 | 4,628,480–4,825,088 | 6,787,072–7,213,056 | 5–15 | 61 |
 
-第二次 `--minimized` 静默退出，普通实例启动至原 PID 的历史页可见为 124.25 ms。定向消息打开设置页、收起弹窗并退出，诊断写出 `event=stopped`，退出码 0。独立空数据根以 `--minimized` 启动，出现 `event=ready paired=false`、可见的配对引导和 `state=Setup`，正常退出。两次复验前后，前台窗口和 Windows 剪贴板序列号分别一致。另在本机运行自有托盘图标恢复探针（3.331 ms）、双屏定位（实际均 96 DPI，另模拟 144/192 DPI）和键盘焦点绘制探针。[宿主](crates/copiago-app/src/gui.rs) · [托盘探针](crates/copiago-win/src/tray/tests.rs) · [双屏探针](crates/copiago-ui/src/composition/position/tests/live.rs)
+第二次 `--minimized` 静默退出，普通实例启动至原 PID 的历史页可见为 124.25 ms。定向消息打开设置页、收起弹窗并退出，诊断写出 `event=stopped`，退出码 0。独立空数据根以 `--minimized` 启动，出现 `event=ready paired=false`、可见的配对引导和 `state=Setup`，正常退出。两次复验前后，前台窗口和 Windows 剪贴板序列号分别一致。另在本机运行自有托盘图标恢复探针（3.331 ms）、双屏定位（实际均 96 DPI，另模拟 144/192 DPI）和键盘焦点绘制探针。[宿主](../../crates/copiago-app/src/gui.rs) · [托盘探针](../../crates/copiago-win/src/tray/tests.rs) · [双屏探针](../../crates/copiago-ui/src/composition/position/tests/live.rs)
 
-`cargo fmt --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --workspace --locked` 通过。默认 248 项通过、10 项按原标记忽略。另定向执行 512 MiB 合成文件、Python/Rust 双向历史和上述三个 Windows 实机探针，均通过。512 MiB 合成文件用现行 Debug 测试经分帧、验证、刷盘、发布并读回校验，接收至发布 6,748 ms，含校验 14,104 ms。[文件接收测试](crates/copiago-device/src/pasteboard/file_receive/tests.rs) · [历史互通测试](crates/copiago-core/src/history/tests.rs)
+`cargo fmt --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --workspace --locked` 通过。默认 248 项通过、10 项按原标记忽略。另定向执行 512 MiB 合成文件、Python/Rust 双向历史和上述三个 Windows 实机探针，均通过。512 MiB 合成文件用现行 Debug 测试经分帧、验证、刷盘、发布并读回校验，接收至发布 6,748 ms，含校验 14,104 ms。[文件接收测试](../../crates/copiago-device/src/pasteboard/file_receive/tests.rs) · [历史互通测试](../../crates/copiago-core/src/history/tests.rs)
 
 ### 真机只读复验
 
-仅将真实 Python 1.2.0 同账户的一个 `remote_*.plist` 和 `device-info.bin` 副本置于受保护的临时 `ICB_DATA_DIR`，ACL 只允许当前账户和 SYSTEM。Wi‑Fi 探针未使用 `--write-identifier`，连接探针也未传数据保存、自动挂载或文件请求选项。Apple Mobile Device Service 运行中。原目录的 DDI 缓存存在，手机上的挂载状态本轮未知。[Wi‑Fi 探针](crates/copiago-device/examples/wifi_probe.rs) · [USB 探针](crates/copiago-device/examples/usb_probe.rs) · [连接探针](crates/copiago-device/examples/connection_probe.rs)
+仅将真实 Python 1.2.0 同账户的一个 `remote_*.plist` 和 `device-info.bin` 副本置于受保护的临时 `ICB_DATA_DIR`，ACL 只允许当前账户和 SYSTEM。Wi‑Fi 探针未使用 `--write-identifier`，连接探针也未传数据保存、自动挂载或文件请求选项。Apple Mobile Device Service 运行中。原目录的 DDI 缓存存在，手机上的挂载状态本轮未知。[Wi‑Fi 探针](../../crates/copiago-device/examples/wifi_probe.rs) · [USB 探针](../../crates/copiago-device/examples/usb_probe.rs) · [连接探针](../../crates/copiago-device/examples/connection_probe.rs)
 
 | 本轮探针 | 结果 |
 | --- | --- |
@@ -398,7 +398,7 @@ Measure-CopiaGo $process.Id
 | `usb_probe` | 2 ms 返回 `no USB device found` |
 | `connection_probe --seconds 25` | 在 `Connecting` 和 `Waiting` 间重试，25 s 内没有 `Connected` 事件 |
 
-从 `copiago-rs` 运行。先将 `ICB_DATA_DIR` 指向当前账户可解密的受保护配对副本。
+从仓库根目录运行。先将 `ICB_DATA_DIR` 指向当前账户可解密的受保护配对副本。
 
 ```powershell
 cargo run --release --locked -p copiago-device --example wifi_probe
@@ -408,7 +408,7 @@ cargo run --release --locked -p copiago-device --example connection_probe -- --s
 
 ### 需求第 8 节核对
 
-复验用专用 Windows 测试会话和测试手机，剪贴板样本用合成数据。以 Wi‑Fi 为优先验收链路，USB 用于配对、信任、回退与对应协议步骤。未完成验收的使用场景继续用 Python 1.2.0。[需求第 8 节](../docs/rust-rewrite/REQUIREMENTS.md#8-验收清单与-python-120-对照) · [Python 行为](../source/iphone_clip/)
+复验用专用 Windows 测试会话和测试手机，剪贴板样本用合成数据。以 Wi‑Fi 为优先验收链路，USB 用于配对、信任、回退与对应协议步骤。未完成验收的使用场景继续用 Python 1.2.0。[需求第 8 节](REQUIREMENTS.md#8-验收清单与-python-120-对照) · [Python 行为](https://github.com/xgod1862/CopiaGo/tree/v1.2.0/source/iphone_clip)
 
 | 核对项 | 本轮合成或自动化 | 本轮本机 | 此前阶段实机 | 待验 |
 | --- | --- | --- | --- | --- |
@@ -430,18 +430,18 @@ cargo run --release --locked -p copiago-device --example connection_probe -- --s
 | 原样接管 Python 1.2.0 | 路径选择、未知键、ACL、DPAPI 与历史迁移 | 只读探针使用真实配对副本，未连上 | T-PKG-02 真实安装副本覆盖保留两账户 7 个文件的哈希和 ACL。10 项设置、14 条历史与配对记录可读 | 专用测试安装在同账户升级并沿用原目录，无需重配即连 Wi‑Fi，核对历史、设置和启动项 |
 | 安装包、安装后、托盘、弹窗及 24 h | 体积门禁与合成图像、文件负载测试 | 最终包、隔离实装、断线内存和短测已记录 | M1 headless 版本真机 Wi‑Fi 30 min 和冷启有实测 | 最终 EXE 连机专用工作集、瞬时峰值、冷启、CPU 及 24 h |
 
-历史证据见本文件各章节、[原型报告](../poc-rust/REPORT.md)、[阶段进度](PROGRESS.md) 与 T-PKG-02 集成提交 `79c16b3`。Python 文件、历史、更新和登录启动口径分别来自 [device.py](../source/iphone_clip/device.py)、[history.py](../source/iphone_clip/history.py)、[updater.py](../source/iphone_clip/updater.py) 和 [ui.py](../source/iphone_clip/ui.py)。
+历史证据见本文件各章节、[原型报告](https://github.com/xgod1862/CopiaGo/blob/f9eef674694e8f0e2d8cb010830c53b827cbfd92/poc-rust/REPORT.md)、[阶段进度](PROGRESS.md) 与 T-PKG-02 集成提交 `79c16b3`。Python 文件、历史、更新和登录启动口径分别来自 [device.py](https://github.com/xgod1862/CopiaGo/blob/v1.2.0/source/iphone_clip/device.py)、[history.py](https://github.com/xgod1862/CopiaGo/blob/v1.2.0/source/iphone_clip/history.py)、[updater.py](https://github.com/xgod1862/CopiaGo/blob/v1.2.0/source/iphone_clip/updater.py) 和 [ui.py](https://github.com/xgod1862/CopiaGo/blob/v1.2.0/source/iphone_clip/ui.py)。
 
 ### 问题清单
 
-- **渐进 JPEG 峰值越线。** 同一 Pillow 13.0.0 双色合成图（8000 × 6000，quality 85），用当前源码的独立 Debug 子进程走 `decode_scaled` 并编码为 96 × 72 PNG。基线 JPEG 三次通过，子进程峰值总工作集为 13,058,048–13,066,240 字节。渐进 JPEG 三次均解码成功后触发峰值断言，`K32GetProcessMemoryInfo` 的采样专用工作集为 146,247,680–146,251,776 字节，峰值私有提交为 147,091,456–147,116,032 字节。此场景超 30 MB，最终 GUI 收到真机大图时的峰值待测。[缩略图测试](crates/copiago-win/src/image/tests.rs) · [Microsoft PROCESS_MEMORY_COUNTERS_EX2](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
+- **渐进 JPEG 峰值越线。** 同一 Pillow 13.0.0 双色合成图（8000 × 6000，quality 85），用当前源码的独立 Debug 子进程走 `decode_scaled` 并编码为 96 × 72 PNG。基线 JPEG 三次通过，子进程峰值总工作集为 13,058,048–13,066,240 字节。渐进 JPEG 三次均解码成功后触发峰值断言，`K32GetProcessMemoryInfo` 的采样专用工作集为 146,247,680–146,251,776 字节，峰值私有提交为 147,091,456–147,116,032 字节。此场景超 30 MB，最终 GUI 收到真机大图时的峰值待测。[缩略图测试](../../crates/copiago-win/src/image/tests.rs) · [Microsoft PROCESS_MEMORY_COUNTERS_EX2](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
   - **已修复**：`decode_scaled` 识别渐进 JPEG（SOF2/6/10/14）。WIC 对这类文件也报告可原生缩小，实际仍整幅解码。对无法原生缩小、且超过 6 MP 的图片，改用文件内嵌预览，没有预览时返回 `ImageTooLarge`，弹窗显示通用图片图标。同一 8000 × 6000 渐进样本子进程峰值总工作集 12,087,296 字节、峰值私有提交 2,772,992 字节；基线 JPEG 不变（14,360,576 字节）。复验：用 Pillow `progressive=True` 生成样本，设置 `COPIAGO_PROGRESSIVE_JPEG` 后运行 `cargo test -p copiago-win --lib image::tests::progressive_jpeg_thumbnail_uses_bounded_memory -- --ignored --exact --nocapture`。
-- **仅 HEIC 样本在本机无法准备 Windows 剪贴板数据。** 当前测试读取一个 660 字节合成 HEIC 时返回 `0xc00d5212`。若同一手机条目没有可用 PNG/JPEG 替代，还需评估目标电脑的编解码器及实际粘贴路径。[HEIC 样本测试](crates/copiago-win/src/clipboard/tests.rs) · [替代格式请求](crates/copiago-device/src/pasteboard/content.rs)
+- **仅 HEIC 样本在本机无法准备 Windows 剪贴板数据。** 当前测试读取一个 660 字节合成 HEIC 时返回 `0xc00d5212`。若同一手机条目没有可用 PNG/JPEG 替代，还需评估目标电脑的编解码器及实际粘贴路径。[HEIC 样本测试](../../crates/copiago-win/src/clipboard/tests.rs) · [替代格式请求](../../crates/copiago-device/src/pasteboard/content.rs)
 - **真机证据缺口。** 本轮没有建立 iPhone 会话。Wi‑Fi 冷启、连机 CPU、连机内存、24 h 和第 8 节所列端到端动作仍待验，包括升级后无须重配的首连。短测中专用工作集比收起后的首样本略降，Private Bytes 略升，持续性待长测。
 
 ### Wi‑Fi 冷启动、N-3 与 N-4 复验命令
 
-在专用测试电脑、同一 Windows 账户下，从 `copiago-rs` 开始。测试 iPhone 已配对、解锁、与电脑同一局域网，开发者镜像已挂载。先用前文「GUI 与计数器复验」的步骤创建受保护的 `$fixture` 和对应 `ICB_*` 环境变量。跳过生成虚构配对记录、写断线设置和启动，改为执行下方命令。`$fixture` 应是新建的空测试目录。源路径选择该账户在专用测试机的 Python 1.2.0 测试数据根。采样时保持测试设备在线、托盘模式、无复制或其他交互。每次冷启动测试用一个新隔离命名空间、诊断文件和进程。
+在专用测试电脑、同一 Windows 账户下，从仓库根目录开始。测试 iPhone 已配对、解锁、与电脑同一局域网，开发者镜像已挂载。先用前文「GUI 与计数器复验」的步骤创建受保护的 `$fixture` 和对应 `ICB_*` 环境变量。跳过生成虚构配对记录、写断线设置和启动，改为执行下方命令。`$fixture` 应是新建的空测试目录。源路径选择该账户在专用测试机的 Python 1.2.0 测试数据根。采样时保持测试设备在线、托盘模式、无复制或其他交互。每次冷启动测试用一个新隔离命名空间、诊断文件和进程。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -513,7 +513,7 @@ $lateEvents = @($events | Select-Object -Skip ($firstWiFi + 1) | Where-Object {
 }
 ```
 
-冷启动阈值为 3,000 ms，计时包含进程启动和 50 ms 间隔的轮询探测。N-4 核对同一 PID 的 25 个点、采样时段 ≥ 86,400 s、专用工作集末值减初值严格小于 2,000,000 字节，并检查小时序列是否持续上涨。Private Bytes 记录供交叉检查。诊断若显示断线、重连、弹窗或复制活动，按实际条件记录并另取稳定空闲样本。N-3 可先从同一 Wi‑Fi 空闲进程取一段累计 CPU 差值除以实际墙钟时间。命令报告的 CPU 包含 2 s 轮询。若含轮询的平均值已低于 0.1%，可用作上界。若达到或超过阈值，需另测并剔除轮询开销。采样完成后从托盘退出隔离实例，核对诊断中的 `event=stopped`。[需求 N-1、N-3、N-4](../docs/rust-rewrite/REQUIREMENTS.md#5-非功能需求) · [Microsoft Get-Counter](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.diagnostics/get-counter?view=powershell-7.5)
+冷启动阈值为 3,000 ms，计时包含进程启动和 50 ms 间隔的轮询探测。N-4 核对同一 PID 的 25 个点、采样时段 ≥ 86,400 s、专用工作集末值减初值严格小于 2,000,000 字节，并检查小时序列是否持续上涨。Private Bytes 记录供交叉检查。诊断若显示断线、重连、弹窗或复制活动，按实际条件记录并另取稳定空闲样本。N-3 可先从同一 Wi‑Fi 空闲进程取一段累计 CPU 差值除以实际墙钟时间。命令报告的 CPU 包含 2 s 轮询。若含轮询的平均值已低于 0.1%，可用作上界。若达到或超过阈值，需另测并剔除轮询开销。采样完成后从托盘退出隔离实例，核对诊断中的 `event=stopped`。[需求 N-1、N-3、N-4](REQUIREMENTS.md#5-非功能需求) · [Microsoft Get-Counter](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.diagnostics/get-counter?view=powershell-7.5)
 
 ## M5 · 审查后最终 x64 复验
 
@@ -539,7 +539,7 @@ $lateEvents = @($events | Select-Object -Skip ($firstWiFi + 1) | Where-Object {
 
 ## 文件实时传输进度
 
-2026-11-25，Windows 11 Pro 26H2 build 26300.9974 x64、Rust 1.100.0、NTFS 临时输出目录。基线为包含 #15 的主分支提交 `7e3a6f7`。用 Release 探针对 `thresholdData` 走相同的 XPC 流式接收器。每组 5 次，交替运行基线、实时进度版及实时进度版的 TCP 回环，30 次均通过落盘字节数和 SHA-256 校验。[探针](crates/copiago-device/examples/file_bench.rs)
+2026-11-25，Windows 11 Pro 26H2 build 26300.9974 x64、Rust 1.100.0、NTFS 临时输出目录。基线为包含 #15 的主分支提交 `7e3a6f7`。用 Release 探针对 `thresholdData` 走相同的 XPC 流式接收器。每组 5 次，交替运行基线、实时进度版及实时进度版的 TCP 回环，30 次均通过落盘字节数和 SHA-256 校验。[探针](../../crates/copiago-device/examples/file_bench.rs)
 
 | 路径 | 样本 MiB | 接收吞吐 MiB/s（中位数） | 含同步落盘 MiB/s 中位数 | 最大工作集峰值 B | 每次进度事件数 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -550,7 +550,7 @@ $lateEvents = @($events | Select-Object -Skip ($firstWiFi + 1) | Where-Object {
 | 实时进度 · TCP 回环 | 100 | 315.18–373.31（362.37） | 308.48 | 8,957,952 | 3 |
 | 实时进度 · TCP 回环 | 500 | 378.39–387.70（384.39） | 252.01 | 8,962,048 | 8 |
 
-接收时间含模拟对端处理、协议解帧和缓冲写入。同步落盘计入 flush 和 `sync_all`，读回散列校验单独计时。工作集为探针进程，TCP 回环通过本机地址 `127.0.0.1`。进度计数包含 0% 和 100%。分帧测试覆盖中间进度、填充排除和频率限制，另通过 512 MiB 上限的完整落盘与散列校验。Windows 原生历史窗口以 96 DPI 渲染了 40% 的合成文件卡片。[接收测试](crates/copiago-device/src/pasteboard/file_transfer/simulation/tests.rs) · [落盘测试](crates/copiago-device/src/pasteboard/file_receive/tests.rs) · [文件卡片示例](crates/copiago-ui/examples/history_page.rs)
+接收时间含模拟对端处理、协议解帧和缓冲写入。同步落盘计入 flush 和 `sync_all`，读回散列校验单独计时。工作集为探针进程，TCP 回环通过本机地址 `127.0.0.1`。进度计数包含 0% 和 100%。分帧测试覆盖中间进度、填充排除和频率限制，另通过 512 MiB 上限的完整落盘与散列校验。Windows 原生历史窗口以 96 DPI 渲染了 40% 的合成文件卡片。[接收测试](../../crates/copiago-device/src/pasteboard/file_transfer/simulation/tests.rs) · [落盘测试](../../crates/copiago-device/src/pasteboard/file_receive/tests.rs) · [文件卡片示例（v1.4.0）](https://github.com/xgod1862/CopiaGo/blob/v1.4.0/copiago-rs/crates/copiago-ui/examples/history_page.rs)
 
 复测使用上面 M2 大文件压测所列的临时 `ICB_DATA_DIR`。构建 `cargo build --release --locked -p copiago-device --example file_bench` 后，分别运行 `file_bench.exe simulate threshold 100` 和 `file_bench.exe loopback threshold 100`，再将样本改为 500 MiB。每项应得到正确的 `bytes` 和 `sha256_match=true`。文件卡片可用 `cargo run --locked -p copiago-ui --example history_page -- transfer 160 120 --timed` 查看。
 

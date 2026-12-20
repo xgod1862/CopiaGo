@@ -40,8 +40,8 @@ Mac 独立合并了原版和逐项保存版，反馈已用系统签名、导入�
 在仓库根目录用 Python 3.10+ 标准库运行，第二个命令的参数应是不存在的新目录。
 
 ```sh
-python3 -B copiago-rs/scripts/test_file_shortcut.py
-python3 -B copiago-rs/scripts/build_file_shortcut.py copiago-rs/target/shortcut-v2
+python3 -B scripts/test_file_shortcut.py
+python3 -B scripts/build_file_shortcut.py target/shortcut-v2
 ```
 
 生成器只写本地未签名 plist 和 Mac ZIP。归档中包含未签名工作流、SHA-256 清单和可检查的脚本。Mac 解压后运行 `/bin/zsh Sign.command`，调用系统 `shortcuts sign --mode anyone`，生成独立输出目录并打开导入页。加 `--no-open` 可只签名。Apple 签名时会收到一份工作流用于验证。脚本不创建分享链接，不会自动删除或替换已有指令。

@@ -1,6 +1,8 @@
 # Local installations, build output, and distribution packages
 /app/
 /build/
+# Cargo also leaves build output in older checkouts and nested workspaces.
+target/
 /dist/
 /release/
 /source/build/

@@ -34,7 +34,7 @@
 
 ## Windows 操作与对照
 
-1. 按[Windows 联调清单](roadmap-windows.md)完成本地构建、隔离配对和原版自动保存对照。退出应用后，从仓库根目录运行 `.\copiago-rs\scripts\roadmap-qa.ps1 -Mode Batch`。沿用原来的 `-RunId`。
+1. 按[Windows 联调清单](roadmap-windows.md)完成本地构建、隔离配对和原版自动保存对照。退出应用后，从仓库根目录运行 `.\scripts\roadmap-qa.ps1 -Mode Batch`。沿用原来的 `-RunId`。
 2. 在「设置 → 电脑 → iPhone」关闭电脑历史，开启自动保存。解锁 iPhone，先复制一段便于辨认的文字。从托盘「发送文件」选一份中文名 TXT 和一个 0 字节文件，点「发送到 iPhone」。只应启动一次副本。核对手机剪贴板、保存目录、名称、大小及实际内容。空文件必须是 0 字节，不能用空格代替。确认两项稳定后再试 20、128 项，混入 PDF、视频及大文件。验证文件可直接打开、视频能播放到结尾，电脑历史无新增。
 3. 在两个子目录放同名、内容不同的 TXT，用选择窗口搜索共同文件名，选中两个结果。第二项应在扩展名前带 ` (2)`，单项重试仍用该名。另在手机目标目录预放同名测试文件，保留已知内容。记录实际弹窗、自动改名或中止情况。发现静默覆盖立即停止扩大测试。只用可丢弃的样本。
 4. 分别用 USB 和无线实测，按托盘实际连接方式记录。开启电脑向手机的文字和图片同步，传输过程中双向复制文字、图片，核对同步和前台打断。检查本地诊断的 `event=file_batch`，同一任务应只有一次 `stage=launch`，之后为 `manifest`、逐项 `item` 和汇总 `finished`。对照 `event=file_upload` 的发送确认与回执原因。检查没有批量 ZIP 打包阶段、临时包、明文名称、路径、地址、凭据或正文。不要分享原始清单。
@@ -49,6 +49,6 @@
 
 ## 自动化边界
 
-在 `copiago-rs` 运行 `cargo test --workspace --locked`。Mac 原生测试用两个内存隧道端点和真实文件句柄模拟清单、逐项下载、传输确认及回执，另测实验分流和重名。Windows 交叉编译命令为 `cargo test --workspace --target x86_64-pc-windows-gnu --no-run --locked`。Windows 本机另运行 `cargo test --workspace --locked` 核验文件锁和重试校验。
+在仓库根目录运行 `cargo test --workspace --locked`。Mac 原生测试用两个内存隧道端点和真实文件句柄模拟清单、逐项下载、传输确认及回执，另测实验分流和重名。Windows 交叉编译命令为 `cargo test --workspace --target x86_64-pc-windows-gnu --no-run --locked`。Windows 本机另运行 `cargo test --workspace --locked` 核验文件锁和重试校验。
 
 模拟客户端会主动构造回执。它无法证明 iOS 实际保存、零字节响应处理、覆盖策略、权限提示、循环稳定性或 USB 和无线表现。所有真机项待测，未通过前保留整包 ZIP 默认值。

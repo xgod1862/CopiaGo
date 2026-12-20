@@ -48,7 +48,7 @@
 
 ## 最终构建与目标
 
-最终 x64 Release 为 `2.0.0-beta`。体积按十进制 MB，内存按进程专用工作集。安装后体积来自隔离 TestId 实装，含卸载器及许可证。托盘使用真实 Wi-Fi，弹窗取连机及双来源各 50 条合成历史两组采样的最高值。 [需求第 1 节与 F-PKG-4](../docs/rust-rewrite/REQUIREMENTS.md) · [最终实测](METRICS.md)
+最终 x64 Release 为 `2.0.0-beta`。体积按十进制 MB，内存按进程专用工作集。安装后体积来自隔离 TestId 实装，含卸载器及许可证。托盘使用真实 Wi-Fi，弹窗取连机及双来源各 50 条合成历史两组采样的最高值。 [需求第 1 节与 F-PKG-4](REQUIREMENTS.md) · [最终实测](METRICS.md)
 
 | 指标 | 目标 | 最终实测 | 判定 |
 | --- | ---: | ---: | --- |
@@ -59,7 +59,7 @@
 | 打开弹窗专用工作集 | ≤ 20 MB | 12,238,848 B | 两组最高，连机 6,991,872 B |
 | Wi-Fi 冷启动到连上 | ≤ 3 s | 1,818.91–2,250.59 ms | 5 次通过，中位 2,148.69 ms |
 
-便携 ZIP 为 1,900,112 B。构建、ZIP 内和实装 EXE 的 SHA-256 一致。隔离实装、卸载及重复安装的启动选项通过。真实 Python 1.2.0 副本升级后可读 10 项设置、两侧共 14 条历史及实际 DPAPI 配对记录。同一 Windows 账户用升级保留的数据在 3,177.88 ms 连上 Wi-Fi，无需重新配对。这次升级数据首连超过 3 秒参考线。 [最终实测](METRICS.md) · [升级步骤](README.md#从-python-120-覆盖升级)
+便携 ZIP 为 1,900,112 B。构建、ZIP 内和实装 EXE 的 SHA-256 一致。隔离实装、卸载及重复安装的启动选项通过。真实 Python 1.2.0 副本升级后可读 10 项设置、两侧共 14 条历史及实际 DPAPI 配对记录。同一 Windows 账户用升级保留的数据在 3,177.88 ms 连上 Wi-Fi，无需重新配对。这次升级数据首连超过 3 秒参考线。 [最终实测](METRICS.md) · [升级步骤](../development.md#从-python-120-覆盖升级)
 
 连机托盘采样 91 点，首末相隔 181.11 s，诊断未见重连或剪贴板同步事件。CPU 含元数据轮询约占单个逻辑处理器 0.0933%，本次低于 0.1%。最终版 24 小时稳定性未测。M1 headless 原先的真机冷启中位为 1.923 s。 [阶段及最终实测](METRICS.md)
 
@@ -69,7 +69,7 @@
 
 ### 建立隔离环境
 
-在仓库的 `copiago-rs` 目录打开 PowerShell。下面的命令构建 Release 并准备只有当前用户和 SYSTEM 可访问的临时目录。配对、历史、设置、下载和文件接收均使用该目录。使用专用 iPhone 和 Windows 测试会话，写入前备份两端原剪贴板的全部格式，测试后恢复。自动往返用原剪贴板可验证为空的专用设备。
+在仓库根目录打开 PowerShell。下面的命令构建 Release 并准备只有当前用户和 SYSTEM 可访问的临时目录。配对、历史、设置、下载和文件接收均使用该目录。使用专用 iPhone 和 Windows 测试会话，写入前备份两端原剪贴板的全部格式，测试后恢复。自动往返用原剪贴板可验证为空的专用设备。
 
 ```powershell
 $env:RUSTUP_HOME = 'E:\rust\rustup'
@@ -93,10 +93,10 @@ $env:ICB_DIAGNOSTIC_FILE = Join-Path $testRoot 'diagnostic.log'
 
 ### 安装和覆盖升级
 
-- [ ] 在 `copiago-rs` 下运行 `./scripts/build.ps1 -IsccPath $isccExe`，将 `$isccExe` 设为本机 ISCC.exe 的完整路径。预期 `target/packages` 生成 x64 安装包和便携 ZIP。用 `Get-Item` 核对安装包不超过 6,000,000 字节，用 `Expand-Archive` 解压到临时目录，确认 EXE 旁有零字节 `portable-data`，运行便携 EXE 的 `--help` 应正常退出。
+- [ ] 在仓库根目录运行 `./scripts/build.ps1 -IsccPath $isccExe`，将 `$isccExe` 设为本机 ISCC.exe 的完整路径。预期 `target/packages` 生成 x64 安装包和便携 ZIP。用 `Get-Item` 核对安装包不超过 6,000,000 字节，用 `Expand-Archive` 解压到临时目录，确认 EXE 旁有零字节 `portable-data`，运行便携 EXE 的 `--help` 应正常退出。
 - [ ] 运行 `$testApp = Join-Path $testRoot 'app'`，再用 `./scripts/build.ps1 -IsccPath $isccExe -TestId $fixtureId -TestInstallDir $testApp` 构建测试安装器。运行 `target/packages/CopiaGo-Test-*.exe` 并选择同一目录。预期错误 `/DIR` 被拒绝，安装后的 `Get-ChildItem -LiteralPath $testApp -Recurse -File | Measure-Object Length -Sum` 不超过 12,000,000 字节，包含卸载器。用同目录的卸载器复核静默卸载后保留测试数据。
 - [ ] 在无 MSVC 开发工具和 Redistributable 的 Windows x64 测试机运行便携 `copiago.exe --help`，预期退出码 0。按独立 TestId 测首次安装与取消登录启动，预期仅移除当前测试安装项。可在构建机用 `dumpbin /IMPORTS` 复核 PE 导入。
-- [ ] 在专用测试 Windows 同一账户中，用 Python 1.2.0 完成一次配对并保存两个来源的已知历史及设置。把旧安装副本放进隔离测试安装目录，按上一步用同一 `TestId` 和目录执行覆盖。预期只关闭该目录旧进程，清理旧 EXE 和 `_internal`，保留账户数据。用 `Get-FileHash -Algorithm SHA256` 对比升级前后的隔离文件。已安装的 Rust 使用临时账户数据副本启动，预期无需重新配对即显示「已连接（无线）」并可读两侧历史。正式覆盖与 Run 开关的实际复核在专用测试账户按 [README](README.md#从-python-120-覆盖升级) 执行。
+- [ ] 在专用测试 Windows 同一账户中，用 Python 1.2.0 完成一次配对并保存两个来源的已知历史及设置。把旧安装副本放进隔离测试安装目录，按上一步用同一 `TestId` 和目录执行覆盖。预期只关闭该目录旧进程，清理旧 EXE 和 `_internal`，保留账户数据。用 `Get-FileHash -Algorithm SHA256` 对比升级前后的隔离文件。已安装的 Rust 使用临时账户数据副本启动，预期无需重新配对即显示「已连接（无线）」并可读两侧历史。正式覆盖与 Run 开关的实际复核在专用测试账户按 [开发指南](../development.md#从-python-120-覆盖升级) 执行。
 - [ ] 在专用 Windows 测试账户与临时安装目录复验自动迁移，将测试进程的 `LOCALAPPDATA` 指向受保护的临时目录，在其 `iPhoneClipboardPrototype` 放入配对与历史副本。保持安装副本的账户数据为空，仅在专用测试会话设 `$env:LOCALAPPDATA = $testRoot`，执行 `Remove-Item Env:ICB_DATA_DIR,Env:ICB_INSTANCE_NAMESPACE`，再用 `Start-Process -FilePath (Join-Path $testApp 'copiago.exe')` 启动隔离安装版。预期既有设置、历史及配对可直接使用，源目录以 `iPhoneClipboardPrototype.before-rust-upgrade` 保留备份。故意用测试权限使复制失败后，预期继续读取原目录而且无半成品发布。完成后退出测试应用并关闭这个 PowerShell 会话，普通复验另开会话使用隔离环境。
 
 ### 初次配对、Wi-Fi 优先与恢复
@@ -183,7 +183,7 @@ Get-Counter -Counter $paths -SampleInterval 3600 -MaxSamples 25 -ErrorAction Sil
 
 ### 构建与旧版数据的附加复核
 
-- [ ] 在 `copiago-rs` 执行 `cargo fmt --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --workspace --locked` 和 `cargo deny --locked check licenses`。预期全绿。GPL 拒绝门禁按 M0 PR 在临时 workspace 副本引入 GPL 测试依赖复验，预期 `error[rejected]`。 [M0 工程验收](https://github.com/xgod1862/CopiaGo/pull/9)
+- [ ] 在仓库根目录执行 `cargo fmt --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --workspace --locked` 和 `cargo deny --locked check licenses`。预期全绿。GPL 拒绝门禁按 M0 PR 在临时 workspace 副本引入 GPL 测试依赖复验，预期 `error[rejected]`。 [M0 工程验收](https://github.com/xgod1862/CopiaGo/pull/9)
 - [ ] 执行 `(Get-Item ./target/release/copiago.exe).VersionInfo`，预期产品为 `CopiaGo`，版本 `2.0.0-beta`。在可运行 `mt.exe` 的 Windows SDK 终端用 `mt.exe -nologo '-inputresource:target\release\copiago.exe;#1' '-out:target\copiago-extracted.manifest'`，再用 `mt.exe -nologo -manifest target\copiago-extracted.manifest -validate_manifest`，预期解析成功。 [资源验收](https://github.com/xgod1862/CopiaGo/pull/8)
 - [ ] 对当前 Windows 账户的只读旧设置或其副本，执行 `cargo test -p copiago-core --lib settings::tests::reads_installed_python_settings -- --ignored --exact`，预期 1 项通过。执行 `cargo test -p copiago-core icacls_confirms_only_user_and_system_and_inheritance` 与 `cargo test -p copiago-core reads_python_compatible_powershell_fixture`，预期 ACL 和 DPAPI 的示例复验通过。 [数据路径验收](https://github.com/xgod1862/CopiaGo/pull/9)
 
@@ -192,4 +192,4 @@ Get-Counter -Counter $paths -SampleInterval 3600 -MaxSamples 25 -ErrorAction Sil
 - 台账无「阻塞」任务。后续优先复验 USB 信任与回退、双向剪贴板、真机挂载、实际睡眠与网络切换，以及持续 24 小时连机采样。 [M5 真机实测](METRICS.md)
 - 48 MP 基线 JPEG 缩略图和透明度通过。渐进 JPEG 的独立 Debug 探针三次超过 30 MB，采样专用工作集最高 146,251,776 B。应复现正式 EXE 端到端峰值并控制缩略图开销。仅有 HEIC 的样本在本机返回 `0xc00d5212`，先核对真实来源能否提供同条目的 PNG/JPEG，剩余样本再评估解码支持。 [图片问题清单](METRICS.md) · [M2](https://github.com/xgod1862/CopiaGo/pull/11)
 - 断线期间复制的小文件在重连时仍按 Python 的开关与大小阈值自动接收，可能覆盖随后在 Windows 复制的内容。更新检查同样沿用 Python 稳定版本规则，`2.0.0-beta` 无更新提示。 [文件验收](https://github.com/xgod1862/CopiaGo/pull/11) · [更新验收](https://github.com/xgod1862/CopiaGo/pull/13)
-- 旧开发布局迁移后保留当前账户的来源备份，失败时回到旧目录。x64 候选包为未签名本地构建，发行前可接入预留签名并补齐 Rust 传递依赖声明。已用导入表和本机实装核对静态 CRT。干净 Windows x64 和 ARM64 安装待复验。 [安装与签名](README.md) · [最终实测](METRICS.md)
+- 旧开发布局迁移后保留当前账户的来源备份，失败时回到旧目录。x64 候选包为未签名本地构建，发行前可接入预留签名并补齐 Rust 传递依赖声明。已用导入表和本机实装核对静态 CRT。干净 Windows x64 和 ARM64 安装待复验。 [安装与签名](../development.md) · [最终实测](METRICS.md)

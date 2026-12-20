@@ -4,15 +4,14 @@ on:
   pull_request:
     # Stacked PRs target the preceding feature branch until it lands on main.
     branches: [main, 'codex/pr-*']
-    paths:
-      - 'copiago-rs/**'
-      # Changes to this workflow must run it, or they reach main unverified.
-      - '.github/workflows/rust.yml'
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   push:
     branches: [main]
-    paths:
-      - 'copiago-rs/**'
-      - '.github/workflows/rust.yml'
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
 
 permissions:
   contents: read
@@ -31,10 +30,6 @@ jobs:
     name: Rust format and licenses
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: copiago-rs
-
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,7 +56,6 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: copiago-rs
 
     steps:
       - name: Check out
@@ -72,7 +66,6 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: copiago-rs -> target
           # Pull requests restore main's cache but never save their own, so they cannot evict it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

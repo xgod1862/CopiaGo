@@ -30,4 +30,4 @@
 
 # Third-party license texts are kept byte-for-byte as shipped upstream, CRLF and mixed endings
 # included. They are bundled with the installer and must not be rewritten.
-copiago-rs/installer/licenses/** -text
+installer/licenses/** -text

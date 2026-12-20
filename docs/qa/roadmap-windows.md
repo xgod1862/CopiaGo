@@ -1,15 +1,15 @@
 # Windows 与 iPhone 联调清单
 
-适用于[文件传输与无线连接路线图](../../../docs/roadmap.md)的开发版本。先记录 Windows 版本、iOS 版本、连接方式、构建来源及启用的实验。每轮只运行一个 CopiaGo 实例，使用专用测试手机和无敏感信息的样本。手动粘贴和原版小文件路径会改写手机剪贴板。
+适用于[文件传输与无线连接路线图](../roadmap.md)的开发版本。先记录 Windows 版本、iOS 版本、连接方式、构建来源及启用的实验。每轮只运行一个 CopiaGo 实例，使用专用测试手机和无敏感信息的样本。手动粘贴和原版小文件路径会改写手机剪贴板。
 
 ## 从源码开始
 
-第一次接手先读[分支背景和待验进度](../../../docs/windows-handoff.md)。Windows x64 需要 Git、rustup、MSVC Build Tools 和 Windows SDK。仓库在 `copiago-rs` 锁定 Rust 1.100.0、Clippy、rustfmt 与依赖版本。以下 PowerShell 命令从仓库根目录执行。无需 Inno Setup、安装器或本机以外的测试包。
+第一次接手先读[分支背景和待验进度](../windows-handoff.md)。Windows x64 需要 Git、rustup、MSVC Build Tools 和 Windows SDK。仓库根目录的 `rust-toolchain.toml` 和 `Cargo.lock` 锁定 Rust 1.100.0、Clippy、rustfmt 与依赖版本。以下 PowerShell 命令从仓库根目录执行。无需 Inno Setup、安装器或本机以外的测试包。
 
 ```powershell
 git status --short --branch
 git rev-parse HEAD
-.\copiago-rs\scripts\roadmap-qa.ps1 -Mode Check
+.\scripts\roadmap-qa.ps1 -Mode Check
 ```
 
 检查通过后，记录输出的 `Samples` 和 `Executable` 两个路径。每次检查都建一份全新的样本目录。默认使用 `%LOCALAPPDATA%\CopiaGo-Roadmap-QA\first`，其中 `data` 存放隔离的配对、设置和日志。要另起一套测试，可给下列所有命令附加相同的 `-RunId`，例如 `-RunId wifi2`。不同 run 之间不要复制配对文件。
@@ -19,7 +19,7 @@ git rev-parse HEAD
 先从托盘退出所有 CopiaGo 实例，检查任务管理器中进程已结束。首次运行下方命令，换模式时替换最后一个参数。启动器只在启动子进程时设置开关，运行结束后还原调用者环境。出现「已启动」仅说明进程已创建，还需在托盘确认连接和实际发送。
 
 ```powershell
-.\copiago-rs\scripts\roadmap-qa.ps1 -Mode Baseline
+.\scripts\roadmap-qa.ps1 -Mode Baseline
 ```
 
 | 模式 | 启用的实验变量（值为 `1`，其余为 `0`） | 自动保存使用的快捷指令 |
@@ -40,11 +40,8 @@ git rev-parse HEAD
 
 ```powershell
 $samples = Join-Path $env:TEMP ("CopiaGo-video-" + [Guid]::NewGuid().ToString('N'))
-Push-Location copiago-rs
-try {
-    cargo run --locked -p copiago-app --example roadmap_samples -- $samples --large
-    if ($LASTEXITCODE -ne 0) { throw 'Sample generation failed' }
-} finally { Pop-Location }
+cargo run --locked -p copiago-app --example roadmap_samples -- $samples --large
+if ($LASTEXITCODE -ne 0) { throw 'Sample generation failed' }
 $samples
 ```
 
@@ -53,7 +50,6 @@ $samples
 脚本受限时，在单独的 PowerShell 窗口执行以下命令。确认 `rustc -vV` 的 host 为 `x86_64-pc-windows-msvc`，每步成功后再继续。手动模式与脚本模式任选一种。
 
 ```powershell
-Set-Location copiago-rs
 rustc -vV
 $env:COPIAGO_BATCH = '0'
 $env:COPIAGO_RECEIPT = '0'
@@ -115,9 +111,9 @@ cargo test -p copiago-win --locked clipboard::tests::native_clipboard_round_trip
 
 ## 诊断统计
 
-不接手机时可从仓库根目录运行 `.\copiago-rs\scripts\test-transfer-diagnostics.ps1`。脚本用内存隧道比较 128 项批次在默认和详细模式下的日志量，核对原始序号、确认回执和故障分类。日志写在 `copiago-rs/target/diagnostic-tests` 下。单项传输看 `transport_result`，手机保存看 `save`。即使 `transport_result=ok`，也可能出现 `save=failed` 或 `save=unconfirmed`。
+不接手机时可从仓库根目录运行 `.\scripts\test-transfer-diagnostics.ps1`。脚本用内存隧道比较 128 项批次在默认和详细模式下的日志量，核对原始序号、确认回执和故障分类。日志写在 `target/diagnostic-tests` 下。单项传输看 `transport_result`，手机保存看 `save`。即使 `transport_result=ok`，也可能出现 `save=failed` 或 `save=unconfirmed`。
 
-同一进程中分别走一次剪贴板和隧道发送后，执行 `log` 检查脚本 `.\copiago-rs\scripts\test-roadmap-log.ps1`，使用与启动器相同的 `-RunId`。仅测一种路径时指定 `-Expected Inline` 或 `-Expected Upload`。在当前日志最近一次启动后，检查剪贴板的 `file_push stage=prepared` 和隧道的 `file_upload stage=queued` 是否带入队时的连接方式，筛查部分路径、地址和凭据特征。轮换后只能检查保留的片段。脚本只输出计数，不能替代完整隐私检查、实际传输和手机保存验证。
+同一进程中分别走一次剪贴板和隧道发送后，执行 `log` 检查脚本 `.\scripts\test-roadmap-log.ps1`，使用与启动器相同的 `-RunId`。仅测一种路径时指定 `-Expected Inline` 或 `-Expected Upload`。在当前日志最近一次启动后，检查剪贴板的 `file_push stage=prepared` 和隧道的 `file_upload stage=queued` 是否带入队时的连接方式，筛查部分路径、地址和凭据特征。轮换后只能检查保留的片段。脚本只输出计数，不能替代完整隐私检查、实际传输和手机保存验证。
 
 启动器会打印日志路径。以下示例按默认 `RunId` 统计各事件行数，使用其他目录时替换路径。事件行数不能当作任务数或成功率。
 
@@ -147,7 +143,7 @@ $events | ForEach-Object {
 
 1. 生成报告时从新到旧扫描两份日志。优先列出最近 20 类异常，按事件、阶段、原因、错误码等稳定字段分组。重复记录的 `occurrences`、`first`、`last` 表示保留范围内的事件次数及首末 UTC 时间，示例取最新一条。一个任务可能产生多种事件，不能直接用事件次数推算失败任务数。
 2. 用剩余空间按时间顺序附上最近最多 100 行其他记录。异常长的字段会标注 `...`。旧协议的常规 `save=unconfirmed` 不单独判错。完整批次的逐项统计需查本机日志，离线脚本中的 48 KiB 限制只适用于 128 项样本在本地的日志量。
-3. 复验时在 `copiago-rs` 下运行 `cargo test --locked -p copiago-core diagnostic::tests` 和 `cargo test --locked -p copiago-app --bin copiago gui::report`，覆盖轮换、重复异常、脱敏和 UTF-8 边界。
+3. 复验时在仓库根目录运行 `cargo test --locked -p copiago-core diagnostic::tests` 和 `cargo test --locked -p copiago-app --bin copiago gui::report`，覆盖轮换、重复异常、脱敏和 UTF-8 边界。
 
 用当前进程的启动记录和任务编号关联日志。不要把跨进程相同编号混成同一任务。正文传输完成、手机保存成功与用户核对内容分别记录。诊断日志最多保留当前和上一份，轮换前及时记录所需阶段。仅汇报固定类别、计数、耗时及复现步骤，勿附文件名、地址、配对记录或原文。
 

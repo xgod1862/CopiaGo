@@ -23,8 +23,9 @@
 
 ### 1.1 代码、构建与工具
 
+在仓库根目录打开 PowerShell。重写期的进度、交付报告与实测指标见 [Rust 重写记录](../rust-rewrite/)。
+
 ```powershell
-cd <仓库根目录>\copiago-rs
 git switch main; git pull --ff-only
 git log --oneline -5      # 应包含 PR #23（69ab27b）和 PR #24 的合并提交
 cargo build --workspace --release --locked

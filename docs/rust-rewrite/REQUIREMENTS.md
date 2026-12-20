@@ -1,5 +1,7 @@
 # CopiaGo Rust 版开发需求文档
 
+> 这份文档记录从 Python 迁移到 Rust 时的需求。目录示例已更新到当前布局，日常构建与测试请看[开发指南](../development.md)。
+
 版本：v1.0（2026-11-23）
 依据：`poc-rust/REPORT.md`（协议原型与动画演示的实测结论）、Python 版 1.2.0 源码（`source/iphone_clip/`）
 配套：`docs/rust-rewrite/TASKS.md`（可直接分派给编码代理的任务卡）
@@ -55,10 +57,10 @@ Python 版瘦身后：安装包 25 MB、安装后 74 MB、连上手机空闲约 
 
 ### 3.1 仓库与 crate 划分
 
-新建 Cargo workspace `copiago-rs/`（仓库根目录下，与 `source/` 并列；`poc-rust/` 保留作参考，不并入）：
+仓库根目录是 Cargo 工作区。旧版 Python 源码和协议原型保留在 Git 历史中。
 
 ```
-copiago-rs/
+./
   Cargo.toml                # workspace，统一 profile：opt-level="z", lto, codegen-units=1, strip, panic="abort"
   crates/
     copiago-core/           # 纯逻辑，无 Win32 UI：模型、设置、历史、文件、i18n、数据目录、DPAPI 封装
@@ -67,7 +69,8 @@ copiago-rs/
     copiago-win/            # Windows 集成：剪贴板读写/监听、托盘、开机启动、单实例、通知气泡、WinHTTP
     copiago-ui/             # Composition + D2D 弹窗、动画工具、设置页
     copiago-app/            # 可执行文件：组装、线程模型、事件循环
-  xtask/ 或 scripts/        # 打包、安装器、体积/内存检查脚本
+  scripts/                  # 构建、打包和联调脚本
+  installer/                # Inno Setup 安装器和第三方许可
 ```
 
 依赖方向：`app → ui, win, device, ddi, core`；`device, ddi, ui, win → core`；`core` 不依赖其他 crate。`core` 和 `device` 的核心逻辑要能在没有手机的情况下单测（用 trait 抽象设备）。
@@ -301,7 +304,7 @@ copiago-rs/
 
 | 编号 | 需求 |
 |---|---|
-| N-1 | 指标见第 1 节表格，每个阶段结束都要实测并写入 `copiago-rs/METRICS.md`（测法与 REPORT 一致：`Get-Counter '\Process(copiago)\Working Set - Private'`、Private Bytes、线程数）。 |
+| N-1 | 指标见第 1 节表格，每个阶段结束都要实测并写入 [METRICS.md](METRICS.md)（测法与 REPORT 一致：`Get-Counter '\Process(copiago)\Working Set - Private'`、Private Bytes、线程数）。 |
 | N-2 | 支持 Windows 10 21H2+ 与 Windows 11，x64；ARM64 作为后续目标，代码中不得写死 x64。 |
 | N-3 | 空闲 CPU：已连接且无复制时，平均 < 0.1%（2 s 元数据轮询除外）。 |
 | N-4 | 连续运行 24 h，内存无持续增长（每小时采样一次，增长 < 2 MB）。 |

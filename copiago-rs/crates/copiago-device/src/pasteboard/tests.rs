@@ -711,6 +711,125 @@ fn timed_commands(
 }
 
 #[tokio::test(start_paused = true)]
+async fn notification_loss_keeps_polling_and_resumes_delivery_on_the_same_session() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "baseline"))
+        .answer(PullPolicy::AllPromised, text_at(1, "healthy"))
+        .answer(PullPolicy::AllPromised, text_at(2, "poll"))
+        .answer(PullPolicy::AllPromised, text_at(2, "poll"))
+        .answer(PullPolicy::PromiseSecondary, text_at(2, "poll"))
+        .answer(PullPolicy::AllPromised, text_at(3, "notification"))
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "notification"));
+    let started = Instant::now();
+    let mut attempts = 0;
+    let mut connected = 0;
+    let mut received = Vec::new();
+    watch_read_only(
+        &mut backend,
+        async || {
+            attempts += 1;
+            match attempts {
+                1 => {
+                    sleep(Duration::from_millis(50)).await;
+                    Err(PasteboardError::NotificationsClosed)
+                }
+                2 => Err(PasteboardError::NotificationsUnavailable),
+                3 => Ok(NOTIFICATIONS[0].into()),
+                _ => pending().await,
+            }
+        },
+        true,
+        Language::ZhCn,
+        |event| {
+            match event {
+                DeviceEvent::Status(ConnState::Connected { .. }, _) => connected += 1,
+                DeviceEvent::Clip {
+                    clip: Clip::Text(text),
+                    while_disconnected: false,
+                } => received.push(text),
+                _ => panic!("unexpected event"),
+            }
+            if received.len() == 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(connected, 1);
+    assert_eq!(received, ["poll", "notification"]);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_tunnel_after_notification_loss_reconnects_without_waiting_for_periodic_polls() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "before"))
+        .push_back(Request::Pull {
+            policy: PullPolicy::AllPromised,
+            delay: Duration::ZERO,
+            result: Err(PasteboardError::RequestFailed),
+        });
+    let started = Instant::now();
+    let result = watch_read_only(
+        &mut backend,
+        async || {
+            sleep(Duration::from_millis(50)).await;
+            Err(PasteboardError::NotificationsClosed)
+        },
+        true,
+        Language::ZhCn,
+        |_| ControlFlow::Continue(()),
+    )
+    .await;
+    assert_eq!(result, Err(PasteboardError::MetadataUnresponsive));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proxy_outage_does_not_cancel_an_inflight_push() {
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "before"))
+        .expect_set(
+            SetItem::Text("copy".into()),
+            Duration::from_millis(500),
+            Ok(None),
+        )
+        .answer(PullPolicy::AllPromised, text_at(1, "healthy"));
+    let mut done = false;
+    watch(
+        &mut backend,
+        async || {
+            sleep(Duration::from_millis(100)).await;
+            Err(PasteboardError::NotificationsClosed)
+        },
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(
+            Instant::now(),
+            vec![(10, DeviceCommand::Push(Clip::Text("copy".into()), Some(7)))],
+        ),
+        |event| match event {
+            DeviceEvent::Status(..) => ControlFlow::Continue(()),
+            DeviceEvent::PushResult(Some(7), Ok(())) => {
+                done = true;
+                ControlFlow::Break(())
+            }
+            _ => panic!("unexpected event"),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(done);
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_read_does_not_hold_up_a_push_and_is_dropped_once_superseded() {
     let mut backend = FakeBackend::new()
         .answer(PullPolicy::AllPromised, text_at(1, "before"))

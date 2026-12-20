@@ -282,36 +282,90 @@ async fn watch(
     next_command: impl AsyncFnMut(bool) -> Option<DeviceCommand>,
     emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
-    let changed = Notify::new();
+    let signals = WatchSignals::default();
     // Keep the notification reader alive while pulls and timers run. Dropping an
     // in-progress read can leave the proxy between its length header and payload.
+    // Keep the long-lived lane futures out of the session's stack frame.
+    let updates = Box::pin(watch_updates(
+        backend,
+        &signals,
+        wireless,
+        language,
+        state,
+        next_command,
+        emit,
+    ));
     tokio::select! {
-        result = relay_changes(&changed, receive) => result.map(|()| None),
-        result = watch_updates(backend, &changed, wireless, language, state, next_command, emit) => result,
+        result = Box::pin(relay_changes(&signals, receive)) => result.map(|()| None),
+        result = updates => result,
+    }
+}
+
+#[derive(Default)]
+struct WatchSignals {
+    changed: Notify,
+    probe: Notify,
+}
+
+impl WatchSignals {
+    async fn next_poll(&self, deadline: Instant) -> bool {
+        tokio::select! {
+            biased;
+            () = self.probe.notified() => true,
+            () = sleep_until(deadline) => false,
+        }
     }
 }
 
 async fn relay_changes(
-    changed: &Notify,
+    signals: &WatchSignals,
     mut receive: impl AsyncFnMut() -> Result<String, PasteboardError>,
 ) -> Result<(), PasteboardError> {
+    let mut delay = Duration::from_secs(1);
     loop {
-        let name = receive().await?;
-        if NOTIFICATIONS.contains(&name.as_str()) {
-            changed.notify_one();
+        let started = Instant::now();
+        match receive().await {
+            Ok(name) => {
+                delay = Duration::from_secs(1);
+                if NOTIFICATIONS.contains(&name.as_str()) {
+                    signals.changed.notify_one();
+                }
+            }
+            Err(
+                error @ (PasteboardError::NotificationsClosed
+                | PasteboardError::NotificationsUnavailable),
+            ) => {
+                // A proxy disconnect is also the first symptom of a dead
+                // tunnel. Probe through the existing reader, without dropping
+                // an in-flight copy, upload or download.
+                if error == PasteboardError::NotificationsClosed {
+                    signals.probe.notify_one();
+                }
+                if started.elapsed() >= Duration::from_secs(30) {
+                    delay = Duration::from_secs(1);
+                }
+                copiago_core::diagnostic::event(format_args!(
+                    "event=notification_retry error={error:?} delay_ms={}",
+                    delay.as_millis()
+                ));
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+            Err(error) => return Err(error),
         }
     }
 }
 
 async fn watch_updates(
     backend: &mut impl PasteboardBackend,
-    changed: &Notify,
+    signals: &WatchSignals,
     wireless: bool,
     language: impl Fn() -> Language,
     state: &mut PasteboardState,
     mut next_command: impl AsyncFnMut(bool) -> Option<DeviceCommand>,
     mut emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
+    let changed = &signals.changed;
     let initial = pull_snapshot(backend, PullPolicy::AllPromised).await?;
     let initial_notice = state.note_remote(initial.remote);
     if initial.remote {
@@ -365,6 +419,7 @@ async fn watch_updates(
     let mut writes = 0_u64;
     let mut read_started_at_write = writes;
     let mut poll_started_at_write = writes;
+    let mut probing = false;
 
     let mut writing_file = false;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
@@ -464,7 +519,7 @@ async fn watch_updates(
                     }
                     ReadOutcome::Polled(Err(_)) => {
                         failures += 1;
-                        if failures == MAX_POLL_FAILURES {
+                        if probing || failures == MAX_POLL_FAILURES {
                             return Err(PasteboardError::MetadataUnresponsive);
                         }
                         next_poll = Instant::now() + POLL_INTERVAL;
@@ -528,7 +583,8 @@ async fn watch_updates(
                     }
                 }
             }
-            _ = sleep_until(next_poll), if reader.is_some() => {
+            probe = signals.next_poll(next_poll), if reader.is_some() => {
+                probing = probe;
                 let lane = reader.take().unwrap();
                 poll_started_at_write = writes;
                 reading.set(Some(read_lane(lane, ReadJob::Poll, &language)).into());

@@ -500,6 +500,9 @@ async fn watch_updates(
                 reader = Some(lane);
                 match outcome {
                     ReadOutcome::Polled(Ok(listing)) => {
+                        if probing || failures > 0 {
+                            copiago_core::diagnostic::event(format_args!("event=metadata_recovered probe={probing} previous_failures={failures}"));
+                        }
                         failures = 0;
                         // A remote listing has no change ID and so never schedules a
                         // read: report it here, unless a push replaced it meanwhile.
@@ -517,8 +520,9 @@ async fn watch_updates(
                         }
                         next_poll = Instant::now() + POLL_INTERVAL;
                     }
-                    ReadOutcome::Polled(Err(_)) => {
+                    ReadOutcome::Polled(Err(error)) => {
                         failures += 1;
+                        copiago_core::diagnostic::event(format_args!("event=metadata_failed probe={probing} error={error:?} consecutive={failures}"));
                         if probing || failures == MAX_POLL_FAILURES {
                             return Err(PasteboardError::MetadataUnresponsive);
                         }

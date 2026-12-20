@@ -90,6 +90,11 @@ impl Host<'_> {
         let prefs = self.settings.settings();
         let _ = writeln!(
             text,
+            "pull={} pull_types={:?} push={} push_types={:?}",
+            prefs.pull, prefs.pull_types, prefs.push, prefs.push_types
+        );
+        let _ = writeln!(
+            text,
             "pc_history={} file_shortcut={} unified_file_shortcut={} zip_single={} verbose={}",
             prefs.pc_history,
             prefs.file_shortcut,

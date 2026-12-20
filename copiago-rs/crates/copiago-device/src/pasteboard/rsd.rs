@@ -5,6 +5,7 @@ use std::{ops::ControlFlow, path::Path};
 
 use copiago_core::{
     clip::{FileDelivery, FileOffer, PasteboardChange},
+    diagnostic,
     files::ReceivedFile,
     i18n::Language,
     settings::Settings,
@@ -103,13 +104,21 @@ pub(crate) async fn watch_rsd(
                 None => timeout(METADATA_TIMEOUT, subscribe(adapter, rsd))
                     .with_subscriber(Dispatch::none())
                     .await
-                    .map_err(|_| PasteboardError::NotificationsUnavailable)??,
+                    .map_err(|_| {
+                        diagnostic::event(format_args!(
+                            "event=notification_error step=subscribe reason=timeout"
+                        ));
+                        PasteboardError::NotificationsUnavailable
+                    })??,
             };
             let name = proxy
                 .receive_notification()
                 .with_subscriber(Dispatch::none())
                 .await
-                .map_err(|_| PasteboardError::NotificationsClosed)?;
+                .map_err(|error| {
+                    log_proxy_error("receive", &error);
+                    PasteboardError::NotificationsClosed
+                })?;
             notifications = Some(proxy);
             Ok(name)
         },
@@ -129,20 +138,44 @@ fn pasteboard_port(rsd: &RsdHandshake) -> Result<u16, PasteboardError> {
         .ok_or(PasteboardError::ServiceMissing)
 }
 
+// Device errors can contain a raw reply. Never format them into a report.
+fn log_proxy_error(step: &'static str, error: &idevice::IdeviceError) {
+    use idevice::IdeviceError;
+    let reason = match error {
+        IdeviceError::NotificationProxyDeath => "proxy_death",
+        IdeviceError::UnexpectedResponse(_) => "unexpected_response",
+        IdeviceError::Timeout => "timeout",
+        IdeviceError::Socket(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => "eof",
+        IdeviceError::Socket(_) => "socket",
+        _ => "device",
+    };
+    diagnostic::event(format_args!(
+        "event=notification_error step={step} reason={reason} code={}",
+        error.code()
+    ));
+}
+
 async fn subscribe(
     adapter: &mut AdapterHandle,
     rsd: &mut RsdHandshake,
 ) -> Result<NotificationProxyClient, PasteboardError> {
     let mut notifications = NotificationProxyClient::connect_rsd(adapter, rsd)
         .await
-        .map_err(|_| PasteboardError::NotificationsUnavailable)?;
+        .map_err(|error| {
+            log_proxy_error("connect", &error);
+            PasteboardError::NotificationsUnavailable
+        })?;
     notifications
         .observe_notification(NOTIFICATIONS[0])
         .await
-        .map_err(|_| PasteboardError::NotificationsUnavailable)?;
+        .map_err(|error| {
+            log_proxy_error("observe", &error);
+            PasteboardError::NotificationsUnavailable
+        })?;
     for name in &NOTIFICATIONS[1..] {
         let _ = notifications.observe_notification(*name).await;
     }
+    diagnostic::event(format_args!("event=notification_ready"));
     Ok(notifications)
 }
 

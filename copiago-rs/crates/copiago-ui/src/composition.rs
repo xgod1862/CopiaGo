@@ -369,13 +369,20 @@ impl<'ui> PopupHost<'ui> {
             return Ok(false);
         }
         match message.message {
-            CLOSE_POPUP => self.request_hide(Instant::now())?,
+            CLOSE_POPUP => {
+                copiago_core::diagnostic::event(format_args!("event=popup_close reason=window"));
+                self.request_hide(Instant::now())?;
+            }
             DISMISS_POPUP => {
                 if self.windows.should_dismiss() {
+                    copiago_core::diagnostic::event(format_args!(
+                        "event=popup_close reason=focus_loss"
+                    ));
                     self.request_hide(Instant::now())?;
                 }
             }
             WM_KEYDOWN if message.wParam.0 == usize::from(VK_ESCAPE.0) => {
+                copiago_core::diagnostic::event(format_args!("event=popup_close reason=escape"));
                 self.request_hide(Instant::now())?;
             }
             DPI_CHANGED => {

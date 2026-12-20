@@ -18,9 +18,9 @@ use windows::{
             Input::KeyboardAndMouse::GetFocus,
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
-                KillTimer, LWA_ALPHA, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
+                IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, PostMessageW, RegisterClassW,
+                SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
                 SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
                 SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
                 WM_DPICHANGED, WM_GETOBJECT, WM_KILLFOCUS, WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS,
@@ -317,9 +317,20 @@ impl PopupWindows {
         unsafe {
             SetWindowPos(self.input.0, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
             SetWindowPos(self.visual.0, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
-            if activate {
-                let _ = SetForegroundWindow(self.input.0);
-            }
+            let activation = if !activate {
+                "skipped"
+            } else if SetForegroundWindow(self.input.0).as_bool() {
+                "accepted"
+            } else {
+                "denied"
+            };
+            let visible =
+                IsWindowVisible(self.input.0).as_bool() && IsWindowVisible(self.visual.0).as_bool();
+            let focused = GetFocus() == self.input.0;
+            let foreground = GetForegroundWindow() == self.input.0;
+            copiago_core::diagnostic::event(format_args!(
+                "event=popup_state visible={visible} activation={activation} focused={focused} foreground={foreground}"
+            ));
         }
         Ok(())
     }

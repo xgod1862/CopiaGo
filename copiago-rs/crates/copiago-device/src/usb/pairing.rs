@@ -133,12 +133,15 @@ pub(super) async fn pairing_provider(
     {
         return Err(PairingError::Stopped);
     }
-    timeout(Duration::from_secs(10), async {
+    let started = tokio::time::Instant::now();
+    let mut arrivals = 0;
+    let mut polls = 0;
+    let provider = timeout(Duration::from_secs(10), async {
         loop {
             // Unlocking doesn't always trigger an attach event.
             tokio::select! {
-                () = arrival.notified() => {}
-                () = sleep(Duration::from_secs(1)) => {}
+                () = arrival.notified() => arrivals += 1,
+                () = sleep(Duration::from_secs(1)) => polls += 1,
             }
             match single_usb_provider(addr).await {
                 Err(UsbProbeError::NoUsbDevice) => continue,
@@ -147,8 +150,13 @@ pub(super) async fn pairing_provider(
         }
     })
     .await
-    .unwrap_or(Err(UsbProbeError::NoUsbDevice))
-    .map_err(PairingError::Usb)
+    .unwrap_or(Err(UsbProbeError::NoUsbDevice));
+    copiago_core::diagnostic::event(format_args!(
+        "event=usb_enumeration arrivals={arrivals} polls={polls} duration_ms={} error={:?}",
+        started.elapsed().as_millis(),
+        provider.as_ref().err()
+    ));
+    provider.map_err(PairingError::Usb)
 }
 
 async fn pair(

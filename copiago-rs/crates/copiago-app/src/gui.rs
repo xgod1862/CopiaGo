@@ -214,7 +214,15 @@ impl Host<'_> {
             }
             let now = Instant::now();
             self.tick(now);
+            log_slow_ui("tick", now);
             if let Some(event) = window.take_event() {
+                let started = Instant::now();
+                let stage = match event {
+                    WindowEvent::Tray(_) => "tray",
+                    WindowEvent::Clipboard => "clipboard",
+                    WindowEvent::Device => "device",
+                    _ => "other",
+                };
                 match event {
                     WindowEvent::Tray(TrayAction::Exit) | WindowEvent::Close => break,
                     WindowEvent::Tray(action) => self.tray_action(action, now),
@@ -249,6 +257,7 @@ impl Host<'_> {
                     WindowEvent::Update => self.update_event(now),
                     WindowEvent::FileAnswer => self.file_prepared(now),
                 }
+                log_slow_ui(stage, started);
                 continue;
             }
 
@@ -278,6 +287,7 @@ impl Host<'_> {
                         }
                         Err(error) => self.render_failed(error),
                     }
+                    log_slow_ui("input", now);
                 }
             }
         }
@@ -345,7 +355,8 @@ impl Host<'_> {
                 Screen::Guide => "pairing",
             };
             diagnostic::event(format_args!(
-                "event=popup_shown page={page} source={source}"
+                "event=popup_shown page={page} source={source} duration_ms={}",
+                now.elapsed().as_millis()
             ));
         }
     }
@@ -398,6 +409,7 @@ impl Host<'_> {
     }
 
     fn close_popup(&mut self, now: Instant) {
+        diagnostic::event(format_args!("event=popup_close reason=action"));
         self.cancel_popup_confirmations();
         if let Err(error) = self.popup.close(now) {
             self.render_failed(error);
@@ -571,6 +583,13 @@ impl Host<'_> {
         let update = self.updater.state();
         self.history_page.set_update(update.as_ref());
         self.settings.set_update(update);
+    }
+}
+
+fn log_slow_ui(stage: &'static str, start: Instant) {
+    let ms = start.elapsed().as_millis();
+    if ms >= 250 {
+        diagnostic::event(format_args!("event=ui_slow stage={stage} duration_ms={ms}"));
     }
 }
 

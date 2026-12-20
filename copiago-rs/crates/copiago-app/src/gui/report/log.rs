@@ -61,6 +61,7 @@ fn is_issue(line: &str) -> bool {
                             | "warning"
                             | "tcp_rst"
                             | "pull_unreadable"
+                            | "ui_slow"
                             | "push_interrupted"
                             | "push_result_unmatched"
                             | "tray_retry_stopped"
@@ -72,6 +73,8 @@ fn is_issue(line: &str) -> bool {
             "level" => matches!(value, "warn" | "warning" | "error" | "WARN" | "ERROR"),
             "error" | "failure" => !matches!(value, "None" | "none" | "0"),
             "diagnosis" => value != "Listening",
+            "visible" if event == "popup_state" => value == "false",
+            "activation" if event == "popup_state" => value == "denied",
             "state" => matches!(value, "Error" | "Hold" | "Unsupported"),
             "success" | "ok" | "digest_match" | "copied" | "opened" => value == "false",
             "enumeration_failed" | "delivery_uncertain" | "log_rotation_failed" => value == "true",
@@ -165,6 +168,8 @@ fn issue_key(line: &str) -> String {
                 | "save"
                 | "response"
                 | "diagnosis"
+                | "activation"
+                | "visible"
                 | "action"
                 | "job"
                 | "file"

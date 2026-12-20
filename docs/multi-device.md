@@ -8,7 +8,7 @@
 
 - [设备身份](../copiago-rs/crates/copiago-device/src/profiles.rs)给每部手机分配本地编号。旧目录只有一份无线记录时自动关联，多份无编号的记录需要逐台用 USB 确认。忘记操作限定在所选设备。已确认的文件快捷指令按设备保存。
 - [桌面会话](../copiago-rs/crates/copiago-app/src/gui/phones.rs)各自维护连接、发送队列、待收文件和重试任务。[同步处理](../copiago-rs/crates/copiago-app/src/gui/sync.rs)只把文本和图片广播给符合条件的在线手机，排除原始来源。手机互传默认关闭。后台图片结果会复核来源、电脑剪贴板序号与更新顺序。
-- [历史库](../copiago-rs/crates/copiago-core/src/history.rs)给旧数据增加默认来源编号 0，保留原有加密载荷。按设备去重和清理。历史列表按本机记录顺序合并，在[面板](../copiago-rs/crates/copiago-ui/src/panel/chrome/devices.rs)可叠加来源和类型筛选。历史总开关可同时启用两端记录，原来的来源开关仍可单独调整。
+- [历史库](../copiago-rs/crates/copiago-core/src/history.rs)给旧数据增加默认来源编号 0，保留原有加密载荷。按设备去重和清理。历史列表按本机首次观察到复制的时间合并，旧条目保留原顺序，在[面板](../copiago-rs/crates/copiago-ui/src/panel/chrome/devices.rs)可叠加来源和类型筛选。历史总开关可同时启用两端记录，原来的来源开关仍可单独调整。
 - [文件选择](../copiago-rs/crates/copiago-app/src/gui/file_send/picker.rs)面向当前在线设备。手机文件历史的「发到 iPhone」列出所有在线手机，包括来源手机。没有预选项，忙碌目标不可选。选文件过程中在线设备集合变化会提示重选，确认后按设备跟踪结果，掉线不会改投其他手机。
 
 ## 用户看到的行为

@@ -322,10 +322,8 @@ mod tests {
         let _thread = CompositionThread::new()?;
         let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;
         let animator = Animator::new(scene.compositor(), MotionPolicy::Full)?;
-        let mut state = SettingsState::load(
-            std::env::temp_dir().join("copiago-empty-motion-fixture"),
-            "test",
-        );
+        let fixture = crate::settings_page::tests::Fixture::new();
+        let mut state = SettingsState::load(fixture.path(), "test");
         state.set_connection(ConnectionState {
             phase: ConnectionPhase::Connected { wireless: true },
             device: Some(Default::default()),

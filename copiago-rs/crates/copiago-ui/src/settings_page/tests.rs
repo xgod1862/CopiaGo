@@ -9,29 +9,38 @@ use copiago_core::paths;
 
 static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
-        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let parent = env::temp_dir();
-        let directory = parent.join(format!(
-            "copiago-settings-ui-test-{}-{sequence}",
-            std::process::id()
-        ));
-        assert!(!directory.exists());
-        paths::ensure_data_dir(&directory).expect("private clipboard settings fixture");
-        Self(directory)
+    pub(super) fn new() -> Self {
+        // A previous test process may have crashed and Windows can reuse its PID.
+        loop {
+            let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let parent = env::temp_dir();
+            let directory = parent.join(format!(
+                "copiago-settings-ui-test-{}-{sequence}",
+                std::process::id()
+            ));
+            if directory.try_exists().expect("check fixture path") {
+                continue;
+            }
+            paths::ensure_data_dir(&directory).expect("private clipboard settings fixture");
+            return Self(directory);
+        }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // All immediate children are files created by these tests.
+        for name in ["A", "B"] {
+            let profile = self.0.join(name);
+            let _ = fs::remove_file(profile.join("settings.json"));
+            let _ = fs::remove_dir(profile);
+        }
         let _ = fs::remove_file(self.0.join("settings.json"));
         let _ = fs::remove_file(self.0.join("blocked"));
         let _ = fs::remove_dir(&self.0);

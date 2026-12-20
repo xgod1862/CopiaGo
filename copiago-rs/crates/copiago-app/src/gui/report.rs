@@ -65,6 +65,14 @@ impl Host<'_> {
         let mut text = String::new();
         let _ = writeln!(text, "CopiaGo 诊断信息");
         let _ = writeln!(text, "version={VERSION} {}", driver::system_summary());
+        let _ = writeln!(text, "{}", diagnostic::health::snapshot());
+        let _ = writeln!(text, "{}", diagnostic::context::snapshot());
+        let _ = writeln!(
+            text,
+            "usb: {} image_pending={}",
+            crate::service::usb_snapshot(),
+            self.images.pending()
+        );
         write_connection(
             &mut text,
             connection,
@@ -77,8 +85,8 @@ impl Host<'_> {
             let _ = writeln!(
                 text,
                 "saved_iphone={} ios={}",
-                or_dash(&saved.model),
-                or_dash(&saved.os_version)
+                report_model(&saved.model),
+                report_version(&saved.os_version)
             );
         }
         if let Some(notice) = self
@@ -111,12 +119,63 @@ impl Host<'_> {
     }
 }
 
-fn or_dash(value: &str) -> &str {
-    if value.is_empty() { "-" } else { value }
+// Unknown product types and version strings can come directly from a peer or an
+// old pairing record. Keep model families and numeric versions, never arbitrary text.
+fn report_model(value: &str) -> &str {
+    // Keep new product types such as iPhone20,1 even before adding a display name.
+    if let Some((family, variant)) = value.strip_prefix("iPhone").and_then(|s| s.split_once(','))
+        && [family, variant]
+            .iter()
+            .all(|part| (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return value;
+    }
+    let Some(model) = value.strip_prefix("iPhone ") else {
+        return "-";
+    };
+    let known = |part: &str| {
+        matches!(
+            part,
+            "XR" | "XS"
+                | "SE"
+                | "Pro"
+                | "Max"
+                | "Plus"
+                | "mini"
+                | "(China)"
+                | "(US)"
+                | "(2nd"
+                | "(3rd"
+                | "gen)"
+                | "Air"
+                | "Duo"
+        ) || part
+            .strip_suffix('e')
+            .unwrap_or(part)
+            .parse::<u8>()
+            .is_ok_and(|n| (10..=99).contains(&n))
+    };
+    if value.len() <= 32 && model.split(' ').all(known) {
+        value
+    } else {
+        "-"
+    }
 }
 
-/// Keeps the program that holds the port out of past log lines: only the current owner,
-/// in the `service:` summary, is exported. The local log keeps it for this PC.
+fn report_version(value: &str) -> &str {
+    if value.len() <= 11
+        && value.split('.').count() <= 3
+        && value
+            .split('.')
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        value
+    } else {
+        "-"
+    }
+}
+
+/// Old builds logged the owner's executable name. Never copy it into a report.
 fn redact_port_owner(line: &str) -> std::borrow::Cow<'_, str> {
     const KEY: &str = "port_owner=";
     let Some(start) = line.find(KEY).map(|index| index + KEY.len()) else {
@@ -124,7 +183,7 @@ fn redact_port_owner(line: &str) -> std::borrow::Cow<'_, str> {
     };
     // The file name may contain spaces, so the value ends at the next known field.
     let end = line[start..]
-        .find(" store_app=")
+        .rfind(" store_app=")
         .map_or(line.len(), |offset| start + offset);
     if &line[start..end] == "-" {
         return line.into();
@@ -151,7 +210,12 @@ fn write_connection(text: &mut String, connection: &ConnectionState, vpn_active:
         let _ = writeln!(text, "setup_stage={stage:?}");
     }
     if let Some(device) = &connection.device {
-        let _ = writeln!(text, "iphone={} ios={}", device.model, device.os_version);
+        let _ = writeln!(
+            text,
+            "iphone={} ios={}",
+            report_model(&device.model),
+            report_version(&device.os_version)
+        );
     }
 }
 
@@ -189,6 +253,21 @@ fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_fields_cannot_insert_private_text_into_the_report() {
+        assert_eq!(report_model("iPhone 16 Pro Max"), "iPhone 16 Pro Max");
+        assert_eq!(report_version("26.1.2"), "26.1.2");
+        assert_eq!(report_model("iPhone20,1"), "iPhone20,1");
+        assert_eq!(report_version("10.1.2.3"), "-");
+        assert_eq!(report_model("iPhone Private"), "-");
+        assert_eq!(report_model("iPhone 17\nname=private"), "-");
+        assert_eq!(report_version("26.1.2 private"), "-");
+        assert!(
+            !redact_port_owner("port_owner=foo store_app=private.exe store_app=true")
+                .contains("private")
+        );
+    }
 
     #[test]
     fn copied_connection_report_omits_names_from_ui_messages() {

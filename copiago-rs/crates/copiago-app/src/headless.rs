@@ -20,7 +20,7 @@ use copiago_device::{
     ConnState, DeviceCommand, DeviceEvent, DeviceRunOptions, FileTransferError, HostSignal,
     PasteboardError,
 };
-use copiago_win::clipboard::Clipboard;
+use copiago_win::clipboard::{Clipboard, PreparedImage};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use self::files::{Answer, PendingOffer};
@@ -288,6 +288,7 @@ impl Host<'_> {
                 clip,
                 while_disconnected,
                 observed_at,
+                image_trace,
             } => {
                 let (stale, outgoing) = self.sync.plan_phone_copy(
                     &clip,
@@ -301,7 +302,7 @@ impl Host<'_> {
                 if let Some(copy) = outgoing {
                     self.broadcast(copy, crate::clipboard::clip_kind(&clip));
                 }
-                self.on_phone_clipboard(clip, stale);
+                self.on_phone_clipboard(clip, stale, image_trace);
             }
             DeviceEvent::FileWriteStarted(_) => {}
             DeviceEvent::FileTargetChanged(epoch) => {
@@ -309,7 +310,10 @@ impl Host<'_> {
                 peer.pending_offer.clear();
                 peer.downloads.clear();
             }
-            DeviceEvent::PushResult(_, Ok(())) => self.log.event("push_complete", format_args!("")),
+            DeviceEvent::PushResult(_, Ok(())) => {
+                copiago_core::diagnostic::health::synced();
+                self.log.event("push_complete", format_args!(""));
+            }
             DeviceEvent::PushResult(_, Err(error)) => {
                 if error == PasteboardError::PushBusy {
                     peer.outgoing.allow_resend();
@@ -478,18 +482,25 @@ impl Host<'_> {
         }
     }
 
-    fn on_phone_clipboard(&mut self, clip: Clip, while_disconnected: bool) {
+    fn on_phone_clipboard(
+        &mut self,
+        clip: Clip,
+        while_disconnected: bool,
+        mut trace: copiago_device::ImageTrace,
+    ) {
         match self.sync.receive_phone(clip, while_disconnected) {
             PhoneClip::Ignore => {}
             PhoneClip::Filtered(kind) => {
-                self.log
-                    .event("pull_filtered", format_args!("kind={}", kind.as_str()));
+                self.log.event(
+                    "pull_filtered",
+                    format_args!("kind={}{trace}", kind.as_str()),
+                );
             }
             PhoneClip::Hold(kind) => {
                 self.log.event(
                     "pull_held",
                     format_args!(
-                        "kind={} while_disconnected={while_disconnected}",
+                        "kind={} while_disconnected={while_disconnected}{trace}",
                         kind.as_str()
                     ),
                 );
@@ -497,25 +508,40 @@ impl Host<'_> {
             PhoneClip::Write(clip, kind) => {
                 let result = match clip {
                     Clip::Text(text) => self.clipboard.write_text(&text),
-                    Clip::Image { bytes, .. } => self.clipboard.write_image(&bytes),
+                    Clip::Image { bytes, .. } => {
+                        let start = Instant::now();
+                        let staged = PreparedImage::new(&bytes);
+                        trace.prepared(start.elapsed());
+                        staged.and_then(|image| {
+                            let start = Instant::now();
+                            let result = self.clipboard.publish_image(image, 0);
+                            trace.published(start.elapsed());
+                            result.map(|_| ())
+                        })
+                    }
                     Clip::File(_) | Clip::OutboundFile { .. } => {
                         unreachable!("the headless host only writes text and images")
                     }
                 };
                 match result {
                     Ok(()) => {
+                        copiago_core::diagnostic::health::synced();
                         self.sync.mark_written(self.clipboard.sequence_number());
                         self.log.event(
                             "pull_complete",
                             format_args!(
-                                "kind={} while_disconnected={while_disconnected}",
+                                "kind={} while_disconnected={while_disconnected}{trace}",
                                 kind.as_str()
                             ),
                         );
                     }
                     Err(error) => self.log.event(
                         "pull_failed",
-                        format_args!("kind={} reason={error}", kind.as_str()),
+                        format_args!(
+                            "kind={} {}{trace}",
+                            kind.as_str(),
+                            error.diagnostic_fields()
+                        ),
                     ),
                 }
             }

@@ -47,7 +47,7 @@ pub use contract::{ConnState, DeviceCommand, DeviceEvent, FileProgress, Upload, 
 #[cfg(any(windows, test))]
 pub use download::{UploadError, UploadProgress};
 #[cfg(windows)]
-pub use pasteboard::{FileTransferError, PasteboardError};
+pub use pasteboard::{FileTransferError, ImageTrace, PasteboardError};
 #[cfg(windows)]
 pub use usb::{
     APPLE_SERVICE_UNAVAILABLE, NO_USB_IPHONE, PairingRecordSource, UsbProbe, UsbProbeError,

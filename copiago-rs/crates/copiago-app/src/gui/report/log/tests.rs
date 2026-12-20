@@ -8,6 +8,29 @@ fn row(minute: usize, fields: &str) -> String {
 }
 
 #[test]
+fn diagnostic_context_survives_routine_polls_and_image_ids_do_not_split_groups() {
+    let mut lines = [
+        "event=usb_presence presence=DriverProblem pnp_code=Some(28) apple_driver=-",
+        "event=ui_stall stage=device duration_ms=5980 prev_newest_first=Show,Tray",
+        "event=ui_recovered stage=device duration_ms=6350 reported=true",
+        "event=pull_failed error=codec code=0xc00d5212 image_id=1 format=image/heic stage=prepare",
+        "event=pull_failed error=codec code=0xc00d5212 image_id=2 format=image/heic stage=prepare",
+    ]
+    .map(|line| row(1, line))
+    .to_vec();
+    lines.extend((0..8000).map(|i| row(4, &format!("event=sync_health poll_ok={i}"))));
+    let report = compose(String::new(), lines);
+    assert!(report.len() <= REPORT_BYTES);
+    assert!(report.contains("pnp_code=Some(28)"));
+    assert!(report.contains("prev_newest_first=Show,Tray"));
+    assert!(report.contains("event=ui_recovered"));
+    assert!(report.contains("occurrences=2"));
+    assert!(report.contains("image_id=2"));
+    assert!(!report.contains("image_id=1"));
+    assert!(report.contains("poll_ok=7999"));
+}
+
+#[test]
 fn old_failures_survive_thousands_of_routine_lines_and_repeats_use_latest_sample() {
     let mut lines = vec![
         row(

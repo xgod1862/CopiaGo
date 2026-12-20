@@ -15,6 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use windows_sys::Win32::Devices::{
+    DeviceAndDriverInstallation::SetupDiGetDevicePropertyW,
+    Properties::{
+        DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion, DEVPROP_TYPE_STRING,
+        DEVPROPKEY,
+    },
+};
 use windows_sys::{
     Win32::{
         Devices::DeviceAndDriverInstallation::{
@@ -183,16 +190,19 @@ impl ServiceReport {
             .filter(|name| !name.to_ascii_lowercase().contains("apple"))
     }
 
-    /// One fixed-format line for the diagnostic log. The file name of a port owner is
-    /// included because it identifies the conflicting program; it is not personal data.
+    /// Executable names are for local UI guidance only.
     pub fn log_fields(&self) -> String {
         format!(
-            "installed={:?} state={:?} start={:?} listening={} port_owner={} store_app={}",
+            "installed={:?} state={:?} start={:?} listening={} owner_class={} store_app={}",
             self.installed,
             self.state,
             self.start,
             self.listening,
-            self.port_owner.as_deref().unwrap_or("-"),
+            match &self.port_owner {
+                None => "unknown",
+                Some(_) if self.foreign_owner().is_some() => "other",
+                Some(_) => "apple_like",
+            },
             self.store_app
         )
     }
@@ -447,7 +457,26 @@ fn process_name(pid: u32) -> Option<String> {
 /// UI thread. The thread yields the repair process's exit code; an error with raw OS code
 /// 1223 means the user declined the prompt.
 pub fn spawn_repair(flag: &'static str) -> JoinHandle<io::Result<u32>> {
-    thread::spawn(move || run_elevated_repair(flag))
+    thread::spawn(move || {
+        // Keep both inspections off the UI thread. The subsequent driver_ready check
+        // distinguishes the helper's exit from actual recovery.
+        let job = if flag == REPAIR_FLAG {
+            "RepairService"
+        } else {
+            "RepairDriver"
+        };
+        let record = |stage: &str| {
+            copiago_core::diagnostic::event(format_args!(
+                "event=usb_repair job={job} stage={stage} {} {}",
+                usb_snapshot(),
+                inspect().log_fields()
+            ));
+        };
+        record("before");
+        let result = run_elevated_repair(flag);
+        record("after");
+        result
+    })
 }
 
 fn run_elevated_repair(flag: &str) -> io::Result<u32> {
@@ -622,12 +651,103 @@ struct UsbNode {
     compatible_ids: String,
     /// The node's problem code, `None` when it has no problem.
     problem: Option<u32>,
+    driver: Option<[u16; 4]>,
+}
+
+/// Only fixed categories and numeric fields can cross the diagnostic boundary.
+pub struct UsbSnapshot {
+    pub presence: UsbPresence,
+    problem: Option<u32>,
+    driver: Option<[u16; 4]>,
+}
+
+impl std::fmt::Display for UsbSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "presence={:?} pnp_code={:?} apple_driver=",
+            self.presence, self.problem
+        )?;
+        match self.driver {
+            Some([a, b, c, d]) => write!(f, "{a}.{b}.{c}.{d}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+pub fn usb_snapshot() -> UsbSnapshot {
+    summarize_usb(usb_nodes(true).as_deref())
+}
+
+fn summarize_usb(nodes: Option<&[UsbNode]>) -> UsbSnapshot {
+    let presence = nodes.map_or(UsbPresence::Unknown, classify_usb);
+    let mut apple = nodes
+        .unwrap_or_default()
+        .iter()
+        .filter(|n| is_apple_mobile(&n.hardware_ids) && !is_photo_interface(n));
+    let problem = if presence == UsbPresence::Disabled {
+        Some(CM_PROB_DISABLED)
+    } else {
+        apple.clone().find_map(|n| n.problem)
+    };
+    UsbSnapshot {
+        presence,
+        problem,
+        driver: apple.find_map(|n| n.driver),
+    }
+}
+
+fn numeric_version(value: &str) -> Option<[u16; 4]> {
+    let mut parts = value.split('.');
+    let mut parsed = [0; 4];
+    for n in &mut parsed {
+        let part = parts.next()?;
+        if part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *n = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(parsed)
+}
+
+/// # Safety
+/// The device must belong to this live information set.
+unsafe fn apple_driver(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<[u16; 4]> {
+    let property = |key: &DEVPROPKEY| {
+        let mut units = [0u16; 64];
+        let mut kind = 0;
+        // SAFETY: The caller provides a valid set and node, the buffer length is in bytes.
+        let ok = unsafe {
+            SetupDiGetDevicePropertyW(
+                set,
+                data,
+                key,
+                &mut kind,
+                units.as_mut_ptr().cast(),
+                size_of_val(&units) as u32,
+                null_mut(),
+                0,
+            )
+        };
+        if ok == 0 || kind != DEVPROP_TYPE_STRING {
+            return None;
+        }
+        String::from_utf16(&units[..units.iter().position(|&v| v == 0)?]).ok()
+    };
+    // Composite and photo nodes often carry Microsoft's own USB driver.
+    if !property(&DEVPKEY_Device_DriverProvider)?
+        .to_ascii_lowercase()
+        .starts_with("apple")
+    {
+        return None;
+    }
+    numeric_version(&property(&DEVPKEY_Device_DriverVersion)?)
 }
 
 /// Looks for Apple mobile devices (vendor 05AC, product 12xx) among present USB device
 /// nodes, including their interface nodes, which is where a missing Apple driver shows.
 pub fn apple_usb_presence() -> UsbPresence {
-    usb_nodes().map_or(UsbPresence::Unknown, |nodes| classify_usb(&nodes))
+    usb_nodes(false).map_or(UsbPresence::Unknown, |nodes| classify_usb(&nodes))
 }
 
 fn classify_usb(nodes: &[UsbNode]) -> UsbPresence {
@@ -674,7 +794,7 @@ fn is_photo_interface(node: &UsbNode) -> bool {
 
 /// Instance IDs of the physical Apple mobile devices (not their interface nodes).
 fn apple_physical_devices() -> Vec<String> {
-    usb_nodes()
+    usb_nodes(false)
         .unwrap_or_default()
         .into_iter()
         .filter(|node| {
@@ -702,7 +822,7 @@ fn restart_apple_usb_devices() {
 }
 
 /// Present device nodes under the USB enumerator, or `None` when Windows cannot list them.
-fn usb_nodes() -> Option<Vec<UsbNode>> {
+fn usb_nodes(with_version: bool) -> Option<Vec<UsbNode>> {
     // SAFETY: The set is checked, used only while open and destroyed once. Every output
     // pointer refers to writable local storage of the stated size.
     unsafe {
@@ -748,7 +868,13 @@ fn usb_nodes() -> Option<Vec<UsbNode>> {
             } else {
                 String::new()
             };
+            let driver = if with_version && is_apple_mobile(&hardware_ids) {
+                apple_driver(set, &data)
+            } else {
+                None
+            };
             nodes.push(UsbNode {
+                driver,
                 instance_id,
                 hardware_ids,
                 compatible_ids,
@@ -930,10 +1056,36 @@ mod tests {
     fn node(hardware: &str, compatible: &str, problem: Option<u32>) -> UsbNode {
         UsbNode {
             instance_id: String::new(),
+            driver: None,
             hardware_ids: hardware.into(),
             compatible_ids: compatible.into(),
             problem,
         }
+    }
+
+    #[test]
+    fn usb_snapshot_excludes_identifiers_photo_problems_and_malformed_versions() {
+        let mut photo = node(r"USB\VID_05AC&PID_12A8&MI_00", r"USB\Class_06", Some(28));
+        photo.driver = Some([10, 0, 1, 0]);
+        let mut comm = node(r"USB\VID_05AC&PID_12A8&MI_01", "", Some(10));
+        comm.instance_id = "PRIVATE_SERIAL".into();
+        comm.driver = numeric_version("486.0.0.0");
+        assert_eq!(
+            summarize_usb(Some(&[photo, comm])).to_string(),
+            "presence=DriverProblem pnp_code=Some(10) apple_driver=486.0.0.0"
+        );
+        for bad in [
+            "",
+            "1.2.3",
+            "1.2.3.4.5",
+            "1.2.3.65536",
+            "1.2.3.4 secret",
+            "1.2.3.+4",
+        ] {
+            assert_eq!(numeric_version(bad), None);
+        }
+        assert_eq!(summarize_usb(None).presence, UsbPresence::Unknown);
+        assert_eq!(summarize_usb(Some(&[])).presence, UsbPresence::Absent);
     }
 
     #[test]

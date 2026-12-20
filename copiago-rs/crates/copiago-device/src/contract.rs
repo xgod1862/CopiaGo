@@ -31,6 +31,7 @@ pub enum DeviceEvent {
         while_disconnected: bool,
         /// Monotonic time before the phone read, shared across workers.
         observed_at: std::time::Instant,
+        image_trace: crate::ImageTrace,
     },
     UploadProgress(u64, UploadProgress),
     /// Transport result. A requested save has its own per-upload SaveReceipt.

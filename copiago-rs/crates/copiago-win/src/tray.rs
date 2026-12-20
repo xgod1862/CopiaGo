@@ -78,6 +78,16 @@ pub struct Tray {
 }
 
 impl Tray {
+    /// Dispatching this callback may enter the modal context menu until the user decides.
+    pub fn is_menu_message(
+        &self,
+        message: &windows_sys::Win32::UI::WindowsAndMessaging::MSG,
+    ) -> bool {
+        message.hwnd == self.window
+            && message.message == WM_CALLBACK
+            && matches!(message.lParam as u16 as u32, WM_CONTEXTMENU | WM_RBUTTONUP)
+    }
+
     /// Creates the tray after acquiring the primary instance. Keep that guard alive while the
     /// tray is in use. Commands are posted to `receiver`
     /// as `action_message` (an app-defined message), with a [TrayAction] in `wParam`.

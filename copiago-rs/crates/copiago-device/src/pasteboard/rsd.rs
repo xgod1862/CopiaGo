@@ -1,3 +1,4 @@
+mod notifications;
 mod outbound;
 mod upload;
 
@@ -5,7 +6,6 @@ use std::{ops::ControlFlow, path::Path};
 
 use copiago_core::{
     clip::{FileDelivery, FileOffer, PasteboardChange},
-    diagnostic,
     files::ReceivedFile,
     i18n::Language,
     settings::Settings,
@@ -84,6 +84,7 @@ pub(crate) async fn watch_rsd(
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let port = pasteboard_port(rsd)?;
     let mut notifications = None;
+    let mut log = notifications::Notifications::default();
 
     let mut backend = RsdPasteboard {
         adapter: adapter.clone(),
@@ -101,24 +102,43 @@ pub(crate) async fn watch_rsd(
             // even when the phone cannot open a notification proxy at all.
             let mut proxy = match notifications.take() {
                 Some(proxy) => proxy,
-                None => timeout(METADATA_TIMEOUT, subscribe(adapter, rsd))
-                    .with_subscriber(Dispatch::none())
-                    .await
-                    .map_err(|_| {
-                        diagnostic::event(format_args!(
-                            "event=notification_error step=subscribe reason=timeout"
-                        ));
-                        PasteboardError::NotificationsUnavailable
-                    })??,
+                None => {
+                    let proxy = timeout(METADATA_TIMEOUT, subscribe(adapter, rsd, &mut log))
+                        .with_subscriber(Dispatch::none())
+                        .await
+                        .map_err(|_| {
+                            log.failure("subscribe", None);
+                            PasteboardError::NotificationsUnavailable
+                        })??;
+                    log.subscribed();
+                    proxy
+                }
             };
-            let name = proxy
-                .receive_notification()
-                .with_subscriber(Dispatch::none())
-                .await
-                .map_err(|error| {
-                    log_proxy_error("receive", &error);
+            // Don't announce a recovery on each handshake in a disconnect loop.
+            // Keep the same framed read alive when the stability timer expires.
+            let name = {
+                let mut read = std::pin::pin!(
+                    proxy
+                        .receive_notification()
+                        .with_subscriber(Dispatch::none())
+                );
+                let received = if log.recovering() {
+                    match timeout(std::time::Duration::from_secs(30), &mut read).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            log.recovered();
+                            read.await
+                        }
+                    }
+                } else {
+                    read.await
+                };
+                received.map_err(|error| {
+                    log.failure("receive", Some(&error));
                     PasteboardError::NotificationsClosed
-                })?;
+                })?
+            };
+            log.recovered();
             notifications = Some(proxy);
             Ok(name)
         },
@@ -138,44 +158,27 @@ fn pasteboard_port(rsd: &RsdHandshake) -> Result<u16, PasteboardError> {
         .ok_or(PasteboardError::ServiceMissing)
 }
 
-// Device errors can contain a raw reply. Never format them into a report.
-fn log_proxy_error(step: &'static str, error: &idevice::IdeviceError) {
-    use idevice::IdeviceError;
-    let reason = match error {
-        IdeviceError::NotificationProxyDeath => "proxy_death",
-        IdeviceError::UnexpectedResponse(_) => "unexpected_response",
-        IdeviceError::Timeout => "timeout",
-        IdeviceError::Socket(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => "eof",
-        IdeviceError::Socket(_) => "socket",
-        _ => "device",
-    };
-    diagnostic::event(format_args!(
-        "event=notification_error step={step} reason={reason} code={}",
-        error.code()
-    ));
-}
-
 async fn subscribe(
     adapter: &mut AdapterHandle,
     rsd: &mut RsdHandshake,
+    log: &mut notifications::Notifications,
 ) -> Result<NotificationProxyClient, PasteboardError> {
     let mut notifications = NotificationProxyClient::connect_rsd(adapter, rsd)
         .await
         .map_err(|error| {
-            log_proxy_error("connect", &error);
+            log.failure("connect", Some(&error));
             PasteboardError::NotificationsUnavailable
         })?;
     notifications
         .observe_notification(NOTIFICATIONS[0])
         .await
         .map_err(|error| {
-            log_proxy_error("observe", &error);
+            log.failure("observe", Some(&error));
             PasteboardError::NotificationsUnavailable
         })?;
     for name in &NOTIFICATIONS[1..] {
         let _ = notifications.observe_notification(*name).await;
     }
-    diagnostic::event(format_args!("event=notification_ready"));
     Ok(notifications)
 }
 
@@ -397,7 +400,12 @@ mod tests {
             watch(
                 &mut backend,
                 async || {
-                    let _proxy = subscribe(&mut tunnel.adapter, &mut tunnel.rsd).await?;
+                    let _proxy = subscribe(
+                        &mut tunnel.adapter,
+                        &mut tunnel.rsd,
+                        &mut notifications::Notifications::default(),
+                    )
+                    .await?;
                     subscribed += 1;
                     if subscribed == 1 {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

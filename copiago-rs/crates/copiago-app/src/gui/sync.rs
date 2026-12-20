@@ -8,7 +8,7 @@ use copiago_core::{
     i18n::{Language, Message, message},
     settings::SyncKind,
 };
-use copiago_device::{DeviceCommand, FileProgress, FileTransferError, PasteboardError};
+use copiago_device::{DeviceCommand, FileProgress, FileTransferError, ImageTrace, PasteboardError};
 use copiago_ui::history::{FileHint, HistoryList, HistoryOffer, HistoryRowId, StatusTone};
 use copiago_win::{
     clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage},
@@ -309,7 +309,10 @@ impl Host<'_> {
         let read = match read {
             Ok(read) => read,
             Err(error) => {
-                diagnostic::event(format_args!("event=pc_read_failed error={error}"));
+                diagnostic::event(format_args!(
+                    "event=pc_read_failed {}",
+                    error.diagnostic_fields()
+                ));
                 if self.clipboard_sync.auto_push() {
                     self.set_status(clipboard_read_error(&error), StatusTone::Warning);
                 }
@@ -560,6 +563,7 @@ impl Host<'_> {
                         started.elapsed().as_millis()
                     ));
                 } else {
+                    diagnostic::health::synced();
                     diagnostic::event(format_args!(
                         "event=push_complete id={id} duration_ms={} kind={} manual={}",
                         started.elapsed().as_millis(),
@@ -626,7 +630,13 @@ impl Host<'_> {
         }
     }
 
-    pub(super) fn on_phone_copy(&mut self, clip: Clip, disconnected: bool, observed_at: Instant) {
+    pub(super) fn on_phone_copy(
+        &mut self,
+        clip: Clip,
+        disconnected: bool,
+        observed_at: Instant,
+        mut trace: ImageTrace,
+    ) {
         self.invalidate_paste();
         self.clear_waiting_offer();
         let sequence = self.clipboard.sequence_number();
@@ -657,7 +667,10 @@ impl Host<'_> {
         match outcome {
             PhoneClip::Ignore => (),
             PhoneClip::Filtered(kind) => {
-                diagnostic::event(format_args!("event=pull_filtered kind={}", kind.as_str()));
+                diagnostic::event(format_args!(
+                    "event=pull_filtered kind={}{trace}",
+                    kind.as_str()
+                ));
                 self.explain(filtered_to_pc(kind));
             }
             PhoneClip::Hold(kind) => {
@@ -679,21 +692,22 @@ impl Host<'_> {
                         move |host, (clip, thumbnail), _| {
                             host.with_phone(key, |owner| {
                                 let note = owner.record_clip(Source::Phone, &clip, thumbnail);
-                                owner.finish_hold(kind, stale, note);
+                                owner.finish_hold(kind, stale, note, trace);
                             });
                         },
                     );
                 } else {
                     let note = self.record_clip(Source::Phone, held, Ok(Vec::new()));
-                    self.finish_hold(kind, stale, note);
+                    self.finish_hold(kind, stale, note, trace);
                 }
             }
             PhoneClip::Write(clip @ Clip::Image { .. }, _) => {
-                self.queue_image(clip, sequence, ImageTarget::Phone { observed_at });
+                trace.queued();
+                self.queue_image(clip, sequence, ImageTarget::Phone { observed_at }, trace);
             }
             PhoneClip::Write(clip, _) => {
                 let result = self.write_clip(&clip);
-                self.finish_pull(&clip, stale, result, Some(Ok(Vec::new())));
+                self.finish_pull(&clip, stale, result, Some(Ok(Vec::new())), trace);
             }
         }
     }
@@ -729,7 +743,13 @@ impl Host<'_> {
         );
     }
 
-    fn queue_image(&mut self, clip: Clip, sequence: u32, target: ImageTarget) {
+    fn queue_image(
+        &mut self,
+        clip: Clip,
+        sequence: u32,
+        target: ImageTarget,
+        mut trace: ImageTrace,
+    ) {
         let key = self.phone.key;
         let epoch = self.phone.history_epoch;
         let op = if matches!(target, ImageTarget::History(_)) {
@@ -751,33 +771,45 @@ impl Host<'_> {
                 let Clip::Image { bytes, .. } = &clip else {
                     unreachable!()
                 };
+                diagnostic::context::mark(diagnostic::context::Step::Prepare);
+                let preparing = Instant::now();
                 let staged = PreparedImage::new(bytes);
+                let prepare_time = preparing.elapsed();
                 let thumbnail = if staged.is_ok() || matches!(staged, Err(ClipboardError::Win32(_)))
                 {
                     prepare_thumbnail(bytes, record)
                 } else {
                     Ok(Vec::new())
                 };
-                (clip, staged, thumbnail)
+                (clip, staged, thumbnail, prepare_time)
             },
-            move |host, (clip, staged, thumbnail), now| {
-                let elapsed = started.elapsed().as_millis();
-                diagnostic::event(format_args!(
-                    "event=image_prepared ok={} duration_ms={elapsed}",
-                    staged.is_ok()
-                ));
+            move |host, (clip, staged, thumbnail, prepare_time), now| {
+                trace.prepared(prepare_time);
+                if !matches!(target, ImageTarget::Phone { .. }) || diagnostic::verbose() {
+                    let elapsed = started.elapsed().as_millis();
+                    diagnostic::event(format_args!(
+                        "event=image_prepared ok={} duration_ms={elapsed}",
+                        staged.is_ok()
+                    ));
+                }
                 let outdated = matches!(target, ImageTarget::Phone { observed_at } if !host.clipboard_sync.is_latest(observed_at));
                 let thumbnail = (record && host.images.history_revision(Source::Phone) == revision)
                     .then_some(thumbnail);
                 let result = if outdated || superseded(sequence, host.clipboard.sequence_number()) {
                     Ok(false)
                 } else {
-                    staged.and_then(|image| host.clipboard.publish_image(image, sequence))
+                    staged.and_then(|image| {
+                        let start = Instant::now();
+                        diagnostic::context::mark(diagnostic::context::Step::Publish);
+                        let result = host.clipboard.publish_image(image, sequence);
+                        trace.published(start.elapsed());
+                        result
+                    })
                 };
                 let result = match result {
                     Ok(false) => {
                         diagnostic::event(format_args!(
-                            "event=image_discarded reason=clipboard_changed"
+                            "event=image_discarded reason=clipboard_changed{trace}"
                         ));
                         // An independent phone may already have won the system
                         // clipboard. Keep this source in the merged history.
@@ -806,7 +838,7 @@ impl Host<'_> {
                             if matches!(target, ImageTarget::Latest) {
                                 owner.finish_latest(&clip, result, thumbnail);
                             } else {
-                                owner.finish_pull(&clip, false, result, thumbnail);
+                                owner.finish_pull(&clip, false, result, thumbnail, trace);
                             }
                         });
                     }
@@ -819,7 +851,7 @@ impl Host<'_> {
         );
     }
 
-    fn finish_hold(&mut self, kind: SyncKind, stale: bool, note: Message) {
+    fn finish_hold(&mut self, kind: SyncKind, stale: bool, note: Message, trace: ImageTrace) {
         if self.popup.visible() {
             self.refresh_entries();
         }
@@ -832,7 +864,7 @@ impl Host<'_> {
         };
         let bytes = payload_bytes(pending);
         diagnostic::event(format_args!(
-            "event=pull_held kind={} bytes={bytes} while_disconnected={stale}",
+            "event=pull_held kind={} bytes={bytes} while_disconnected={stale}{trace}",
             kind.as_str()
         ));
         let notice = if self.phone.settings.settings().pull {
@@ -862,13 +894,15 @@ impl Host<'_> {
         stale: bool,
         result: Result<(), ClipboardError>,
         thumbnail: Option<Thumbnail>,
+        trace: ImageTrace,
     ) {
         let kind = clip_kind(clip);
         let bytes = payload_bytes(clip);
         if let Err(error) = result {
             diagnostic::event(format_args!(
-                "event=pull_failed kind={} bytes={bytes} error={error}",
-                kind.as_str()
+                "event=pull_failed kind={} bytes={bytes} {}{trace}",
+                kind.as_str(),
+                error.diagnostic_fields()
             ));
             let saved_to_history = self.save_failed_copy(clip, &error, thumbnail);
             if saved_to_history && self.popup.visible() {
@@ -883,8 +917,9 @@ impl Host<'_> {
             || Message::new(""),
             |thumbnail| self.record_clip(Source::Phone, clip, thumbnail),
         );
+        diagnostic::health::synced();
         diagnostic::event(format_args!(
-            "event=pull_complete kind={} bytes={bytes} while_disconnected={stale}",
+            "event=pull_complete kind={} bytes={bytes} while_disconnected={stale}{trace}",
             kind.as_str()
         ));
         let notice = message!(
@@ -908,7 +943,12 @@ impl Host<'_> {
             return;
         };
         if matches!(&clip, Clip::Image { .. }) {
-            self.queue_image(clip, self.clipboard.sequence_number(), ImageTarget::Latest);
+            self.queue_image(
+                clip,
+                self.clipboard.sequence_number(),
+                ImageTarget::Latest,
+                ImageTrace::default(),
+            );
             return;
         }
         let result = self.write_clip(&clip);
@@ -942,6 +982,7 @@ impl Host<'_> {
         let kind = clip_kind(clip);
         match result {
             Ok(()) => {
+                diagnostic::health::synced();
                 self.set_status(
                     message!(
                         "已使用 iPhone 上的{kind} · 可直接粘贴",
@@ -973,6 +1014,7 @@ impl Host<'_> {
                     },
                     self.clipboard.sequence_number(),
                     ImageTarget::History(id),
+                    ImageTrace::default(),
                 );
                 return Ok(HistoryCopy::Preparing);
             }

@@ -28,6 +28,7 @@ mod rsd;
 pub(crate) use rsd::verify_push_round_trip;
 pub(crate) use rsd::{PASTEBOARD_SERVICE, WatchOptions, read_rsd_types, watch_rsd};
 
+pub use content::ImageTrace;
 use content::{PNG_UTI, Snapshot, Update, read_clip};
 pub use file_transfer::FileTransferError;
 
@@ -355,6 +356,7 @@ async fn relay_changes(
             Ok(name) => {
                 delay = Duration::from_secs(1);
                 if NOTIFICATIONS.contains(&name.as_str()) {
+                    copiago_core::diagnostic::health::notice();
                     signals.changed.notify_one();
                 }
             }
@@ -371,7 +373,8 @@ async fn relay_changes(
                 if started.elapsed() >= Duration::from_secs(30) {
                     delay = Duration::from_secs(1);
                 }
-                copiago_core::diagnostic::event(format_args!(
+                copiago_core::diagnostic::health::retry();
+                copiago_core::diagnostic::detail(format_args!(
                     "event=notification_retry error={error:?} delay_ms={}",
                     delay.as_millis()
                 ));
@@ -394,6 +397,7 @@ async fn watch_updates(
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let changed = &signals.changed;
     let initial = pull_snapshot(backend, PullPolicy::AllPromised).await?;
+    let _health = copiago_core::diagnostic::health::connected(wireless);
     let initial_notice = state.note_remote(initial.remote);
     if initial.remote {
         state.last_push = None;
@@ -528,7 +532,8 @@ async fn watch_updates(
                 reader = Some(lane);
                 match outcome {
                     ReadOutcome::Polled(Ok(listing)) => {
-                        if probing || failures > 0 {
+                        copiago_core::diagnostic::health::poll(true);
+                        if failures > 0 || (probing && copiago_core::diagnostic::verbose()) {
                             copiago_core::diagnostic::event(format_args!("event=metadata_recovered probe={probing} previous_failures={failures}"));
                         }
                         failures = 0;
@@ -549,6 +554,7 @@ async fn watch_updates(
                         next_poll = Instant::now() + POLL_INTERVAL;
                     }
                     ReadOutcome::Polled(Err(error)) => {
+                        copiago_core::diagnostic::health::poll(false);
                         failures += 1;
                         copiago_core::diagnostic::event(format_args!("event=metadata_failed probe={probing} error={error:?} consecutive={failures}"));
                         if probing || failures == MAX_POLL_FAILURES {
@@ -562,7 +568,7 @@ async fn watch_updates(
                     }
                     ReadOutcome::Seen => stale = false,
                     ReadOutcome::Read(update) => {
-                        let Update { change, mut event, skipped } = update?;
+                        let Update { change, mut event, skipped } = *update?;
                         if read_started_at_write != writes {
                             // Superseded by a push: keep the push's change as the
                             // latest, and let the next poll pick up anything newer.
@@ -604,7 +610,8 @@ async fn watch_updates(
                         if duplicate || echo {
                             continue;
                         }
-                        if let Some(DeviceEvent::Clip { while_disconnected, observed_at,.. }) = &mut event { *observed_at=read_at;
+                        if let Some(DeviceEvent::Clip { while_disconnected, observed_at, .. }) = &mut event {
+                            *observed_at = read_at;
                             *while_disconnected = was_stale;
                         }
                         if let Some(event) = event
@@ -627,7 +634,8 @@ async fn watch_updates(
             _ = changed.notified(), if !writing_file && retry.is_none() && reader.is_some() => {
                 let lane = reader.take().unwrap();
                 let job = ReadJob::Changed(state.last_change.clone());
-                read_started_at_write = writes; read_at=std::time::Instant::now();
+                read_started_at_write = writes;
+                read_at = std::time::Instant::now();
                 reading.set(Some(read_lane(lane, job, &language)).into());
             }
             _ = sleep_until(retry.unwrap_or(next_poll)), if retry.is_some() => {
@@ -677,7 +685,7 @@ enum ReadOutcome {
     Polled(Result<Snapshot, PasteboardError>),
     ListingTimedOut,
     Seen,
-    Read(Result<Update, PasteboardError>),
+    Read(Result<Box<Update>, PasteboardError>),
 }
 
 async fn read_lane<B: PasteboardBackend>(
@@ -695,7 +703,9 @@ async fn read_lane<B: PasteboardBackend>(
             Ok(listing) if already_seen(listing.change.as_ref(), last.as_ref()) => {
                 ReadOutcome::Seen
             }
-            Ok(listing) => ReadOutcome::Read(read_clip(&mut lane, listing, language).await),
+            Ok(listing) => {
+                ReadOutcome::Read(read_clip(&mut lane, listing, language).await.map(Box::new))
+            }
         },
     };
     (lane, outcome)

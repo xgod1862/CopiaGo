@@ -13,6 +13,7 @@ mod reveal_file;
 mod status;
 mod sync;
 mod updater;
+mod watchdog;
 
 use std::{cell::OnceCell, collections::BTreeMap, io, path::PathBuf, sync::mpsc, time::Instant};
 
@@ -167,11 +168,13 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         host.phone.settings.settings().file_shortcut,
         host.phone.settings.settings().notifications
     ));
+    let monitor = watchdog::Watchdog::start();
     if !minimized || !paired {
+        let _handler = monitor.begin("startup");
         host.show(Screen::History, Instant::now(), "startup");
     }
 
-    let result = host.message_loop(&window, launch.instance.activation_handle());
+    let result = host.message_loop(&window, launch.instance.activation_handle(), &monitor);
     // Release desktop resources before stopping the workers.
     drop(host.clipboard);
     drop(host.tray);
@@ -225,6 +228,7 @@ impl Host<'_> {
         &mut self,
         window: &Window,
         activation: windows_sys::Win32::Foundation::HANDLE,
+        monitor: &watchdog::Watchdog,
     ) -> io::Result<()> {
         loop {
             if self.quit {
@@ -234,16 +238,17 @@ impl Host<'_> {
                 break;
             }
             let now = Instant::now();
-            self.tick(now);
-            log_slow_ui("tick", now);
+            {
+                let _handler = monitor.begin("tick");
+                self.tick(now);
+            }
             if let Some(event) = window.take_event() {
-                let started = Instant::now();
-                let stage = match event {
+                let _handler = monitor.begin(match event {
                     WindowEvent::Tray(_) => "tray",
                     WindowEvent::Clipboard => "clipboard",
                     WindowEvent::Device => "device",
                     _ => "other",
-                };
+                });
                 match event {
                     WindowEvent::Tray(TrayAction::Exit) | WindowEvent::Close => break,
                     WindowEvent::Tray(action) => self.tray_action(action, now),
@@ -278,16 +283,20 @@ impl Host<'_> {
                     WindowEvent::Update => self.update_event(now),
                     WindowEvent::FileAnswer => self.poll_files(now),
                 }
-                log_slow_ui(stage, started);
                 continue;
             }
 
             match window::next_message(Some(activation), self.deadline())? {
-                DesktopMessage::Activate => self.show(Screen::History, Instant::now(), "instance"),
+                DesktopMessage::Activate => {
+                    let _handler = monitor.begin("instance");
+                    self.show(Screen::History, Instant::now(), "instance")
+                }
                 DesktopMessage::Quit => break,
                 DesktopMessage::Timeout => {}
                 DesktopMessage::Native(message) => {
                     let now = Instant::now();
+                    let _handler =
+                        (!self.tray.is_menu_message(&message)).then(|| monitor.begin("input"));
                     let result = self.popup.handle(
                         &message,
                         Models {
@@ -307,7 +316,6 @@ impl Host<'_> {
                         }
                         Err(error) => self.render_failed(error),
                     }
-                    log_slow_ui("input", now);
                 }
             }
         }
@@ -329,6 +337,7 @@ impl Host<'_> {
     }
 
     fn show(&mut self, screen: Screen, now: Instant, source: &'static str) {
+        diagnostic::context::mark(diagnostic::context::Step::Show);
         let screen = if screen == Screen::History
             && !self.any_online()
             && self.phone.settings.connection().show_guide()
@@ -640,13 +649,6 @@ impl Host<'_> {
         let update = self.updater.state();
         self.history_page.set_update(update.as_ref());
         self.phone.settings.set_update(update);
-    }
-}
-
-fn log_slow_ui(stage: &'static str, start: Instant) {
-    let ms = start.elapsed().as_millis();
-    if ms >= 250 {
-        diagnostic::event(format_args!("event=ui_slow stage={stage} duration_ms={ms}"));
     }
 }
 

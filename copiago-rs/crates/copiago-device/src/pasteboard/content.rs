@@ -15,7 +15,10 @@ use super::{
     file_offer, pull,
 };
 
+mod image_trace;
 mod text;
+use image_trace::Alternative;
+pub use image_trace::ImageTrace;
 
 pub(super) const INLINE_TEXT: [&str; 3] =
     ["public.utf8-plain-text", "public.plain-text", "public.text"];
@@ -268,6 +271,7 @@ impl Snapshot {
                 clip,
                 while_disconnected: false,
                 observed_at: std::time::Instant::now(),
+                image_trace: ImageTrace::default(),
             }),
             None if self.change.is_some() && self.types().next().is_none() => {
                 Some(DeviceEvent::ClipboardCleared)
@@ -384,38 +388,62 @@ async fn heic_alternate(
     backend: &mut impl PasteboardBackend,
     item: &Item,
     change: &PasteboardChange,
+    trace: &mut ImageTrace,
 ) -> Option<Clip> {
     let mut candidates = HEIC_ALTERNATIVES
         .into_iter()
         .filter(|uti| item.declares(uti))
         .peekable();
+    trace.fallback = "unavailable";
     candidates.peek()?;
-    timeout(ALTERNATE_TIMEOUT, async {
+    let result = timeout(ALTERNATE_TIMEOUT, async {
+        trace.fallback = "metadata_failed";
         let mut current = backend.alternate_listing().await.ok()?;
         if current.change.as_ref() != Some(change) {
+            trace.fallback = "changed";
             return None;
         }
+        trace.fallback = "unavailable";
         while let Some(uti) = candidates.next() {
             if !current.item_at(item.index)?.permits_alternate(uti) {
+                *trace.candidate(uti) = Alternative::Skipped;
                 continue;
             }
-            let bytes = timeout(RESOLVE_TIMEOUT, backend.resolve_alternate(item.index, uti))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .filter(|bytes| looks_like_alternate(uti, bytes));
+            let candidate = trace.candidate(uti);
+            *candidate = Alternative::Requested;
+            let bytes =
+                match timeout(RESOLVE_TIMEOUT, backend.resolve_alternate(item.index, uti)).await {
+                    Ok(Ok(data)) if looks_like_alternate(uti, &data) => Some(data),
+                    Ok(Ok(_)) => {
+                        *candidate = Alternative::Invalid;
+                        None
+                    }
+                    Err(_) | Ok(Err(PasteboardError::RequestTimeout)) => {
+                        *candidate = Alternative::Timeout;
+                        None
+                    }
+                    Ok(Err(_)) => {
+                        *candidate = Alternative::Failed;
+                        None
+                    }
+                };
             if bytes.is_none() && candidates.peek().is_none() {
                 break;
             }
             // A RESOLVE DATA reply does not carry the change ID. Check it again
             // before accepting these bytes or resolving the next representation.
+            trace.fallback = "metadata_failed";
             current = backend.alternate_listing().await.ok()?;
             if current.change.as_ref() != Some(change) {
+                trace.fallback = "changed";
                 return None;
             }
+            trace.fallback = "unavailable";
             if let Some(bytes) = bytes
                 && current.item_at(item.index)?.declares(uti)
             {
+                *trace.candidate(uti) = Alternative::Selected;
+                trace.fallback = "selected";
                 return Some(Clip::Image {
                     bytes,
                     uti: uti.to_owned(),
@@ -424,9 +452,11 @@ async fn heic_alternate(
         }
         None
     })
-    .await
-    .ok()
-    .flatten()
+    .await;
+    result.unwrap_or_else(|_| {
+        trace.fallback = "timeout";
+        None
+    })
 }
 
 fn looks_like_alternate(uti: &str, bytes: &[u8]) -> bool {
@@ -448,32 +478,38 @@ pub(super) async fn read_clip(
     listing: Snapshot,
     language: impl FnOnce() -> Language,
 ) -> Result<Update, PasteboardError> {
-    let started = listing.declares_image().then(|| {
-        let heic = listing.types().any(|uti| uti == HEIC_UTI);
-        diagnostic::event(format_args!("event=image_read stage=begin heic={heic}"));
-        tokio::time::Instant::now()
-    });
-    let result = read_content(backend, listing, language).await;
-    let Some(started) = started else {
-        return result;
-    };
-    // Only known formats may appear in a shared diagnostic report.
-    let format = match result.as_ref().map(|update| &update.event) {
+    let started = tokio::time::Instant::now();
+    let mut trace = ImageTrace::default();
+    trace.observe(&listing);
+    if trace.is_image() {
+        diagnostic::context::mark(diagnostic::context::Step::Read);
+    }
+    let mut result = read_content(backend, listing, language, &mut trace).await;
+    match result.as_mut().map(|update| &mut update.event) {
         Ok(Some(DeviceEvent::Clip {
             clip: Clip::Image { uti, .. },
+            image_trace,
             ..
-        })) => IMAGE_FORMATS
-            .iter()
-            .find(|(known, _)| *known == uti)
-            .map_or("other", |(_, mime)| *mime),
-        Ok(Some(DeviceEvent::ReadFailed { .. })) => "unreadable",
-        Ok(_) => "other",
-        Err(_) => "error",
-    };
-    diagnostic::event(format_args!(
-        "event=image_read stage=end format={format} duration_ms={}",
-        started.elapsed().as_millis()
-    ));
+        })) => {
+            trace.read(started.elapsed(), Some(uti));
+            *image_trace = trace;
+        }
+        other if trace.is_image() => {
+            trace.read(started.elapsed(), None);
+            match other {
+                Ok(Some(DeviceEvent::ReadFailed { timed_out, .. })) => diagnostic::event(
+                    format_args!("event=image_read_failed stage=read timed_out={timed_out}{trace}"),
+                ),
+                Err(error) => diagnostic::event(format_args!(
+                    "event=image_read_failed stage=read error={error:?}{trace}"
+                )),
+                _ => diagnostic::detail(format_args!(
+                    "event=image_discarded stage=read reason=skipped{trace}"
+                )),
+            }
+        }
+        _ => {}
+    }
     result
 }
 
@@ -481,6 +517,7 @@ async fn read_content(
     backend: &mut impl PasteboardBackend,
     listing: Snapshot,
     language: impl FnOnce() -> Language,
+    trace: &mut ImageTrace,
 ) -> Result<Update, PasteboardError> {
     // Universal Clipboard content can replace the copy between any two requests. A
     // remote snapshot has no change ID, so `has_different_change` cannot catch it.
@@ -531,11 +568,12 @@ async fn read_content(
         // skip so the next poll handles it via Threshold(DESCRIPTION_BYTES).
         return Ok(listing.skip());
     }
+    trace.observe(&secondary);
     if let Some((index, mut image)) = secondary.take_image() {
         if matches!(&image, Clip::Image { uti, .. } if uti == HEIC_UTI)
             && let Some(change) = secondary.change.as_ref()
             && let Some(item) = secondary.item_at(index)
-            && let Some(alternative) = heic_alternate(backend, item, change).await
+            && let Some(alternative) = heic_alternate(backend, item, change, trace).await
         {
             image = alternative;
         }

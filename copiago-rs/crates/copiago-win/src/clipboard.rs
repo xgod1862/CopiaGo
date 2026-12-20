@@ -61,6 +61,21 @@ impl fmt::Display for ClipboardError {
 impl std::error::Error for ClipboardError {}
 
 impl ClipboardError {
+    /// Keep numeric OS errors but never format arbitrary io::Error messages in a report.
+    pub fn diagnostic_fields(&self) -> String {
+        match self {
+            Self::Win32(e) => format!("error=win32 os_code={:?}", e.raw_os_error()),
+            Self::ImageCodec(code) => format!(
+                "error=codec code={code:#010x} missing_codec={}",
+                self.is_missing_codec()
+            ),
+            Self::InvalidText => "error=invalid_text".into(),
+            Self::InvalidFileList => "error=invalid_files".into(),
+            Self::InvalidImage => "error=invalid_image".into(),
+            Self::ImageTooLarge => "error=image_too_large".into(),
+        }
+    }
+
     /// Whether decoding failed because an optional Windows codec is absent, as with
     /// HEIC photos when the HEIF/HEVC Store extensions are not installed.
     pub fn is_missing_codec(&self) -> bool {

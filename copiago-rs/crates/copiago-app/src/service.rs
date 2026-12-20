@@ -599,7 +599,10 @@ unsafe fn wait_for(service: SC_HANDLE, target: RunState) -> bool {
 pub enum UsbPresence {
     /// No Apple mobile device is attached: cable, port, or a charge-only cable.
     Absent,
-    /// Attached and every device node that carries the Apple connection works.
+    /// A photo import interface was found without a communication interface.
+    PhotoOnly,
+    /// Windows reports no problem on the non-photo nodes. The Apple
+    /// service still has to list the phone before it can be paired.
     Working,
     /// Attached, but a node that carries the Apple connection reports a problem, usually
     /// a missing Apple driver. Reinstalling the driver can fix this.
@@ -637,6 +640,7 @@ fn classify_usb(nodes: &[UsbNode]) -> UsbPresence {
     }
     // A photo interface establishes presence, but only the physical device and the
     // connection interfaces determine the repair.
+    let photo = apple.iter().any(|node| is_photo_interface(node));
     apple.retain(|node| !is_photo_interface(node));
     if apple
         .iter()
@@ -646,6 +650,12 @@ fn classify_usb(nodes: &[UsbNode]) -> UsbPresence {
     }
     if apple.iter().any(|node| node.problem.is_some()) {
         UsbPresence::DriverProblem
+    } else if photo
+        && !apple
+            .iter()
+            .any(|node| node.hardware_ids.to_ascii_uppercase().contains("&MI_"))
+    {
+        UsbPresence::PhotoOnly
     } else {
         UsbPresence::Working
     }
@@ -924,6 +934,12 @@ mod tests {
             compatible_ids: compatible.into(),
             problem,
         }
+    }
+
+    #[test]
+    fn a_photo_interface_alone_cannot_confirm_apple_communication() {
+        let photo = node(r"USB\VID_05AC&PID_12A8&MI_00", r"USB\Class_06", None);
+        assert_eq!(classify_usb(&[photo]), UsbPresence::PhotoOnly);
     }
 
     #[test]

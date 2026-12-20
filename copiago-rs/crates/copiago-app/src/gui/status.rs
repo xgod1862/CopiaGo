@@ -13,6 +13,7 @@ use copiago_win::tray::{NotificationKind, TrayIconState};
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
 use super::{Host, Screen};
+use crate::service::UsbPresence;
 
 const ICON_GRACE: Duration = Duration::from_secs(30);
 const DISCONNECT_NOTICE: Duration = Duration::from_secs(300);
@@ -26,6 +27,7 @@ pub(super) struct ConnectionFeedback {
     notice_sent: bool,
     awaiting_wireless: bool,
     just_forgot: bool,
+    usb_missing: bool,
     /// Whether the current waiting status displayed a VPN hint.
     pub(super) vpn_adapter_active: bool,
     /// Diagnosis for the current run of "Apple service unavailable" statuses. Background
@@ -36,6 +38,18 @@ pub(super) struct ConnectionFeedback {
 }
 
 impl ConnectionFeedback {
+    fn offer_usb_repair(
+        &mut self,
+        presence: UsbPresence,
+        installed: impl FnOnce() -> bool,
+    ) -> bool {
+        // Only the classic Windows service supports the elevated restart.
+        // Never offer it for a missing cable or an explicit driver problem.
+        let detected = matches!(presence, UsbPresence::Working | UsbPresence::PhotoOnly);
+        let previous = std::mem::replace(&mut self.usb_missing, detected);
+        detected && previous && installed()
+    }
+
     /// Forgets the cached Apple service diagnosis, so the next service failure is checked
     /// again. Called when the user starts an attempt or a repair finishes.
     pub(super) fn refresh_service_check(&mut self) {
@@ -64,9 +78,12 @@ impl Host<'_> {
         {
             return;
         }
-        self.clipboard_sync.observe_device_event(&event);
+        if self.clipboard_sync.observe_device_event(&event) {
+            self.images.phone_changed();
+        }
         match event {
             DeviceEvent::FileTargetChanged(epoch) => {
+                self.images.cancel_session();
                 self.offer.clear();
                 self.history_notice = None;
                 self.sender.switch_target(epoch);
@@ -235,11 +252,19 @@ impl Host<'_> {
         {
             // "No iPhone" covers a charge-only cable, a missing Apple driver and a locked
             // phone alike. What Windows sees on USB tells them apart.
-            let notice = super::driver::explain_missing_iphone(
-                &mut connection.driver,
-                crate::service::apple_usb_presence(),
-            );
+            let presence = crate::service::apple_usb_presence();
+            let repair = phase == ConnectionPhase::Setup
+                && self.connection.offer_usb_repair(presence, || {
+                    crate::service::inspect().installed == Some(true)
+                });
+            let notice =
+                super::driver::explain_missing_iphone(&mut connection.driver, presence, repair);
+            if phase == ConnectionPhase::Setup {
+                detail = notice.clone();
+            }
             self.settings.set_diagnosis(Some(notice));
+        } else if !phase.busy() && detail != Message::new(copiago_device::NO_USB_IPHONE) {
+            self.connection.usb_missing = false;
         }
         if self.connection.just_forgot && state == ConnState::Setup {
             connection.detail = Some(message!("已忘记 iPhone。请用数据线连接后重新配对"));
@@ -292,6 +317,8 @@ impl Host<'_> {
             self.clipboard_sync.connected(false);
             self.file_disconnected();
             if matches!(previous, ConnectionPhase::Connected { .. }) {
+                self.images.cancel(super::images::Operation::SendHistory);
+                self.images.cancel(super::images::Operation::ReadWindows);
                 self.connection.last_connected = Some(local_minute());
                 self.connection.disconnected_at = Some(now);
                 self.connection.icon_due = Some(now + ICON_GRACE);
@@ -518,6 +545,16 @@ fn device_title(device: &DeviceInfo) -> &str {
         .into_iter()
         .find(|value| !value.is_empty())
         .unwrap_or("iPhone")
+}
+
+#[test]
+fn apple_service_repair_requires_repeated_empty_lists_and_an_installed_service() {
+    let mut feedback = ConnectionFeedback::default();
+    assert!(!feedback.offer_usb_repair(UsbPresence::Working, || true));
+    assert!(!feedback.offer_usb_repair(UsbPresence::PhotoOnly, || false));
+    assert!(feedback.offer_usb_repair(UsbPresence::Working, || true));
+    assert!(!feedback.offer_usb_repair(UsbPresence::DriverProblem, || true));
+    assert!(!feedback.offer_usb_repair(UsbPresence::Working, || true));
 }
 
 fn local_minute() -> String {

@@ -3,6 +3,7 @@
 mod actions;
 mod driver;
 mod file_send;
+mod images;
 mod network;
 mod open_file;
 mod popup;
@@ -147,8 +148,11 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         pushes: PushTracker::default(),
         sender: file_send::FileSender::new(window.waker()),
         reveal_file: reveal_file::RevealFile::new(window.waker()),
+        images: images::Images::new(window.waker()),
         last_alert: None,
         copy_hide_at: None,
+        hide_after_image: None,
+        last_tray_open: None,
         activate: launch.activate,
         isolated: launch.isolated,
     };
@@ -191,10 +195,13 @@ struct Host<'a> {
     pushes: PushTracker,
     sender: file_send::FileSender,
     reveal_file: reveal_file::RevealFile,
+    images: images::Images,
     driver_install: Option<DriverInstall>,
     history_notice: Option<(Message, StatusTone)>,
     last_alert: Option<Message>,
     copy_hide_at: Option<Instant>,
+    hide_after_image: Option<copiago_ui::history::HistoryRowId>,
+    last_tray_open: Option<Instant>,
     activate: bool,
     isolated: bool,
 }
@@ -214,7 +221,15 @@ impl Host<'_> {
             }
             let now = Instant::now();
             self.tick(now);
+            log_slow_ui("tick", now);
             if let Some(event) = window.take_event() {
+                let started = Instant::now();
+                let stage = match event {
+                    WindowEvent::Tray(_) => "tray",
+                    WindowEvent::Clipboard => "clipboard",
+                    WindowEvent::Device => "device",
+                    _ => "other",
+                };
                 match event {
                     WindowEvent::Tray(TrayAction::Exit) | WindowEvent::Close => break,
                     WindowEvent::Tray(action) => self.tray_action(action, now),
@@ -249,6 +264,7 @@ impl Host<'_> {
                     WindowEvent::Update => self.update_event(now),
                     WindowEvent::FileAnswer => self.file_prepared(now),
                 }
+                log_slow_ui(stage, started);
                 continue;
             }
 
@@ -262,7 +278,6 @@ impl Host<'_> {
                         &message,
                         Models {
                             history: &self.history_page,
-                            store: &self.history,
                             settings: &self.settings,
                         },
                         now,
@@ -278,6 +293,7 @@ impl Host<'_> {
                         }
                         Err(error) => self.render_failed(error),
                     }
+                    log_slow_ui("input", now);
                 }
             }
         }
@@ -302,6 +318,24 @@ impl Host<'_> {
         } else {
             screen
         };
+        // A double-click can produce two open actions. Reassert visibility
+        // without rebuilding the panel, resetting selection or starting over.
+        if source == "tray"
+            && self.popup.visible()
+            && self.popup.screen() == screen
+            && self.last_tray_open.is_some_and(|last| {
+                now.saturating_duration_since(last) < std::time::Duration::from_millis(300)
+            })
+        {
+            self.copy_hide_at = None;
+            self.hide_after_image = None;
+            if let Err(error) = self.popup.reactivate(self.activate) {
+                self.render_failed(error);
+            } else {
+                diagnostic::event(format_args!("event=popup_reactivated source=tray"));
+            }
+            return;
+        }
         self.cancel_popup_confirmations();
         self.history_page.reset_for_show();
         self.refresh_entries();
@@ -331,7 +365,6 @@ impl Host<'_> {
             self.activate,
             Models {
                 history: &self.history_page,
-                store: &self.history,
                 settings: &self.settings,
             },
             now,
@@ -339,13 +372,15 @@ impl Host<'_> {
         if let Err(error) = result {
             self.render_failed(error);
         } else {
+            self.last_tray_open = (source == "tray").then_some(now);
             let page = match screen {
                 Screen::History => "history",
                 Screen::Settings => "settings",
                 Screen::Guide => "pairing",
             };
             diagnostic::event(format_args!(
-                "event=popup_shown page={page} source={source}"
+                "event=popup_shown page={page} source={source} duration_ms={}",
+                now.elapsed().as_millis()
             ));
         }
     }
@@ -357,7 +392,6 @@ impl Host<'_> {
             screen,
             Models {
                 history: &self.history_page,
-                store: &self.history,
                 settings: &self.settings,
             },
             now,
@@ -379,7 +413,6 @@ impl Host<'_> {
                     target,
                     Models {
                         history: &self.history_page,
-                        store: &self.history,
                         settings: &self.settings,
                     },
                     now,
@@ -395,9 +428,11 @@ impl Host<'_> {
         self.settings.cancel_confirmation();
         self.history_page.cancel_confirmation();
         self.copy_hide_at = None;
+        self.hide_after_image = None;
     }
 
     fn close_popup(&mut self, now: Instant) {
+        diagnostic::event(format_args!("event=popup_close reason=action"));
         self.cancel_popup_confirmations();
         if let Err(error) = self.popup.close(now) {
             self.render_failed(error);
@@ -409,7 +444,6 @@ impl Host<'_> {
         let result = self.popup.render(
             Models {
                 history: &self.history_page,
-                store: &self.history,
                 settings: &self.settings,
             },
             now,
@@ -428,7 +462,7 @@ impl Host<'_> {
     fn deadline(&self) -> Option<Instant> {
         [
             self.popup.deadline(),
-            (self.preparation_pending() || self.reveal_file.pending())
+            (self.preparation_pending() || self.reveal_file.pending() || self.images.pending())
                 .then(|| Instant::now() + std::time::Duration::from_millis(250)),
             self.settings.confirmation_deadline(),
             self.history_page.clear_deadline(),
@@ -451,7 +485,8 @@ impl Host<'_> {
         if self.preparation_pending() {
             self.file_prepared(now);
         }
-        let mut changed = self.settings.expire_confirmation(now)
+        let mut changed = self.poll_images(now)
+            | self.settings.expire_confirmation(now)
             | self.history_page.expire_confirmation(now)
             | (self.popup.visible() && self.history_page.banner_changed(now))
             | self.connection_tick(now);
@@ -481,7 +516,6 @@ impl Host<'_> {
         let result = self.popup.tick(
             Models {
                 history: &self.history_page,
-                store: &self.history,
                 settings: &self.settings,
             },
             now,
@@ -571,6 +605,13 @@ impl Host<'_> {
         let update = self.updater.state();
         self.history_page.set_update(update.as_ref());
         self.settings.set_update(update);
+    }
+}
+
+fn log_slow_ui(stage: &'static str, start: Instant) {
+    let ms = start.elapsed().as_millis();
+    if ms >= 250 {
+        diagnostic::event(format_args!("event=ui_slow stage={stage} duration_ms={ms}"));
     }
 }
 

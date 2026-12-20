@@ -1,7 +1,8 @@
 //! Keep the history scene mounted, but route input and accessibility exclusively
 //! to the preview. Only explicit commands can copy or send the current image.
 use super::*;
-use copiago_core::history::StoredClip;
+use crate::gui::{Host, images::Operation};
+use copiago_core::history::{History, StoredClip};
 use copiago_ui::{
     history::HistoryRowId,
     panel::preview::{Preview, PreviewAction, pixel_limit},
@@ -18,6 +19,42 @@ pub(super) struct ImagePreview {
     revision: u64,
     view: Preview,
     pressed: Option<PreviewAction>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PreviewRequest {
+    row: HistoryRowId,
+    revision: u64,
+    limit: (u32, u32),
+    submitted: bool,
+}
+
+impl Host<'_> {
+    pub(in crate::gui) fn prepare_preview(&mut self) {
+        let Some(request) = self.popup.loading_preview.as_mut() else {
+            return;
+        };
+        if request.submitted {
+            return;
+        }
+        request.submitted = true;
+        let request = *request;
+        let data_dir = self.data_dir.clone();
+        self.images.submit(
+            Operation::Preview,
+            move || {
+                original(
+                    History::new(&data_dir).get(request.row.id).ok().flatten(),
+                    request.limit,
+                )
+            },
+            move |host, picture, _| {
+                if let Err(error) = host.popup.finish_preview(&host.history_page, picture) {
+                    host.render_failed(error);
+                }
+            },
+        );
+    }
 }
 
 impl ImagePreview {
@@ -75,8 +112,31 @@ impl Popup<'_> {
         let available = host.tray_size()?;
         let scene = host.scene().unwrap();
         let limit = pixel_limit(available, scene.scale());
-        let picture = original(models.store.get(row.id).ok().flatten(), limit);
-        let language = models.history.language();
+        self.loading_preview = Some(PreviewRequest {
+            row,
+            revision,
+            limit,
+            submitted: false,
+        });
+        Ok(())
+    }
+
+    fn finish_preview(&mut self, history: &HistoryPage, picture: Option<BgraImage>) -> Result<()> {
+        // A new preview request replaces the old job in the queue. Escape,
+        // navigation, focus loss and deletion must never reopen the old view.
+        let Some(PreviewRequest { row, revision, .. }) = self.loading_preview.take() else {
+            return Ok(());
+        };
+        if !self.visible()
+            || self.screen != Screen::History
+            || history.image_revision(row) != Some(revision)
+        {
+            return Ok(());
+        }
+        let host = self.host.as_mut().unwrap();
+        let available = host.tray_size()?;
+        let scene = host.scene().unwrap();
+        let language = history.language();
         let view = if let Some(picture) = picture {
             let (w, h) = picture.dimensions();
             Preview::new(
@@ -121,6 +181,7 @@ impl Popup<'_> {
     }
 
     pub(super) fn dismiss_preview(&mut self, models: Models<'_>, now: Instant) -> Result<()> {
+        self.loading_preview = None;
         let Some(preview) = self.preview.take() else {
             return Ok(());
         };

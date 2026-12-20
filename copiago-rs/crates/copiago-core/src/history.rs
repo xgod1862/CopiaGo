@@ -27,12 +27,12 @@ mod tests;
 const FILE_NAME: &str = "history.sqlite3";
 const MAX_ITEMS: usize = 50;
 const MAX_BYTES: i64 = 128 * 1024 * 1024;
-const MAX_ITEM_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ITEM_BYTES: usize = 32 * 1024 * 1024;
 const TEXT_PREVIEW_CHARS: usize = 96;
 // Count characters only for texts whose encrypted cell is at most this large.
 const COUNT_TEXT_BYTES: i64 = 1024 * 1024;
-const THUMBNAIL_WIDTH: u32 = 88;
-const THUMBNAIL_HEIGHT: u32 = 56;
+pub const THUMBNAIL_WIDTH: u32 = 88;
+pub const THUMBNAIL_HEIGHT: u32 = 56;
 
 /// The list in which a clip was recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

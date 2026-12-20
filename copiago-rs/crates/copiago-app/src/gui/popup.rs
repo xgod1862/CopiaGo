@@ -81,8 +81,6 @@ pub(super) enum Input {
 #[derive(Clone, Copy)]
 pub(super) struct Models<'a> {
     pub history: &'a HistoryPage,
-    /// The encrypted store, for decoding full-size history images.
-    pub store: &'a copiago_core::history::History,
     pub settings: &'a SettingsState,
 }
 
@@ -91,6 +89,7 @@ pub(super) struct Popup<'a> {
     host: Option<PopupHost<'a>>,
     view: Option<PageView>,
     preview: Option<preview::ImagePreview>,
+    loading_preview: Option<preview::PreviewRequest>,
     screen: Screen,
     viewport: Option<Rect>,
     policy: MotionPolicy,
@@ -117,6 +116,7 @@ impl<'a> Popup<'a> {
             host: None,
             view: None,
             preview: None,
+            loading_preview: None,
             screen: Screen::History,
             viewport: None,
             policy: MotionPolicy::system(),
@@ -153,6 +153,15 @@ impl<'a> Popup<'a> {
         }
     }
 
+    pub fn reactivate(&self, activate: bool) -> Result<()> {
+        if !self.held
+            && let Some(host) = &self.host
+        {
+            host.reshow(activate)?;
+        }
+        Ok(())
+    }
+
     pub fn show(
         &mut self,
         tray: &Tray,
@@ -175,10 +184,7 @@ impl<'a> Popup<'a> {
             } else {
                 self.navigate(screen, models, now)?;
             }
-            if activate && let Some(host) = &self.host {
-                host.activate()?;
-            }
-            return Ok(());
+            return self.reactivate(activate);
         }
         self.hide();
         self.appearance.invalidate();
@@ -361,6 +367,7 @@ impl<'a> Popup<'a> {
 
     pub fn hide(&mut self) {
         self.preview = None;
+        self.loading_preview = None;
         self.view = None;
         self.targets.clear();
         self.sample_until = None;
@@ -450,6 +457,15 @@ impl<'a> Popup<'a> {
             time: message.time,
         };
         // Escape must return to the history before PopupHost can dismiss the window.
+        if self.loading_preview.is_some() {
+            if preview::escape(&message) {
+                self.loading_preview = None;
+                return Ok(Input::Handled);
+            }
+            if matches!(message.message, WM_LBUTTONDOWN | WM_KEYDOWN | WM_MOUSEWHEEL) {
+                self.loading_preview = None;
+            }
+        }
         if self.preview.is_some() && preview::escape(&message) {
             self.dismiss_preview(models, now)?;
             return Ok(Input::Handled);
@@ -775,9 +791,7 @@ impl<'a> Popup<'a> {
                 {
                     view.extend_text_selection(point, now)?;
                 }
-                view.refresh_thumbnails(scene, models.history, now, |request| {
-                    thumbnail(models.store, request)
-                })?;
+                view.refresh_thumbnails(scene, models.history, now, thumbnail)?;
                 let controls = view.controls(now);
                 let list = FocusId(0);
                 let mut last_row = None;
@@ -887,18 +901,10 @@ fn control_down() -> bool {
     (unsafe { GetKeyState(i32::from(VK_CONTROL.0)) }) < 0
 }
 
-/// Decode the original image to cover the row's slot, falling back to the stored preview.
-fn thumbnail(
-    store: &copiago_core::history::History,
-    request: ThumbnailRequest<'_>,
-) -> Option<ThumbnailPixels> {
-    let original = match store.get(request.id.id) {
-        Ok(Some(copiago_core::history::StoredClip::Image(bytes))) => {
-            decode_scaled(&bytes, request.width, request.height).ok()
-        }
-        _ => None,
-    };
-    let picture = original.or_else(|| decode_scaled(request.preview?, 88, 56).ok())?;
+/// Painting a row must never decrypt and decode a full photo on the UI thread.
+/// The panel has already checked the stored PNG's byte and pixel bounds.
+fn thumbnail(request: ThumbnailRequest<'_>) -> Option<ThumbnailPixels> {
+    let picture = decode_scaled(request.preview?, request.width, request.height).ok()?;
     let (width, height) = picture.dimensions();
     Some(ThumbnailPixels {
         width,

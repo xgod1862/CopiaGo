@@ -1,0 +1,352 @@
+//! One WIC conversion at a time. Only the newest unstarted request for each
+//! destination is retained. The UI owns all decisions to publish or send.
+use std::{collections::VecDeque, io, sync::mpsc, thread, time::Instant};
+
+use copiago_core::history::Source;
+
+use super::Host;
+use crate::window::WindowWaker;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operation {
+    Phone,
+    HeldHistory,
+    CopyHistory,
+    ReadWindows,
+    SendHistory,
+    Preview,
+}
+
+type Work<T> = Box<dyn FnOnce() -> T + Send>;
+type Completion = Box<dyn FnOnce(&mut Host<'_>, Instant) + Send>;
+pub(super) type Images = Queue<Completion>;
+
+pub(super) struct Queue<T> {
+    wake: WindowWaker,
+    running: Option<(Option<Operation>, mpsc::Receiver<T>)>,
+    waiting: VecDeque<(Operation, Work<T>)>,
+    phone_history: u64,
+    pc_history: u64,
+}
+
+impl<T: Send + 'static> Queue<T> {
+    pub(super) fn new(wake: WindowWaker) -> Self {
+        Self {
+            wake,
+            running: None,
+            waiting: VecDeque::new(),
+            phone_history: 0,
+            pc_history: 0,
+        }
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.running.is_some() || !self.waiting.is_empty()
+    }
+
+    pub(super) fn history_revision(&self, source: Source) -> u64 {
+        match source {
+            Source::Phone => self.phone_history,
+            Source::Pc => self.pc_history,
+        }
+    }
+
+    /// A clear or opt-out invalidates only the history side effect. Clipboard
+    /// publication and automatic sends still belong to the current copy.
+    pub(super) fn invalidate_history(&mut self, source: Source) {
+        let revision = match source {
+            Source::Phone => {
+                self.cancel(Operation::HeldHistory);
+                &mut self.phone_history
+            }
+            Source::Pc => &mut self.pc_history,
+        };
+        *revision = revision.wrapping_add(1);
+    }
+
+    pub(super) fn cancel(&mut self, op: Operation) {
+        self.waiting.retain(|(queued, _)| *queued != op);
+        if let Some((active, _)) = &mut self.running
+            && *active == Some(op)
+        {
+            // Keep the receiver until WIC finishes so no second decoder can start.
+            *active = None;
+        }
+    }
+
+    fn push(&mut self, op: Operation, work: Work<T>) {
+        self.cancel(op);
+        self.waiting.push_back((op, work));
+    }
+
+    fn poll(&mut self) -> io::Result<Option<T>> {
+        if let Some((active, rx)) = &self.running {
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                other => other,
+            };
+            let current = active.is_some();
+            self.running = None;
+            if current {
+                return result.map(Some).map_err(io::Error::other);
+            }
+            drop(result);
+        }
+        if let Some((op, work)) = self.waiting.pop_front() {
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake;
+            thread::Builder::new()
+                .name("clipboard-image".into())
+                .spawn(move || {
+                    if tx.send(work()).is_ok() {
+                        wake.wake();
+                    }
+                })?;
+            self.running = Some((Some(op), rx));
+        }
+        Ok(None)
+    }
+}
+
+impl Images {
+    pub(super) fn submit<T: Send + 'static>(
+        &mut self,
+        op: Operation,
+        prepare: impl FnOnce() -> T + Send + 'static,
+        finish: impl FnOnce(&mut Host<'_>, T, Instant) + Send + 'static,
+    ) {
+        self.push(
+            op,
+            Box::new(move || {
+                let result = prepare();
+                Box::new(move |host, now| finish(host, result, now))
+            }),
+        );
+    }
+
+    pub(super) fn phone_changed(&mut self) {
+        self.cancel(Operation::Phone);
+        self.cancel(Operation::HeldHistory);
+        // A slow PC conversion must not send the previous image back over a
+        // newer phone copy, even before that copy reaches the Windows clipboard.
+        self.cancel(Operation::ReadWindows);
+    }
+
+    pub(super) fn cancel_session(&mut self) {
+        self.phone_changed();
+        self.cancel(Operation::SendHistory);
+    }
+}
+
+impl Host<'_> {
+    pub(super) fn poll_images(&mut self, now: Instant) -> bool {
+        self.prepare_preview();
+        let mut changed = false;
+        while self.images.pending() {
+            match self.images.poll() {
+                Ok(None) => break,
+                Ok(Some(finish)) => finish(self, now),
+                Err(error) => {
+                    super::report_error("image_worker", &error);
+                    self.set_status(
+                        copiago_core::i18n::message!("图片处理失败，请重新复制"),
+                        copiago_ui::history::StatusTone::Warning,
+                    );
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn next<T: Send + 'static>(queue: &mut Queue<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(item) = queue.poll().unwrap() {
+                return item;
+            }
+            assert!(queue.pending() && start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn rapid_copies_discard_running_and_intermediate_results_without_blocking_ui() {
+        let ui = thread::current().id();
+        let mut queue = Queue::new(WindowWaker::default());
+        let (tx, rx) = mpsc::channel();
+        queue.push(
+            Operation::Phone,
+            Box::new(move || {
+                assert_ne!(ui, thread::current().id());
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                1
+            }),
+        );
+        assert_eq!(queue.poll().unwrap(), None);
+        queue.push(
+            Operation::Phone,
+            Box::new(|| panic!("obsolete request started")),
+        );
+        queue.push(Operation::Phone, Box::new(|| 3));
+        queue.push(Operation::ReadWindows, Box::new(|| 4));
+        assert_eq!(queue.waiting.len(), 2);
+        assert_eq!(queue.poll().unwrap(), None);
+        tx.send(()).unwrap();
+        assert_eq!(next(&mut queue), 3);
+        assert_eq!(next(&mut queue), 4);
+        assert!(!queue.pending());
+    }
+
+    #[test]
+    fn clearing_one_history_keeps_sync_and_invalidates_only_earlier_records_for_that_source() {
+        for source in [Source::Phone, Source::Pc] {
+            let mut queue = Queue::new(WindowWaker::default());
+            let phone = queue.history_revision(Source::Phone);
+            let pc = queue.history_revision(Source::Pc);
+            queue.push(Operation::Phone, Box::new(move || (Source::Phone, phone)));
+            queue.push(Operation::ReadWindows, Box::new(move || (Source::Pc, pc)));
+            assert!(queue.poll().unwrap().is_none());
+            queue.invalidate_history(source);
+            for expected in [Source::Phone, Source::Pc] {
+                let (completed, revision) = next(&mut queue);
+                assert_eq!(completed, expected);
+                assert_eq!(
+                    queue.history_revision(completed) == revision,
+                    completed != source
+                );
+            }
+            assert!(!queue.pending());
+        }
+    }
+
+    #[test]
+    fn clearing_pc_history_keeps_held_phone_history_until_its_own_clear() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::HeldHistory, Box::new(|| ()));
+        queue.invalidate_history(Source::Pc);
+        assert!(queue.pending());
+        queue.invalidate_history(Source::Phone);
+        assert!(!queue.pending());
+    }
+
+    #[test]
+    fn using_latest_keeps_the_held_image_history_job_exactly_once() {
+        for stage in 0..=2 {
+            let mut queue = Queue::new(WindowWaker::default());
+            let (release, wait) = mpsc::channel();
+            queue.push(
+                Operation::HeldHistory,
+                Box::new(move || {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    "history"
+                }),
+            );
+            if stage > 0 {
+                assert_eq!(queue.poll().unwrap(), None);
+            }
+            if stage == 2 {
+                release.send(()).unwrap();
+                assert_eq!(next(&mut queue), "history");
+            }
+            queue.push(Operation::Phone, Box::new(|| "publish"));
+            if stage < 2 {
+                release.send(()).unwrap();
+                assert_eq!(next(&mut queue), "history");
+            }
+            assert_eq!(next(&mut queue), "publish");
+            assert!(!queue.pending());
+        }
+    }
+
+    #[test]
+    fn a_new_phone_copy_prevents_an_older_windows_image_from_being_pushed_back() {
+        let mut queue = Images::new(WindowWaker::default());
+        queue.submit(Operation::ReadWindows, || (), |_, _, _| {});
+        queue.submit(Operation::Phone, || (), |_, _, _| {});
+        queue.submit(Operation::HeldHistory, || (), |_, _, _| {});
+        queue.phone_changed();
+        assert!(!queue.pending());
+    }
+
+    #[test]
+    fn session_change_discards_phone_work_but_preserves_an_explicit_local_copy() {
+        let mut queue = Images::new(WindowWaker::default());
+        for op in [
+            Operation::Phone,
+            Operation::HeldHistory,
+            Operation::ReadWindows,
+            Operation::SendHistory,
+            Operation::CopyHistory,
+        ] {
+            queue.submit(op, || (), |_, _, _| {});
+        }
+        queue.cancel_session();
+        assert_eq!(queue.waiting.len(), 1);
+        assert!(queue.waiting[0].0 == Operation::CopyHistory);
+    }
+
+    #[test]
+    #[ignore = "native WIC throughput check with a generated 12-megapixel photo"]
+    fn large_photo_does_not_block_the_pump() {
+        use crate::window::{WM_APP_TRAY, Window, WindowEvent};
+        use copiago_win::tray::TrayAction;
+        use copiago_win::{
+            clipboard::PreparedImage,
+            image::{BgraImage, encode_png},
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let bytes =
+            encode_png(&BgraImage::from_bgra(4000, 3000, vec![0x99; 48_000_000]).unwrap()).unwrap();
+        let window = Window::new_gui().unwrap();
+        let mut queue = Queue::new(window.waker());
+        let started = Instant::now();
+        queue.push(
+            Operation::Phone,
+            Box::new(move || {
+                let staged = PreparedImage::new(&bytes);
+                let preview = super::super::sync::prepare_thumbnail(&bytes, true).unwrap();
+                assert!(!preview.is_empty());
+                staged
+            }),
+        );
+        assert!(queue.poll().unwrap().is_none());
+        let queued = started.elapsed();
+        let mut ticks = 0;
+        loop {
+            if let Some(result) = queue.poll().unwrap() {
+                result.unwrap();
+                break;
+            }
+            // SAFETY: The hidden test HWND lives on this thread. This is the
+            // same scalar action posted by the tray callback in production.
+            let posted = unsafe {
+                PostMessageW(
+                    window.handle(),
+                    WM_APP_TRAY,
+                    TrayAction::OpenHistory as usize,
+                    0,
+                )
+            };
+            assert_ne!(posted, 0);
+            assert!(matches!(
+                window.next_event().unwrap(),
+                Some(WindowEvent::Tray(TrayAction::OpenHistory))
+            ));
+            ticks += 1;
+            assert!(started.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ticks > 0);
+        eprintln!(
+            "12 MP: queued={queued:?} total={:?} pump ticks={ticks}",
+            started.elapsed()
+        );
+    }
+}

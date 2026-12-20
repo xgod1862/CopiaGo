@@ -28,6 +28,7 @@ use super::{Backend, ClipboardQueue, DeviceRunOptions, Failure, Transport};
 mod tests;
 
 pub(super) struct NativeDevice<'a> {
+    pub usb_arrival: tokio::sync::Notify,
     pub data_dir: &'a Path,
     pub addr: &'a UsbmuxdAddr,
     pub options: DeviceRunOptions,
@@ -64,6 +65,7 @@ impl Backend for NativeDevice<'_> {
         }
         let result = pair_over_usb(
             self.addr,
+            &self.usb_arrival,
             self.data_dir,
             self.options.allow_developer_setup,
             prompt,

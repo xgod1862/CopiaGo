@@ -3,12 +3,12 @@ use std::time::{Duration, Instant};
 use copiago_core::{diagnostic, history::Source, i18n::message, settings::SettingsChange};
 use copiago_device::DeviceCommand;
 use copiago_ui::{
-    history::{FileHint, FileHintAction, HistoryAction, StatusTone},
+    history::{FileHint, FileHintAction, HistoryAction, HistoryRowId, StatusTone},
     settings_page::{ConnectionState, DriverState, SettingSwitch, SettingsAction, SettingsEffect},
 };
 use copiago_win::startup;
 
-use super::{Host, Screen, driver, popup::Target};
+use super::{Host, Screen, driver, images::Operation, popup::Target, sync::HistoryCopy};
 
 const COPY_HIDE_DELAY: Duration = Duration::from_millis(450);
 
@@ -122,6 +122,9 @@ impl Host<'_> {
                 }
             }
             HistoryAction::Copy(id) | HistoryAction::CopySelection { row: id, .. } => {
+                self.copy_hide_at = None;
+                self.hide_after_image = None;
+                let hide = hide_after_copy(action, self.popup.preview_row().is_some());
                 let copied = if let HistoryAction::CopySelection { start, end, .. } = action {
                     self.history_page
                         .selection_text(id, start, end, || {
@@ -132,22 +135,16 @@ impl Host<'_> {
                         })
                         .is_some_and(|text| self.write_local_text(text).is_ok())
                 } else {
-                    self.copy_from_history(id).is_ok()
-                };
-                let hide = hide_after_copy(action, self.popup.preview_row().is_some());
-                self.copy_hide_at = (copied && hide).then_some(now + COPY_HIDE_DELAY);
-                if copied && hide {
-                    self.history_page.copied(id);
-                } else if copied {
-                    // Repainting the row to show a checkmark would discard its selection.
-                    self.show_feedback(&message!("已复制"));
-                } else {
-                    let notice = message!("无法复制这条历史");
-                    if !hide {
-                        self.show_feedback(&notice);
+                    match self.copy_from_history(id) {
+                        Ok(HistoryCopy::Published) => true,
+                        Ok(HistoryCopy::Preparing) => {
+                            self.hide_after_image = hide.then_some(id);
+                            return;
+                        }
+                        Err(_) => false,
                     }
-                    self.set_status(notice, StatusTone::Warning);
-                }
+                };
+                self.finish_history_copy(id, copied, hide, now);
             }
             HistoryAction::Send(id) => self.send_from_history(id),
             HistoryAction::RevealFile(id) => self.reveal_file(id),
@@ -163,6 +160,7 @@ impl Host<'_> {
                 if self.history.clear(Some(source)).is_err() {
                     self.set_status(message!("无法清空历史"), StatusTone::Warning);
                 } else {
+                    self.images.invalidate_history(source);
                     if source == Source::Pc {
                         self.remove_file_history(None);
                     }
@@ -184,6 +182,28 @@ impl Host<'_> {
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
             // The footer link leads to the update card at the top of Settings.
             HistoryAction::OpenUpdate => self.navigate(Screen::Settings, now),
+        }
+    }
+
+    pub(super) fn finish_history_copy(
+        &mut self,
+        id: HistoryRowId,
+        copied: bool,
+        hide: bool,
+        now: Instant,
+    ) {
+        self.copy_hide_at = (copied && hide).then_some(now + COPY_HIDE_DELAY);
+        if copied && hide {
+            self.history_page.copied(id);
+        } else if copied {
+            // Repainting the row to show a checkmark would discard its selection.
+            self.show_feedback(&message!("已复制"));
+        } else {
+            let notice = message!("无法复制这条历史");
+            if !hide {
+                self.show_feedback(&notice);
+            }
+            self.set_status(notice, StatusTone::Warning);
         }
     }
 
@@ -295,6 +315,17 @@ impl Host<'_> {
             // The normal redraw applies appearance changes without touching clipboard sync.
             return;
         }
+        match &change {
+            SettingsChange::History(false) => self.images.invalidate_history(Source::Phone),
+            SettingsChange::PcHistory(false) => self.images.invalidate_history(Source::Pc),
+            SettingsChange::Pull(_) | SettingsChange::PullTypes(_) => {
+                self.images.cancel(Operation::Phone)
+            }
+            SettingsChange::Push(_)
+            | SettingsChange::PushTypes(_)
+            | SettingsChange::PushMarked(_) => self.images.cancel(Operation::ReadWindows),
+            _ => {}
+        }
         self.clipboard_sync.update_settings(
             self.settings.settings().clone(),
             self.clipboard.sequence_number(),
@@ -400,6 +431,7 @@ impl Host<'_> {
     }
 
     fn begin_forget(&mut self) {
+        self.images.cancel_session();
         self.history_page.clear_file_hint();
         self.sender.invalidate_picker();
         if !self.stop_receipt_wait()

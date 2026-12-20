@@ -4,7 +4,18 @@ use std::process::ExitCode;
 
 #[cfg(windows)]
 fn main() -> ExitCode {
-    match windows::run() {
+    // Match the app worker: unoptimized CoreDevice futures can exhaust
+    // the Windows main thread stack during a real handshake.
+    #[cfg(debug_assertions)]
+    let result = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(windows::run)
+        .expect("start probe worker")
+        .join()
+        .expect("probe worker panicked");
+    #[cfg(not(debug_assertions))]
+    let result = windows::run();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("connection_probe: {error}");

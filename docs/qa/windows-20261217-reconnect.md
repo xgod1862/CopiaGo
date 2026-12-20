@@ -18,7 +18,7 @@
 | 手动继续 | 分别模拟一次可重试的握手失败和需用户处理的组件准备失败，在隐藏桌面调用一次“继续连接” | 从请求起分别为 1.260 秒、2.316 秒，均连上真机 | `wire-retry-b498b00f.log`、`wire-hold-a0c3f693.log` |
 | Release 恢复 | 只向正式构建的测试窗口投递系统唤醒消息，触发重建会话 | 两轮分别为 3.264 秒、3.430 秒，均自动恢复 | `wire-release-12e9a7ac.log`、`wire-release-0e37650d.log` |
 
-断开套接字和模拟错误使用构建目录内的独立源码副本。本轮 Release 直接从项目源码构建，无注入逻辑。原始记录保存在本机 `copiago-rs/target/ui-qa-fixed-d01b654/`。隐藏桌面没有 Explorer 托盘，日志中的 `tray_register` 失败不用于判断无线连接。
+断开套接字和模拟错误使用构建目录内的独立源码副本。本轮 Release 直接从项目源码构建，无注入逻辑。原始记录保存在本机 `target/ui-qa-fixed-d01b654/`。隐藏桌面没有 Explorer 托盘，日志中的 `tray_register` 失败不用于判断无线连接。
 
 ## Windows 界面和诊断
 

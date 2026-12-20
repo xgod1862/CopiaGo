@@ -53,24 +53,19 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Covers both the test build and build.ps1's release build for the msvc target.
-          workspaces: copiago-rs -> target
           # Pull requests restore main's cache but never save their own, so they cannot evict it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
-        working-directory: copiago-rs
         run: cargo test --workspace --locked
 
       - name: Test native Windows clipboard
-        working-directory: copiago-rs
         run: cargo test -p copiago-win --locked clipboard::tests::native_clipboard_round_trip -- --ignored --exact --nocapture
 
       - name: Check executable size
         # build.ps1 enforces the same budget when packages are built. Fork pull requests skip
         # packaging, so build and check the release executable here instead.
         if: env.BUILD_INSTALLER != 'true'
-        working-directory: copiago-rs
         run: |
           cargo build --release --locked --package copiago-app --bin copiago
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)." }
@@ -88,7 +83,7 @@ jobs:
             choco install innosetup --no-progress -y
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
           }
-          .\copiago-rs\scripts\build.ps1 -IsccPath $iscc -OutputDir release
+          .\scripts\build.ps1 -IsccPath $iscc -OutputDir release
           # Testers can compare these hashes with the files they receive.
           "### Packages" >> $env:GITHUB_STEP_SUMMARY
           "Commit: ``$env:GITHUB_SHA``" >> $env:GITHUB_STEP_SUMMARY

@@ -1,5 +1,5 @@
 ﻿#define AppName "CopiaGo"
-#define RepoRoot SourcePath + "\..\.."
+#define RepoRoot SourcePath + "\.."
 ; Program name and Run value from Python 1.2.0, used only to upgrade and clean up.
 #define PythonExeName "iPhoneClipboard.exe"
 #define LegacyStartupValue "iPhoneClipboardPrototype"
@@ -76,7 +76,7 @@ VersionInfoVersion={#FileVersion}
 VersionInfoTextVersion={#AppVersion}
 VersionInfoProductVersion={#FileVersion}
 VersionInfoProductTextVersion={#AppVersion}
-SetupIconFile={#RepoRoot}\copiago-rs\assets\copiago.ico
+SetupIconFile={#RepoRoot}\assets\copiago.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 #ifdef SignRelease
 SignTool=CopiaGoRelease
@@ -84,7 +84,7 @@ SignTool=CopiaGoRelease
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "chinesesimp"; MessagesFile: "{#RepoRoot}\copiago-rs\installer\ChineseSimplified.isl"
+Name: "chinesesimp"; MessagesFile: "{#RepoRoot}\installer\ChineseSimplified.isl"
 
 [Files]
 #ifdef SignRelease

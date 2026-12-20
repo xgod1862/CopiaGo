@@ -73,13 +73,13 @@ cargo test --release --locked -p copiago-app --bin copiago merged_shortcut_on_de
 ### 仓库快照与下一步
 
 1. 已有 Windows 文件历史、按发送再读取、手动粘贴和旧指令自动解压、设置开关、二维码入口、悬停操作、诊断与相关测试。小文件日志按 `file_push` 的 id 追踪准备、读取、打包、入队、写入、列举类型、读回与指令调用。结合 `file_limit`、`file_hint` 查看超限和提示。不要将 `paste=unconfirmed` 或 `save=unconfirmed` 解读为保存成功。
-2. 本次将隧道内单次被动连接和累计确认计数的初步实现放入 `vendor/jktcp/src/{adapter,handle}.rs`。暂停前在 `copiago-rs` 运行 `cargo check --workspace --locked --offline --all-targets -j 2` 通过。新增监听代码还没有接入正式设备会话，本次未重跑完整测试或重新打包。
+2. 本次将隧道内单次被动连接和累计确认计数的初步实现放入 `vendor/jktcp/src/{adapter,handle}.rs`。暂停前在仓库根目录运行 `cargo check --workspace --locked --offline --all-targets -j 2` 通过。新增监听代码还没有接入正式设备会话，本次未重跑完整测试或重新打包。
 3. 恢复时先同步 `copiago-ui/src/shortcut.rs`、设置、历史提示、英文翻译、README 和 `copiago-device/src/pasteboard/rsd/outbound.rs` 中的名称、二维码与启动地址。当前仍是「CopiaGo收文件」。旧 `file_shortcut_confirmed` 只代表已确认旧版，应另存合并版确认状态。不要让用户手动建文件夹或强制试收。
 4. 从 `copiago-app/src/gui/file_send.rs` 在读入内存前分流。小文件沿用剪贴板，超限单文件持有校验过的文件句柄和 64 位长度。未添加时给出添加入口。经设备命令队列交给当前 `RsdPasteboard` 的 adapter，复用已有隧道，不另建无线连接，不打开 Windows 监听端口。下载地址通过快捷指令文本输入传入。只接受本次配对端的一次性随机路径，设置等待授权、请求头和停滞超时。退出、断线或取消时释放连接及句柄。
 5. 大文件进度和诊断尚待开发。按正文确认字节计算百分比、已传量和速度，排除响应头。区分等待 iPhone 允许连接、传输中、电脑发送完成和未确认保存。按任务记录阶段耗时、累计字节、在途峰值、取消原因与错误类别，禁止记录口令、URL、文件名、完整路径或正文。避免阻塞文字和图片同步。
 6. 先用内存双工连接测错误路径、取消、慢接收、断线与限流，再跑格式、Clippy、工作区测试和中英文窄窗检查。后续经用户同意后，用正式代码在同一解锁会话重测小文件及 2 MiB、256 MiB、3 GiB、2 MiB 序列，记录授权次数、前台变化、名称、大小和可播放性。重连后单独观察授权。下文其他传输方案和续传为研究备选。
 
-本机原型备份位于 `copiago-rs/target/large-file-research/CopiaGo-merged-tunnel-prototype.zip`，重点看其中的 `pasteboard/rsd/download_trial.rs` 的 `paired_one`、`send` 和 `paired_selftest`。该目录属于本机构建缓存，清理 target 前先备份。原型、测试媒体、运行日志、配对信息和临时防火墙脚本均未作为产品代码上传。
+本机原型备份位于 `target/large-file-research/CopiaGo-merged-tunnel-prototype.zip`，重点看其中的 `pasteboard/rsd/download_trial.rs` 的 `paired_one`、`send` 和 `paired_selftest`。该目录属于本机构建缓存，清理 target 前先备份。原型、测试媒体、运行日志、配对信息和临时防火墙脚本均未作为产品代码上传。
 
 ## 2026-12-15 合并指令与加密隧道实测
 

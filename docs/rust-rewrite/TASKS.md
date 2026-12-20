@@ -1,5 +1,7 @@
 # CopiaGo Rust 版任务卡
 
+> 这些任务卡记录 Rust 重写阶段的工作。仓库路径已更新，旧版源码和原型可通过 [Python 1.2.0](https://github.com/xgod1862/CopiaGo/tree/v1.2.0/source) 和[原型报告](https://github.com/xgod1862/CopiaGo/blob/f9eef674694e8f0e2d8cb010830c53b827cbfd92/poc-rust/REPORT.md)查阅。当前开发步骤见[开发指南](../development.md)。
+
 用法：每张卡都能单独交给一个编码代理（Codex、Claude Code 等）。把"通用约束"和该卡片的全文一起作为任务说明即可。需求细节以 `docs/rust-rewrite/REQUIREMENTS.md` 为准，卡片里的 `F-xxx` 编号指向该文档。
 
 ---
@@ -7,7 +9,7 @@
 ## 通用约束（每个任务都必须遵守）
 
 1. **先读资料**：`docs/rust-rewrite/REQUIREMENTS.md`（全文）、`poc-rust/REPORT.md`、卡片"参考"一栏列出的文件。现有功能的行为以 Python 源码 `source/iphone_clip/` 为准，相关差异直接按源码调整实现和验收。
-2. **位置**：代码写在 `copiago-rs/` workspace 内。不要修改 `source/`（Python 版）和 `poc-rust/`（原型）。
+2. **位置**：仓库根目录是 Cargo 工作区，六个 crate 位于 `crates/`。
 3. **工具链**：`RUSTUP_HOME=E:\rust\rustup`、`CARGO_HOME=E:\rust\cargo`，`PATH` 加 `E:\rust\cargo\bin`；MSVC Build Tools 已安装。Rust 1.100、edition 2024。
 4. **依赖**：`idevice = "=0.1.68"`（`default-features = false`，按需开 feature，TLS 用 `ring`）；Windows API 用 `windows` 0.61 / `windows-sys` 0.59。新依赖必须是 MIT/Apache/BSD/ISC/Zlib 许可证。**禁止**复制或逐行翻译 pymobiledevice3（GPL‑3.0）代码，只能参考它的协议说明。
 5. **完成标准**：`cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace` 全部通过；卡片里的验收项逐条满足；在任务合并提交里写明验收结果、实测数据（体积/内存/耗时）、人工复验步骤和真机状态，汇总到阶段 PR。
@@ -43,14 +45,14 @@ M5:  T-PKG-01 → T-PKG-02 → T-QA-01
 ## M0 · 工程骨架
 
 ### T-CORE-01 创建 workspace 与 crate 骨架
-- **目标**：按 REQUIREMENTS 3.1 建立 `copiago-rs/` workspace 和六个 crate（空实现能编译），统一 release profile（`opt-level="z"`、`lto=true`、`codegen-units=1`、`strip=true`、`panic="abort"`）。
-- **产出**：`copiago-rs/Cargo.toml`、`crates/*/Cargo.toml` + `src/lib.rs`/`main.rs`、`copiago-rs/README.md`（构建命令、目录说明）、`copiago-rs/METRICS.md`（指标记录模板）、`rust-toolchain.toml`、`.gitignore`。
+- **目标**：按 REQUIREMENTS 3.1 在仓库根目录建立 Cargo 工作区和六个 crate（空实现能编译），统一 release profile（`opt-level="z"`、`lto=true`、`codegen-units=1`、`strip=true`、`panic="abort"`）。
+- **产出**：`Cargo.toml`、`crates/*/Cargo.toml` + `src/lib.rs`/`main.rs`、[开发指南](../development.md)（构建命令、目录说明）、[实测指标](METRICS.md)（指标记录模板）、`rust-toolchain.toml`、`.gitignore`。
 - **验收**：`cargo build --release` 通过；`copiago-app` 产出 `copiago.exe`，带版本资源和清单（Per‑Monitor V2、`supportedOS`），可用 `embed-resource` 或 `winres`。
 - **依赖**：无。
 
 ### T-CI-01 CI 与质量门禁
 - **目标**：F-PKG-4、N-6。
-- **产出**：`.github/workflows/rust.yml`（只在 `copiago-rs/**` 变化时触发）：fmt、clippy、test、release 构建、体积检查（exe > 6 MB 失败）、`cargo-deny`（许可证白名单 + 禁止 GPL）。`copiago-rs/deny.toml`。
+- **产出**：`.github/workflows/rust.yml` 负责格式检查、Clippy 和 `cargo-deny`（规则见 `deny.toml`）。`.github/workflows/windows-ci.yml` 负责测试、Release 构建和体积检查（exe > 6 MB 失败）。
 - **验收**：PR 上 CI 绿；故意加入 GPL 依赖时 CI 失败（在 PR 描述中说明验证过）。
 - **依赖**：T-CORE-01。
 
@@ -244,7 +246,7 @@ M5:  T-PKG-01 → T-PKG-02 → T-QA-01
 ### T-PKG-01 安装器与便携版
 - **目标**：F-PKG-1、F-PKG-2、F-PKG-5。
 - **参考**：`source/setup.iss`、`source/build.ps1`、`source/ChineseSimplified.isl`。
-- **产出**：`copiago-rs/installer/setup.iss`、`scripts/build.ps1`（构建 + 打包 + 体积报告）。
+- **产出**：`installer/setup.iss`、`scripts/build.ps1`（构建 + 打包 + 体积报告）。
 - **验收**：安装包 ≤ 6 MB、安装后 ≤ 12 MB。
 - **依赖**：T-APP-02。
 

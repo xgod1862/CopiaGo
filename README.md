@@ -108,21 +108,22 @@ In **Settings → My devices**, expand the iPhone and look for **How files are s
 
 ## Building from source
 
-CopiaGo is written in Rust; the source is in [`copiago-rs`](copiago-rs). Install [rustup](https://rustup.rs/); `rust-toolchain.toml` selects the toolchain.
+On Windows, install [rustup](https://rustup.rs/), MSVC Build Tools and the Windows SDK. Run these commands from the repository root. [rust-toolchain.toml](rust-toolchain.toml) selects the Rust version.
 
 ```powershell
-Set-Location copiago-rs
 cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-Packaging the installer and portable ZIP also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php). From the repository root:
+To build the installer and portable ZIP, install [Inno Setup](https://jrsoftware.org/isinfo.php) 6.5 or a later 6.x release and run the packaging script.
 
 ```powershell
-.\copiago-rs\scripts\build.ps1 -IsccPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+.\scripts\build.ps1
 ```
 
-Packages are written to `copiago-rs\target\packages`. See [copiago-rs/README.md](copiago-rs/README.md) for build, test and upgrade-verification details. The Python code for 1.2.0 and earlier remains in git history and at the [`v1.2.0`](https://github.com/xgod1862/CopiaGo/tree/v1.2.0) tag.
+The executable is in `target\release\copiago.exe` and the packages are in `target\packages`. The [development guide (in Chinese)](docs/development.md) covers the [workspace crates](crates), packaging options, upgrade tests and iPhone pairing checks.
+
+The Python code for 1.2.0 and earlier remains in Git history and at the [`v1.2.0`](https://github.com/xgod1862/CopiaGo/tree/v1.2.0) tag.
 
 ## Feedback and license
 

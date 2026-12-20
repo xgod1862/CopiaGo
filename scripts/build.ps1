@@ -12,7 +12,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $workspace = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
-$repo = Split-Path -Parent $workspace
 $targetDir = Join-Path $workspace 'target'
 if (!$OutputDir) { $OutputDir = Join-Path $targetDir 'packages' }
 
@@ -42,7 +41,7 @@ if (!$IsccPath) {
 }
 if (!$IsccPath) {
     $candidates = @(
-        (Join-Path $repo 'toolchain\InnoSetup\ISCC.exe')
+        (Join-Path $workspace 'toolchain\InnoSetup\ISCC.exe')
         (Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Inno Setup 6\ISCC.exe')
     )
     $IsccPath = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
@@ -69,7 +68,7 @@ $stagePath = Join-Path $outputPath ('.package-' + [guid]::NewGuid().ToString('N'
 $stage = New-Item -ItemType Directory -Path $stagePath
 try {
     $payload = New-Item -ItemType Directory -Path (Join-Path $stage.FullName 'payload')
-    Copy-Item -LiteralPath $exe.FullName,(Join-Path $repo 'LICENSE') -Destination $payload.FullName
+    Copy-Item -LiteralPath $exe.FullName,(Join-Path $workspace 'LICENSE') -Destination $payload.FullName
     $licenses = New-Item -ItemType Directory -Path (Join-Path $payload.FullName 'licenses')
     $chineseLicense = Join-Path $workspace 'installer\licenses\inno-setup-zh-cn\LICENSE'
     Copy-Item -LiteralPath $chineseLicense -Destination (Join-Path $licenses.FullName 'inno-setup-zh-cn.txt')

@@ -21,7 +21,7 @@
 
 ## 构建和回归
 
-在 `copiago-rs` 运行以下命令。Debug 和 Release 各通过 302 项，失败 0 项，忽略 11 项。格式、Clippy、Release 构建及 `git diff --check` 均通过。
+在仓库根目录运行以下命令。Debug 和 Release 各通过 302 项，失败 0 项，忽略 11 项。格式、Clippy、Release 构建及 `git diff --check` 均通过。
 
 ```powershell
 cargo fmt --all -- --check

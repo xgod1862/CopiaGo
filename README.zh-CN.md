@@ -85,7 +85,7 @@ Wi-Fi 中断时，面板会显示「正在重连」。网络恢复后 CopiaGo �
 - **手动粘贴**。请保持 iPhone 解锁。在「文件」里长按空白处粘贴，轻点 ZIP 解压。可在设置里关闭「单个文件也打包成 ZIP」。直接粘贴时 iOS 可能改名。若没有「粘贴」选项，在电脑的文件卡片或对应历史记录上点「改发 ZIP」，即可单次重发，不改变设置。手动粘贴多选文件时始终使用 ZIP，打包后上限为 32 MiB。
 - **自动保存**。在设置的「文件怎么存到 iPhone」中选「自动存好（推荐）」，用 iPhone「相机」扫码或添加[新版 CopiaGo传文件](https://www.icloud.com/shortcuts/774e8d2061d14a9197c4d320588b9b17)。已有同名旧版时，先给旧版改名备份。新版保留原名，安装后在电脑点「已添加」。请保持手机解锁，确认是本次传输后再允许连接和保存。
 - **批量和大文件**。新版每次可选 1 至 128 个本机文件，通过配对隧道逐个保存，不覆盖手机剪贴板，也不另开局域网监听端口。在托盘面板中查看进度和结果，或取消发送。超过手动粘贴的 32 MiB 限额时，请使用自动保存。
-- **核对结果**。电脑收到有效保存回执后才显示该项已保存。若断线或结果未确认，先到「文件 → 浏览 → 我的 iPhone → 下载 → CopiaGo」核对，只重试缺少的文件。若目录不可用，在快捷指令的「创建文件夹」中重选本机「下载」。详见[测试说明](copiago-rs/docs/qa/windows-to-iphone.md)。
+- **核对结果**。电脑收到有效保存回执后才显示该项已保存。若断线或结果未确认，先到「文件 → 浏览 → 我的 iPhone → 下载 → CopiaGo」核对，只重试缺少的文件。若目录不可用，在快捷指令的「创建文件夹」中重选本机「下载」。详见[测试说明](docs/qa/windows-to-iphone.md)。
 - **兼容旧版**。已有自动保存配置不会自动升级。可在设置里点「重新添加」更新，或选「使用旧版」继续使用 1.4.0 的方式。旧模式的小文件会替换手机剪贴板，多选文件会收到一个需手动解压的 ZIP，电脑无法确认保存结果。
 - 电脑历史只保存加密的位置引用，点击发送时读取本机文件。手动粘贴会替换手机剪贴板。暂不支持文件夹、网络路径和重解析点。
 - 双端历史默认关闭。开启后，在托盘的「iPhone」或「电脑」列表里把鼠标移到记录上，即可看到操作按钮。从 iPhone 收到的超过 32 MB 的文件只记录它在 `received` 文件夹中的位置，文件被清理后，这条历史会自动移除。
@@ -108,21 +108,22 @@ Wi-Fi 中断时，面板会显示「正在重连」。网络恢复后 CopiaGo �
 
 ## 从源码构建
 
-CopiaGo 使用 Rust 编写，源码在 [`copiago-rs`](copiago-rs)。安装 [rustup](https://rustup.rs/) 后，工具链版本由 `rust-toolchain.toml` 自动选择。
+在 Windows 上安装 [rustup](https://rustup.rs/)、MSVC Build Tools 和 Windows SDK。在仓库根目录运行以下命令，[rust-toolchain.toml](rust-toolchain.toml) 会自动选择 Rust 版本。
 
 ```powershell
-Set-Location copiago-rs
 cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-打包安装程序和便携版另需 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，在仓库根目录运行：
+如需生成安装包和便携版 ZIP，请安装 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.5 或更新的 6.x 版本，然后运行打包脚本。
 
 ```powershell
-.\copiago-rs\scripts\build.ps1 -IsccPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+.\scripts\build.ps1
 ```
 
-产物位于 `copiago-rs\target\packages`。更多构建、测试和升级验收说明见 [copiago-rs/README.md](copiago-rs/README.md)。1.2.0 及更早的 Python 版本代码保留在 git 历史和 [`v1.2.0`](https://github.com/xgod1862/CopiaGo/tree/v1.2.0) 标签中。
+可执行文件位于 `target\release\copiago.exe`，安装包和便携版位于 `target\packages`。[开发指南](docs/development.md)介绍了[各个 crate](crates) 的职责、打包参数、旧版升级和 iPhone 配对验证步骤。
+
+1.2.0 及更早的 Python 版本代码保留在 Git 历史和 [`v1.2.0`](https://github.com/xgod1862/CopiaGo/tree/v1.2.0) 标签中。
 
 ## 反馈与许可
 

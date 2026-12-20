@@ -7,7 +7,7 @@
 按[Windows 联调清单](roadmap-windows.md)在本机完成构建和配对。先在 `Baseline` 开启自动保存，用原指令发一份 256 MiB 视频和一组多选文件作对照。每次切换实验前从托盘退出程序，在仓库根目录运行下方命令，沿用相同的 `-RunId`。第二个副本将参数换为 `Callback`。
 
 ```powershell
-.\copiago-rs\scripts\roadmap-qa.ps1 -Mode Receipt
+.\scripts\roadmap-qa.ps1 -Mode Receipt
 ```
 
 | COPIAGO_RECEIPT | COPIAGO_X_CALLBACK | 自动保存大文件或多选 ZIP |

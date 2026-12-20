@@ -1,8 +1,15 @@
 # 一台 Windows 电脑与多台 iPhone 自动同步
 
-**可行，整体难度中高。** Windows 只需监听一次本机剪贴板，每部已连接的手机都能发送和接收。常规复制无需选择设备，只有电脑手动发文件时才选接收方。主要工作是把目前只为一台手机维护的状态按设备拆开，并验证多台同时复制时不会反复回传或覆盖较新的内容。
+**多设备首版已接入 Windows 程序，待双机真机验证。** 电脑只监听一次本机剪贴板。每部已连接的 iPhone 都有独立会话，常规复制无需指定手机，只有电脑手动发文件时才选接收方。见[双机测试步骤](multi-device-qa.md)。
 
-2026-12-20，基于 CopiaGo 1.4.2（`54e5b3094a81039e0705aec54b4d95cbff193b71`）。本分支仅增加研究记录与实验测试，正式程序仍是单设备版本。Windows 侧已验证三路命令分发和临时历史库升级，双机真机联调尚未进行。
+2026-12-20。初始调研基于 CopiaGo 1.4.2（`54e5b3094a81039e0705aec54b4d95cbff193b71`）。多设备实现已合入主分支的 #86 修复。以下行为表描述预期，后半部分保留动工前的调研与实验记录。
+
+## 首版实现
+
+- [设备身份](../copiago-rs/crates/copiago-device/src/profiles.rs)给每部手机分配本地编号。旧目录只有一份无线记录时自动关联，多份无编号的记录需要逐台用 USB 确认。忘记操作限定在所选设备。已确认的文件快捷指令按设备保存。
+- [桌面会话](../copiago-rs/crates/copiago-app/src/gui/phones.rs)各自维护连接、发送队列、待收文件和重试任务。[同步处理](../copiago-rs/crates/copiago-app/src/gui/sync.rs)只把文本和图片广播给符合条件的在线手机，排除原始来源。手机互传默认关闭。后台图片结果会复核来源、电脑剪贴板序号与更新顺序。
+- [历史库](../copiago-rs/crates/copiago-core/src/history.rs)给旧数据增加默认来源编号 0，保留原有加密载荷。按设备去重和清理。历史列表按本机记录顺序合并，在[面板](../copiago-rs/crates/copiago-ui/src/panel/chrome/devices.rs)可叠加来源和类型筛选。历史总开关可同时启用两端记录，原来的来源开关仍可单独调整。
+- [文件选择](../copiago-rs/crates/copiago-app/src/gui/file_send/picker.rs)面向当前在线设备。多台在线时默认不勾选，忙碌目标不可选。选文件过程中在线设备集合变化会提示重选，确认后按设备跟踪结果，掉线不会改投其他手机。
 
 ## 用户看到的行为
 
@@ -16,11 +23,31 @@
 | C 复制 | 写入 Windows | 写入 Windows，同时发给 A、B | C 一条 |
 | 电脑手动发文件 | 仅发给选定设备 | 仅发给选定设备 | 进度、结果和重试归各接收方 |
 
-- 保留「手机 → 电脑」和「电脑 → 手机」两个方向开关，新增「手机之间自动同步」，建议默认关。手机互传由 Windows 中转，电脑需要在线。转发独立于 Windows 的剪贴板读写，遵守允许的收发内容类型。沿用已有的历史和敏感内容设置。新增配对时说明共享范围，避免把允许发给原手机的敏感内容静默扩展到新手机。
+- 保留「手机 → 电脑」和「电脑 → 手机」两个方向开关，新增「手机之间自动同步」，默认关闭。手机互传由 Windows 中转，电脑需要在线。转发独立于 Windows 的剪贴板读写，遵守允许的收发内容类型。沿用已有的历史和敏感内容设置。新增配对时说明共享范围，避免把允许发给原手机的敏感内容静默扩展到新手机。
 - 历史默认混合呈现已开启记录的来源。可筛选「全部设备 / Windows / 所有 iPhone / 具体手机」，再叠加「全部类型 / 文本 / 图片 / 文件」。筛选只影响查看，不改变同步目标。
-- 电脑复制本地文件不自动发送。手动发送支持单选或多选接收方，只有一台在线时可直接显示其名称并发送。手机复制文件沿用当前接收到电脑的大小阈值和确认规则，首版建议文件不参加手机间广播。文件确认与选择接收设备是两个操作。
+- 电脑复制本地文件不自动发送。手动发送支持单选或多选接收方，只有一台在线时直接发送。手机复制文件沿用当前接收到电脑的大小阈值和确认规则，文件不参加手机间广播。文件确认与选择接收设备是两个操作。
 
-## 难度和工作量
+## Windows 验证记录
+
+2026-12-20，Windows x64 MSVC，代码提交 `c839cf6`。Debug 和 Release 各通过 353 项，默认各忽略 13 项。各包含 19 项名含 `multi_device` 的用例。另行运行了默认忽略的 1200 万像素合成图测试，WIC 后台处理期间隐藏窗口持续接收托盘消息。小隧道配置下文件发送测试通过 17 项，忽略 3 项。格式检查和全工作区 Clippy 通过。
+
+本次没有操作真实手机、原安装目录或用户的系统剪贴板。模拟 USB 列表、配对目录、内存隧道、临时历史库、Windows 原生离屏控件与图片转换的测试结果不能代替真机验收。下一步重点核对同网双机、iOS 实际粘贴、相册照片、接力共存、拔线重连和逐台文件保存回执。
+
+在 `copiago-rs` 下可以复查。
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
+cargo test --workspace --release --locked --offline
+cargo test -p copiago-app --offline --locked large_photo_does_not_block_the_pump -- --ignored --nocapture
+$env:COPIAGO_SMALL_TUNNEL = '1'
+cargo test --offline --locked -p copiago-app --bin copiago 'file_send::tests'
+Remove-Item Env:COPIAGO_SMALL_TUNNEL
+cargo build --locked --offline --release -p copiago-app
+```
+
+## 动工前的难度和工作量估算
 
 假设由一名熟悉仓库的开发者实施，沿用现有界面和配对隧道，且两部测试手机随时可用。包含开发、Windows 回归及双机联调，不含等待设备、发布和新增平台。以下是排期估算，尚未测得真机开发耗时。
 
@@ -57,7 +84,9 @@
 | **devicehub_rs**，Rust iOS 设备管理 | [枚举设备、缓存名称、切换时关闭旧会话](https://github.com/jkcoxson/devicehub_rs/blob/5bcd100281bd0afa56a139735f3bf1fa78caf3dd/src/session.rs#L263-L365)。 | 只借鉴枚举和缓存。单会话切换不能满足同时广播。 |
 | **icloud-copy-board**，Windows 与 iPhone 文字同步 | [无线和 USB 都要求选定唯一目标](https://github.com/wyxu95/icloud-copy-board/blob/0532bb1260448509994ea94c15e81153ac3d6cd6/src/phone.rs#L23-L74)，多台可用时传入 `--device`。 | 可参考诊断工具如何明确目标，避免误把多份配对记录当成多台在线。 |
 
-## CopiaGo 的改动位置
+## 原单机版本的改动位置分析
+
+以下引用的文件行号、单机限制与实验结论对应调研提交 `7d760d9`，可用 `git show 7d760d9:docs/multi-device.md` 回看。当前分支的实现见文首。
 
 ### 1. 配对和忘记设备
 
@@ -94,7 +123,7 @@
 - [当前只有一份发送任务](../copiago-rs/crates/copiago-app/src/gui/file_send.rs#L151-L175)和[一份等待接收的文件状态](../copiago-rs/crates/copiago-app/src/gui/sync.rs#L721-L769)。后者也要按来源分开，避免 A 的复制清掉 B 的确认框。传统手动粘贴会写手机剪贴板，需防止后续自动广播悄悄覆盖待粘贴的文件。
 - 沿用[当前隧道内的一次性下载和回执](../copiago-rs/crates/copiago-device/src/pasteboard/rsd/upload.rs#L120-L169)。按目标手机确认快捷指令能力，缺回执不自动重发。不增加普通局域网文件服务。
 
-## Windows 实验记录
+## 早期 Windows 实验记录
 
 Windows x64 MSVC，Rust 1.100.0。以下各层单独验证，尚未串成一次端到端真机传输。命令在 `copiago-rs` 目录执行。
 

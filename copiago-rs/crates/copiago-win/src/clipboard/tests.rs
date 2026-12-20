@@ -170,6 +170,7 @@ fn native_clipboard_round_trip() {
     })
     .expect("read written text and privacy markers from native clipboard");
 
+    let image_started = clipboard.sequence_number();
     replace(
         external.0,
         [(
@@ -177,14 +178,28 @@ fn native_clipboard_round_trip() {
             OwnedMemory::from_bytes(&encode_text(TEXT).unwrap()).unwrap(),
         )],
     );
+    assert_ne!(clipboard.sequence_number(), image_started);
+    // A slow phone image must not clobber a newer user copy.
+    let staged = thread::spawn(|| PreparedImage::new(PNG))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert!(!clipboard.publish_image(staged, image_started).unwrap());
     assert!(
         matches!(clipboard.read().map(|copy| copy.content), Ok(ClipboardRead::Text(text)) if text == TEXT)
     );
 
     let conversion = Instant::now();
-    clipboard
-        .write_image(PNG)
-        .expect("write native DIBV5 and PNG");
+    let current = clipboard.sequence_number();
+    let staged = thread::spawn(|| PreparedImage::new(PNG))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert!(
+        clipboard
+            .publish_image(staged, current)
+            .expect("write native DIBV5 and PNG")
+    );
     let write_png = conversion.elapsed();
     assert!(matches!(
         clipboard.read(),
@@ -208,8 +223,10 @@ fn native_clipboard_round_trip() {
     .expect("read written PNG and DIBV5 from native clipboard");
 
     replace(external.0, [(CF_DIBV5.into(), dib)]);
-    let ClipboardRead::Png(png) = clipboard
-        .read()
+    let reader = clipboard.image_reader().expect("DIB-only clipboard");
+    let ClipboardRead::Png(png) = thread::spawn(move || reader.read())
+        .join()
+        .unwrap()
         .expect("read native DIBV5-only bitmap")
         .content
     else {

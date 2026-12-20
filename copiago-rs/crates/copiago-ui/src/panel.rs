@@ -89,7 +89,7 @@ impl PanelLayout {
 /// What the host should decode for one visible image item.
 pub struct ThumbnailRequest<'a> {
     pub id: HistoryRowId,
-    /// The stored 88 × 56 PNG, when valid. Use it if the original cannot be read.
+    /// The stored 88 × 56 PNG, when valid. No full-resolution read is needed.
     pub preview: Option<&'a [u8]>,
     /// Pixel size of the image slot. Decode to fit inside it, keeping the aspect ratio.
     pub width: u32,

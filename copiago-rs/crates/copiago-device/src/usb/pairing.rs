@@ -7,6 +7,10 @@ use copiago_core::{
 };
 use idevice::remote_pairing::{RemotePairingLockdownService, errors::RemotePairingError};
 use idevice::usbmuxd::errors::UsbmuxdError;
+use tokio::{
+    sync::Notify,
+    time::{Duration, sleep, timeout},
+};
 use tracing::{Dispatch, instrument::WithSubscriber};
 
 use super::{
@@ -86,6 +90,7 @@ impl From<IdeviceError> for PairingError {
 
 pub(crate) async fn pair_over_usb(
     addr: &UsbmuxdAddr,
+    arrival: &Notify,
     data_dir: &Path,
     allow_developer_setup: bool,
     phone_key: Option<i64>,
@@ -93,24 +98,8 @@ pub(crate) async fn pair_over_usb(
 ) -> Result<DeviceInfo, PairingError> {
     // idevice diagnostics include the underlying pairing payloads.
     async {
-        let provider = if phone_key.is_some() {
-            // An already enrolled phone may remain attached during setup.
-            let mut devices = super::list_usb_devices(addr)
-                .await
-                .map_err(PairingError::Usb)?;
-            devices.retain(|d| matches!(crate::profiles::enrolled(data_dir, &d.udid), Ok(false)));
-            match devices.as_slice() {
-                [d] => d.to_provider(addr.clone(), "CopiaGo"),
-                [] => return Err(PairingError::Usb(UsbProbeError::NoUsbDevice)),
-                _ => {
-                    return Err(PairingError::Usb(UsbProbeError::MultipleUsbDevices(
-                        devices.len(),
-                    )));
-                }
-            }
-        } else {
-            single_usb_provider(addr).await.map_err(PairingError::Usb)?
-        };
+        let provider =
+            pairing_provider(addr, arrival, phone_key.map(|_| data_dir), &prompt).await?;
         let result = pair(&provider, phone_key, data_dir, prompt).await;
         if allow_developer_setup
             && matches!(
@@ -125,6 +114,70 @@ pub(crate) async fn pair_over_usb(
     }
     .with_subscriber(Dispatch::none())
     .await
+}
+
+// Filter every enumeration, including those following an arrival notification.
+// A phone already managed by its own worker may stay attached during pairing.
+async fn available_provider(
+    addr: &UsbmuxdAddr,
+    enrollment: Option<&Path>,
+) -> Result<UsbmuxdProvider, UsbProbeError> {
+    let Some(root) = enrollment else {
+        return single_usb_provider(addr).await;
+    };
+    let mut devices = super::list_usb_devices(addr).await?;
+    devices.retain(|d| matches!(crate::profiles::enrolled(root, &d.udid), Ok(false)));
+    match devices.as_slice() {
+        [d] => Ok(d.to_provider(addr.clone(), "CopiaGo")),
+        [] => Err(UsbProbeError::NoUsbDevice),
+        _ => Err(UsbProbeError::MultipleUsbDevices(devices.len())),
+    }
+}
+
+/// After installing Apple support its port can be ready before the USB
+/// interfaces bind. Only wait during an explicit pairing, never on Wi-Fi
+/// fallback or on an ambiguous device list.
+pub(super) async fn pairing_provider(
+    addr: &UsbmuxdAddr,
+    arrival: &Notify,
+    enrollment: Option<&Path>,
+    prompt: &impl Fn(Message) -> ControlFlow<()>,
+) -> Result<UsbmuxdProvider, PairingError> {
+    match available_provider(addr, enrollment).await {
+        Err(UsbProbeError::NoUsbDevice) => {}
+        other => return other.map_err(PairingError::Usb),
+    }
+    if prompt(message!(
+        "正在等待 Apple 服务识别 iPhone。请解锁手机，重新插拔数据线，识别后会自动继续。"
+    ))
+    .is_break()
+    {
+        return Err(PairingError::Stopped);
+    }
+    let started = tokio::time::Instant::now();
+    let mut arrivals = 0;
+    let mut polls = 0;
+    let provider = timeout(Duration::from_secs(10), async {
+        loop {
+            // Unlocking doesn't always trigger an attach event.
+            tokio::select! {
+                () = arrival.notified() => arrivals += 1,
+                () = sleep(Duration::from_secs(1)) => polls += 1,
+            }
+            match available_provider(addr, enrollment).await {
+                Err(UsbProbeError::NoUsbDevice) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(UsbProbeError::NoUsbDevice));
+    copiago_core::diagnostic::event(format_args!(
+        "event=usb_enumeration arrivals={arrivals} polls={polls} duration_ms={} error={:?}",
+        started.elapsed().as_millis(),
+        provider.as_ref().err()
+    ));
+    provider.map_err(PairingError::Usb)
 }
 
 async fn pair(

@@ -448,6 +448,40 @@ pub(super) async fn read_clip(
     listing: Snapshot,
     language: impl FnOnce() -> Language,
 ) -> Result<Update, PasteboardError> {
+    let started = listing.declares_image().then(|| {
+        let heic = listing.types().any(|uti| uti == HEIC_UTI);
+        diagnostic::event(format_args!("event=image_read stage=begin heic={heic}"));
+        tokio::time::Instant::now()
+    });
+    let result = read_content(backend, listing, language).await;
+    let Some(started) = started else {
+        return result;
+    };
+    // Only known formats may appear in a shared diagnostic report.
+    let format = match result.as_ref().map(|update| &update.event) {
+        Ok(Some(DeviceEvent::Clip {
+            clip: Clip::Image { uti, .. },
+            ..
+        })) => IMAGE_FORMATS
+            .iter()
+            .find(|(known, _)| *known == uti)
+            .map_or("other", |(_, mime)| *mime),
+        Ok(Some(DeviceEvent::ReadFailed { .. })) => "unreadable",
+        Ok(_) => "other",
+        Err(_) => "error",
+    };
+    diagnostic::event(format_args!(
+        "event=image_read stage=end format={format} duration_ms={}",
+        started.elapsed().as_millis()
+    ));
+    result
+}
+
+async fn read_content(
+    backend: &mut impl PasteboardBackend,
+    listing: Snapshot,
+    language: impl FnOnce() -> Language,
+) -> Result<Update, PasteboardError> {
     // Universal Clipboard content can replace the copy between any two requests. A
     // remote snapshot has no change ID, so `has_different_change` cannot catch it.
     if listing.remote {

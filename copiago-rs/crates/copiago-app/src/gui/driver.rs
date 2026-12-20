@@ -557,8 +557,18 @@ impl Drop for Process {
 
 /// Explains why "find a USB iPhone" failed from what Windows itself sees on USB.
 /// Replaces the previous repair action and returns the matching next step.
-pub(super) fn explain_missing_iphone(driver: &mut DriverState, presence: UsbPresence) -> Message {
+pub(super) fn explain_missing_iphone(
+    driver: &mut DriverState,
+    presence: UsbPresence,
+    repair: bool,
+) -> Message {
     diagnostic::event(format_args!("event=usb_presence state={presence:?}"));
+    if repair {
+        *driver = DriverState::ServiceUnavailable;
+        return message!(
+            "Apple 服务仍未识别 iPhone。请点「修复连接服务」，允许 Windows 重启服务并重新识别手机。"
+        );
+    }
     *driver = if presence == UsbPresence::DriverProblem {
         DriverState::UsbDriver
     } else {
@@ -571,8 +581,8 @@ pub(super) fn explain_missing_iphone(driver: &mut DriverState, presence: UsbPres
         UsbPresence::DriverProblem => message!(
             "电脑检测到了 iPhone，但 Apple 的 USB 驱动没有正常工作。点「修复 Apple 驱动」并在 Windows 弹窗中点「是」即可自动修复。"
         ),
-        UsbPresence::Working => message!(
-            "电脑检测到了 iPhone，但还不能和它通信。请解锁 iPhone 并停留在主屏幕，手机上出现「要信任此电脑吗」时点「信任」，然后点「连接 iPhone」。"
+        UsbPresence::Working | UsbPresence::PhotoOnly => message!(
+            "Windows 检测到了 iPhone，Apple 服务尚未识别。请解锁手机，拔下数据线，等 5 秒再插回，然后点「连接 iPhone」。"
         ),
         // Reinstalling a driver never re-enables a device, so no repair button here.
         UsbPresence::Disabled => message!(

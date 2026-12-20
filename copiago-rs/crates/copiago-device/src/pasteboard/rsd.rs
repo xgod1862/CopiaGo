@@ -5,6 +5,7 @@ use std::{ops::ControlFlow, path::Path};
 
 use copiago_core::{
     clip::{FileDelivery, FileOffer, PasteboardChange},
+    diagnostic,
     files::ReceivedFile,
     i18n::Language,
     settings::Settings,
@@ -82,10 +83,7 @@ pub(crate) async fn watch_rsd(
     emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let port = pasteboard_port(rsd)?;
-    let mut notifications = timeout(METADATA_TIMEOUT, subscribe(adapter, rsd))
-        .with_subscriber(Dispatch::none())
-        .await
-        .map_err(|_| PasteboardError::NotificationsUnavailable)??;
+    let mut notifications = None;
 
     let mut backend = RsdPasteboard {
         adapter: adapter.clone(),
@@ -99,11 +97,30 @@ pub(crate) async fn watch_rsd(
     watch(
         &mut backend,
         async || {
-            notifications
+            // Only this lane owns the subscription. The metadata poll runs
+            // even when the phone cannot open a notification proxy at all.
+            let mut proxy = match notifications.take() {
+                Some(proxy) => proxy,
+                None => timeout(METADATA_TIMEOUT, subscribe(adapter, rsd))
+                    .with_subscriber(Dispatch::none())
+                    .await
+                    .map_err(|_| {
+                        diagnostic::event(format_args!(
+                            "event=notification_error step=subscribe reason=timeout"
+                        ));
+                        PasteboardError::NotificationsUnavailable
+                    })??,
+            };
+            let name = proxy
                 .receive_notification()
                 .with_subscriber(Dispatch::none())
                 .await
-                .map_err(|_| PasteboardError::NotificationsClosed)
+                .map_err(|error| {
+                    log_proxy_error("receive", &error);
+                    PasteboardError::NotificationsClosed
+                })?;
+            notifications = Some(proxy);
+            Ok(name)
         },
         options.wireless,
         || options.filename_language(),
@@ -121,20 +138,44 @@ fn pasteboard_port(rsd: &RsdHandshake) -> Result<u16, PasteboardError> {
         .ok_or(PasteboardError::ServiceMissing)
 }
 
+// Device errors can contain a raw reply. Never format them into a report.
+fn log_proxy_error(step: &'static str, error: &idevice::IdeviceError) {
+    use idevice::IdeviceError;
+    let reason = match error {
+        IdeviceError::NotificationProxyDeath => "proxy_death",
+        IdeviceError::UnexpectedResponse(_) => "unexpected_response",
+        IdeviceError::Timeout => "timeout",
+        IdeviceError::Socket(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => "eof",
+        IdeviceError::Socket(_) => "socket",
+        _ => "device",
+    };
+    diagnostic::event(format_args!(
+        "event=notification_error step={step} reason={reason} code={}",
+        error.code()
+    ));
+}
+
 async fn subscribe(
     adapter: &mut AdapterHandle,
     rsd: &mut RsdHandshake,
 ) -> Result<NotificationProxyClient, PasteboardError> {
     let mut notifications = NotificationProxyClient::connect_rsd(adapter, rsd)
         .await
-        .map_err(|_| PasteboardError::NotificationsUnavailable)?;
+        .map_err(|error| {
+            log_proxy_error("connect", &error);
+            PasteboardError::NotificationsUnavailable
+        })?;
     notifications
         .observe_notification(NOTIFICATIONS[0])
         .await
-        .map_err(|_| PasteboardError::NotificationsUnavailable)?;
+        .map_err(|error| {
+            log_proxy_error("observe", &error);
+            PasteboardError::NotificationsUnavailable
+        })?;
     for name in &NOTIFICATIONS[1..] {
         let _ = notifications.observe_notification(*name).await;
     }
+    diagnostic::event(format_args!("event=notification_ready"));
     Ok(notifications)
 }
 
@@ -332,6 +373,67 @@ mod tests {
     };
     use copiago_core::clip::Clip;
     use tokio::time::Instant;
+
+    /// Drop only this test's proxy socket. The authenticated tunnel must
+    /// still support both a second subscription and metadata reads.
+    #[tokio::test]
+    #[ignore = "requires ICB_DATA_DIR for a paired Wi-Fi iPhone; reads only"]
+    async fn wifi_proxy_recovery_on_one_tunnel() {
+        use crate::wifi::{find_paired_device, open_wifi_tunnel};
+        let data_dir = std::path::PathBuf::from(std::env::var_os("ICB_DATA_DIR").unwrap());
+        let phone = find_paired_device(&data_dir).expect("one paired phone");
+        let (mut tunnel, _) = open_wifi_tunnel(&phone, Default::default()).await.unwrap();
+        let mut backend = RsdPasteboard {
+            adapter: tunnel.adapter.clone(),
+            app_port: None,
+            port: pasteboard_port(&tunnel.rsd).unwrap(),
+            data_dir: &data_dir,
+        };
+        let restored = tokio::sync::Notify::new();
+        let mut subscribed = 0;
+        let mut connected = 0;
+        let result = timeout(
+            std::time::Duration::from_secs(20),
+            watch(
+                &mut backend,
+                async || {
+                    let _proxy = subscribe(&mut tunnel.adapter, &mut tunnel.rsd).await?;
+                    subscribed += 1;
+                    if subscribed == 1 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        return Err(PasteboardError::NotificationsClosed);
+                    }
+                    // Span at least one periodic poll. The command future is
+                    // re-created on every select, so delay here, not there.
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    restored.notify_one();
+                    std::future::pending().await
+                },
+                true,
+                || Language::ZhCn,
+                &mut PasteboardState::default(),
+                async |_| {
+                    restored.notified().await;
+                    None
+                },
+                |event| {
+                    if matches!(
+                        event,
+                        DeviceEvent::Status(crate::ConnState::Connected { .. }, _)
+                    ) {
+                        connected += 1;
+                    }
+                    ControlFlow::Continue(())
+                },
+            ),
+        )
+        .await;
+        let after = pull_snapshot(&mut backend, PullPolicy::AllPromised).await;
+        tunnel.close().await.unwrap();
+        assert_eq!((subscribed, connected), (2, 1));
+        assert!(matches!(result, Ok(Ok(None))));
+        assert!(after.is_ok());
+    }
 
     #[test]
     fn set_serializes_ordered_text_representations_and_png_bytes() {

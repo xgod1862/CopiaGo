@@ -208,14 +208,21 @@ impl ClipboardSync {
         (false, outgoing)
     }
 
+    pub(super) fn is_latest(&self, at: std::time::Instant) -> bool {
+        self.latest == Some(at)
+    }
+
+    pub(super) fn may_relay(&self, kind: SyncKind) -> bool {
+        kind != SyncKind::File
+            && self.settings.relay
+            && self.settings.pull_types.contains(&kind)
+            && self.settings.push_types.contains(&kind)
+    }
+
     /// A phone copy is forwarded directly (never through the Windows listener).
     /// Respect both content allowlists even when one clipboard direction is off.
     fn relay(&self, clip: &Clip) -> Option<Clip> {
-        let kind = clip_kind(clip);
-        if !self.settings.relay
-            || !self.settings.pull_types.contains(&kind)
-            || !self.settings.push_types.contains(&kind)
-        {
+        if !self.may_relay(clip_kind(clip)) {
             return None;
         }
         match clip {
@@ -254,7 +261,7 @@ impl ClipboardSync {
 
     /// These changes bypass receive_phone. Never offer a stale held copy or
     /// suppress the next PC copy just because it matched an earlier push.
-    pub(super) fn observe_device_event(&mut self, event: &DeviceEvent) {
+    pub(super) fn observe_device_event(&mut self, event: &DeviceEvent) -> bool {
         if matches!(
             event,
             DeviceEvent::ClipboardCleared
@@ -266,7 +273,9 @@ impl ClipboardSync {
         ) {
             self.allow_resend();
             self.pending_clip = None;
+            return true;
         }
+        false
     }
 
     pub(super) fn receive_phone(&mut self, clip: Clip, stale: bool) -> PhoneClip {

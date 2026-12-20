@@ -100,6 +100,21 @@ fn worst_case_multibyte_groups_leave_space_for_recent_activity() {
 }
 
 #[test]
+fn popup_failures_and_slow_ui_are_grouped_without_flagging_inactive_probes() {
+    let active = "event=popup_state visible=true activation=denied focused=false";
+    let hidden = "event=popup_state visible=false activation=skipped focused=false";
+    let slow = "event=ui_slow stage=device duration_ms=1270";
+    let probe = "event=popup_state visible=true activation=skipped focused=false";
+    let lines = [active, hidden, slow, probe].map(|fields| row(1, fields));
+    let report = compose(String::new(), lines.into());
+    let (issues, recent) = report.split_once(LOG_HEADER).unwrap();
+    for line in [active, hidden, slow] {
+        assert!(issues.contains(line), "{line}");
+    }
+    assert!(recent.contains(probe));
+}
+
+#[test]
 fn different_batch_problems_do_not_collapse_into_one_successful_transport() {
     let lines = [(1,0), (0,1), (3,0)].map(|(failed,unknown)| row(1, &format!(
         "event=file_batch stage=finished reason=finished saved=1 failed={failed} unconfirmed={unknown}"

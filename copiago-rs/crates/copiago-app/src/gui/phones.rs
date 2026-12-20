@@ -28,6 +28,7 @@ pub(super) struct Phone {
     pub pushes: PushTracker,
     pub sender: file_send::FileSender,
     pub outgoing: ClipboardSync,
+    pub history_epoch: u64,
 }
 
 pub(super) fn phone_settings(
@@ -73,6 +74,7 @@ impl Phone {
             settings,
             worker,
             outgoing,
+            history_epoch: 0,
             connection: Default::default(),
             offer: Default::default(),
             pushes: Default::default(),

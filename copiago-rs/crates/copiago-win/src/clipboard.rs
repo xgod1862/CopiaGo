@@ -127,6 +127,28 @@ pub struct Clipboard {
     formats: Formats,
 }
 
+/// Registered format numbers only. No HWND or open clipboard crosses threads.
+pub struct ClipboardReader {
+    formats: Formats,
+}
+
+/// A completed conversion, ready to transfer to Windows on the owner thread.
+pub struct PreparedImage {
+    dib: OwnedMemory,
+    png: OwnedMemory,
+}
+
+// SAFETY: These are exclusively owned, unlocked process-wide HGLOBALs. All
+// GlobalLock guards and WIC/COM objects have been dropped before construction.
+unsafe impl Send for PreparedImage {}
+
+impl PreparedImage {
+    pub fn new(encoded: &[u8]) -> Result<Self> {
+        let (dib, png) = prepare_image_write(encoded)?;
+        Ok(Self { dib, png })
+    }
+}
+
 impl Clipboard {
     pub fn new(owner: HWND) -> Result<Self> {
         check_owner(owner)?;
@@ -141,17 +163,44 @@ impl Clipboard {
         unsafe { GetClipboardSequenceNumber() }
     }
 
+    pub fn read(&self) -> Result<ClipboardCopy> {
+        ClipboardReader {
+            formats: self.formats,
+        }
+        .read_for(self.owner)
+    }
+
+    pub fn image_reader(&self) -> Option<ClipboardReader> {
+        // SAFETY: Format availability can be queried without opening the clipboard.
+        let available = |format| unsafe { IsClipboardFormatAvailable(format) != 0 };
+        (!available(self.formats.owner)
+            && !available(CF_HDROP.into())
+            && [self.formats.png, CF_DIBV5.into(), CF_DIB.into()]
+                .into_iter()
+                .any(available))
+        .then_some(ClipboardReader {
+            formats: self.formats,
+        })
+    }
+}
+
+impl ClipboardReader {
+    /// Read-only opens don't need a window and never claim ownership.
+    pub fn read(&self) -> Result<ClipboardCopy> {
+        self.read_for(null_mut())
+    }
+
     /// Shell file references take precedence over any text fallback. The registered PNG
     /// format takes precedence over bitmaps and text, falling back to lower-priority
     /// formats if a higher-priority payload is malformed or unreadable.
-    pub fn read(&self) -> Result<ClipboardCopy> {
+    fn read_for(&self, owner: HWND) -> Result<ClipboardCopy> {
         let mut min_tier = ReadTier::Png;
         let mut first_error: Option<ClipboardError> = None;
 
         loop {
             let mut marked = false;
             let mut candidate_error: Option<ClipboardError> = None;
-            let data = OpenClipboardGuard::run(self.owner, |clipboard| {
+            let data = OpenClipboardGuard::run(owner, |clipboard| {
                 if clipboard.available(self.formats.owner) {
                     return Ok(Some(ReadData::Own));
                 }
@@ -283,7 +332,9 @@ impl Clipboard {
         }
         Ok(None)
     }
+}
 
+impl Clipboard {
     pub fn write_text(&self, text: &str) -> Result<()> {
         let data = encode_text(text)?;
         self.write([(CF_UNICODETEXT.into(), OwnedMemory::from_bytes(&data)?)])
@@ -291,8 +342,16 @@ impl Clipboard {
 
     /// Publishes an alpha-capable DIBV5 bitmap and a PNG representation.
     pub fn write_image(&self, encoded: &[u8]) -> Result<()> {
-        let (dib, png) = prepare_image_write(encoded)?;
-        self.write([(CF_DIBV5.into(), dib), (self.formats.png, png)])
+        self.publish_image(PreparedImage::new(encoded)?, 0)
+            .map(|_| ())
+    }
+
+    /// Returns false without emptying the clipboard if another copy won the race.
+    pub fn publish_image(&self, image: PreparedImage, sequence: u32) -> Result<bool> {
+        self.write_if_current(
+            [(CF_DIBV5.into(), image.dib), (self.formats.png, image.png)],
+            sequence,
+        )
     }
 
     pub fn write_files(&self, paths: &[PathBuf]) -> Result<()> {
@@ -307,6 +366,14 @@ impl Clipboard {
     }
 
     fn write(&self, contents: impl IntoIterator<Item = (u32, OwnedMemory)>) -> Result<()> {
+        self.write_if_current(contents, 0).map(|_| ())
+    }
+
+    fn write_if_current(
+        &self,
+        contents: impl IntoIterator<Item = (u32, OwnedMemory)>,
+        sequence: u32,
+    ) -> Result<bool> {
         // Stage every allocation before replacing the current clipboard.
         let privacy = [
             (self.formats.owner, OwnedMemory::from_bytes(b"1")?),
@@ -316,6 +383,10 @@ impl Clipboard {
         ];
 
         OpenClipboardGuard::run(self.owner, |clipboard| {
+            // Check under the open clipboard lock, including after contention retries.
+            if sequence != 0 && sequence != self.sequence_number() {
+                return Ok(false);
+            }
             clipboard.empty()?;
             // No content is published if any privacy marker fails.
             for (format, data) in privacy.into_iter().chain(contents) {
@@ -324,7 +395,7 @@ impl Clipboard {
                     return Err(error.into());
                 }
             }
-            Ok(())
+            Ok(true)
         })
     }
 }
@@ -350,6 +421,7 @@ impl Drop for Clipboard {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Formats {
     /// CopiaGo's own marker, so its writes are told apart from other apps' markers.
     owner: u32,
@@ -561,7 +633,7 @@ impl OpenClipboardGuard {
 
     fn run<T>(owner: HWND, operation: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         retry(|| {
-            // SAFETY: The window was checked at listener registration.
+            // SAFETY: A window checked at listener registration, or NULL for read-only opens.
             check_bool(unsafe { OpenClipboard(owner) })
         })?;
         let mut clipboard = Self { needs_close: true };

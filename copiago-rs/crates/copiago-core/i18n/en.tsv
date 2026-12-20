@@ -95,6 +95,7 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 无法打开浏览器	Could not open the browser.
 无法读取历史	Could not read clipboard history.
 无法复制这条历史	Could not copy this history item.
+图片处理失败，请重新复制	Could not process the image. Copy it again.
 无法删除这条历史	Could not delete this history item.
 无法清空历史	Could not clear clipboard history.
 无法保存同步设置	Could not save sync settings.
@@ -242,7 +243,9 @@ CopiaGo 需要 iOS 17 或更高版本，这台 iPhone 的系统版本过低。�
 没有找到 Apple 自带的 USB 驱动文件。请点「安装连接组件」重新安装 Apple Mobile Device Support。	The Apple USB driver files were not found. Select Install Apple support to reinstall Apple Mobile Device Support.
 电脑没有检测到 iPhone。请确认数据线能传输数据（有些线只能充电），把手机直接插在电脑机身的 USB 口并解锁，然后点「连接 iPhone」。	Windows does not see an iPhone. Use a cable that carries data (some only charge), plug the phone directly into the PC, unlock it, then select Connect iPhone.
 电脑检测到了 iPhone，但 Apple 的 USB 驱动没有正常工作。点「修复 Apple 驱动」并在 Windows 弹窗中点「是」即可自动修复。	Windows sees your iPhone, but the Apple USB driver is not working. Select Repair Apple driver and choose Yes in the Windows prompt to fix it.
-电脑检测到了 iPhone，但还不能和它通信。请解锁 iPhone 并停留在主屏幕，手机上出现「要信任此电脑吗」时点「信任」，然后点「连接 iPhone」。	Windows sees your iPhone but cannot talk to it yet. Unlock it and stay on the Home Screen, tap Trust if asked, then select Connect iPhone.
+正在等待 Apple 服务识别 iPhone。请解锁手机，重新插拔数据线，识别后会自动继续。	Waiting for Apple's service to find your iPhone. Unlock it and reconnect the cable. Pairing will continue automatically.
+Apple 服务仍未识别 iPhone。请点「修复连接服务」，允许 Windows 重启服务并重新识别手机。	Apple's service still can't find your iPhone. Select Repair connection service to let Windows restart it and detect your phone again.
+Windows 检测到了 iPhone，Apple 服务尚未识别。请解锁手机，拔下数据线，等 5 秒再插回，然后点「连接 iPhone」。	Windows sees your iPhone but Apple's service doesn't. Unlock your phone, unplug the cable for 5 seconds, reconnect it, then select Connect iPhone.
 等待 iPhone 连接。电脑正在使用 VPN 或代理虚拟网卡「{adapter}」，它可能拦截局域网连接；如果一直连不上，请暂时关闭它或开启局域网直连，并确认手机和电脑在同一 Wi-Fi。	Waiting for iPhone. This PC is using the VPN or proxy adapter {adapter}, which can block local network connections. If it never connects, turn it off or allow direct LAN access, and make sure the phone and PC share the same Wi-Fi.
 Apple USB 驱动仍未正常工作。请重新插拔数据线后再点「修复 Apple 驱动」；仍不行请重启电脑，或点「手动下载安装」重新安装 Apple 组件。	The Apple USB driver still is not working. Reconnect the cable and select Repair Apple driver again. If that fails, restart your PC, or select Download manually to reinstall Apple components.
 Apple 连接服务仍不可用。请重启电脑后再试；仍不行请点「手动下载安装」重新安装 Apple 组件。	The Apple connection service is still unavailable. Restart your PC and try again. If that fails, select Download manually to reinstall Apple components.

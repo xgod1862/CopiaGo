@@ -53,6 +53,33 @@ fn fresh_pairing_reuses_its_identity_after_save_failure_and_forget() {
 }
 
 #[test]
+fn multi_device_records_share_one_host_but_keep_distinct_peer_data() {
+    let fixture = TestRecord::new();
+    let other = fixture.path.with_file_name("remote_other.plist");
+    for (path, peer) in [(&fixture.path, 3), (&other, 4)] {
+        let identity = WirelessIdentity::acquire(&fixture.root).unwrap();
+        let mut pairing = identity.new_pairing("SampleHost");
+        pairing.alt_irk = Some(vec![peer; 16]);
+        save_remote_record(path, pairing).unwrap();
+    }
+
+    let devices = paired_devices(&fixture.root).unwrap();
+    assert_eq!(devices.len(), 2);
+    let read = |serial| {
+        let device = devices.iter().find(|d| d.serial == serial).unwrap();
+        assert!(fs::read(&device.path).unwrap().starts_with(dpapi::MAGIC));
+        RemoteRecord::read(&device.path).unwrap()
+    };
+    let a = read("test");
+    let b = read("other");
+    assert_eq!(a.pairing.identifier(), b.pairing.identifier());
+    assert_ne!(a.pairing.public_key_bytes(), b.pairing.public_key_bytes());
+    assert_eq!(a.peer_alt_irk(), Some(&[3; 16]));
+    assert_eq!(b.peer_alt_irk(), Some(&[4; 16]));
+    fs::remove_file(other).unwrap();
+}
+
+#[test]
 fn independent_and_copied_data_directories_pair_separately_on_one_pc() {
     let installed = TestRecord::new();
     let portable = TestRecord::new();

@@ -107,6 +107,57 @@ async fn bounded_without_acks_and_no_false_success_on_a_short_read_or_disconnect
 }
 
 #[tokio::test]
+async fn multi_device_downloads_isolate_identical_tunnel_endpoints() {
+    // Same addresses, port, path, task ID and size. Only the adapters and
+    // payloads differ. Hold both reservations open before either client dials.
+    let ready = tokio::sync::Barrier::new(2);
+    let exchange = async |byte: u8| {
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let host = "fd11::2".parse().unwrap();
+        let peer = "fd11::1".parse().unwrap();
+        let computer = Adapter::new(Box::new(a), host, peer).to_async_handle();
+        let mut phone = Adapter::new(Box::new(b), peer, host).to_async_handle();
+        let port = 51000;
+        let listener = computer.relisten_once(port).await.unwrap();
+        ready.wait().await;
+        let body = vec![byte; 64 * 1024];
+        let size = body.len() as u64;
+        let server = async {
+            let (mut stream, acks) = listener.accept().await.unwrap();
+            let mut acknowledged = 0;
+            let mut emit = |p: UploadProgress| acknowledged = p.acknowledged;
+            let mut transfer = Transfer::new(1, size, &mut emit);
+            transfer
+                .serve(&mut stream, "/same", &mut body.as_slice(), "same.bin", acks)
+                .await
+                .unwrap();
+            transfer.outcome = Some(Ok(()));
+            drop(transfer);
+            assert_eq!(acknowledged, size);
+        };
+        let client = async {
+            let mut stream = phone.connect(port).await.unwrap();
+            stream
+                .write_all(b"GET /same HTTP/1.1\r\nHost: [fd11::2]\r\n\r\n")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            let header = response("same.bin", size);
+            let mut received = vec![0; header.len() + body.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received[..header.len()], header.as_bytes());
+            assert!(received[header.len()..] == body);
+        };
+        tokio::join!(server, client);
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::join!(exchange(b'A'), exchange(b'B'))
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn passive_downloads_share_a_tunnel_and_only_count_body_acks() {
     let (a, b) = tokio::io::duplex(1024 * 1024);
     let host = "fd11::2".parse().unwrap();

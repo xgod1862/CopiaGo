@@ -39,6 +39,15 @@ impl DeviceWorker {
                 .enable_all()
                 .build()
                 .map(|runtime| {
+                    // One timer per process, independent of connection churn. Sleep
+                    // rather than catching up missed ticks after a system resume.
+                    runtime.spawn(async {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                            use copiago_core::diagnostic;
+                            diagnostic::event(format_args!("{}", diagnostic::health::snapshot()));
+                        }
+                    });
                     runtime.block_on(run_device(
                         &data_dir,
                         options,

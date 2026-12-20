@@ -28,6 +28,7 @@ mod rsd;
 pub(crate) use rsd::verify_push_round_trip;
 pub(crate) use rsd::{PASTEBOARD_SERVICE, WatchOptions, read_rsd_types, watch_rsd};
 
+pub use content::ImageTrace;
 use content::{PNG_UTI, Snapshot, Update, read_clip};
 pub use file_transfer::FileTransferError;
 
@@ -328,6 +329,7 @@ async fn relay_changes(
             Ok(name) => {
                 delay = Duration::from_secs(1);
                 if NOTIFICATIONS.contains(&name.as_str()) {
+                    copiago_core::diagnostic::health::notice();
                     signals.changed.notify_one();
                 }
             }
@@ -344,7 +346,8 @@ async fn relay_changes(
                 if started.elapsed() >= Duration::from_secs(30) {
                     delay = Duration::from_secs(1);
                 }
-                copiago_core::diagnostic::event(format_args!(
+                copiago_core::diagnostic::health::retry();
+                copiago_core::diagnostic::detail(format_args!(
                     "event=notification_retry error={error:?} delay_ms={}",
                     delay.as_millis()
                 ));
@@ -367,6 +370,7 @@ async fn watch_updates(
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let changed = &signals.changed;
     let initial = pull_snapshot(backend, PullPolicy::AllPromised).await?;
+    let _health = copiago_core::diagnostic::health::connected(wireless);
     let initial_notice = state.note_remote(initial.remote);
     if initial.remote {
         state.last_push = None;
@@ -500,7 +504,8 @@ async fn watch_updates(
                 reader = Some(lane);
                 match outcome {
                     ReadOutcome::Polled(Ok(listing)) => {
-                        if probing || failures > 0 {
+                        copiago_core::diagnostic::health::poll(true);
+                        if failures > 0 || (probing && copiago_core::diagnostic::verbose()) {
                             copiago_core::diagnostic::event(format_args!("event=metadata_recovered probe={probing} previous_failures={failures}"));
                         }
                         failures = 0;
@@ -521,6 +526,7 @@ async fn watch_updates(
                         next_poll = Instant::now() + POLL_INTERVAL;
                     }
                     ReadOutcome::Polled(Err(error)) => {
+                        copiago_core::diagnostic::health::poll(false);
                         failures += 1;
                         copiago_core::diagnostic::event(format_args!("event=metadata_failed probe={probing} error={error:?} consecutive={failures}"));
                         if probing || failures == MAX_POLL_FAILURES {

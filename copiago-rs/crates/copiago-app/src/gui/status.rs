@@ -27,7 +27,7 @@ pub(super) struct ConnectionFeedback {
     notice_sent: bool,
     awaiting_wireless: bool,
     just_forgot: bool,
-    usb_missing: bool,
+    usb_missing: u32,
     /// Whether the current waiting status displayed a VPN hint.
     pub(super) vpn_adapter_active: bool,
     /// Diagnosis for the current run of "Apple service unavailable" statuses. Background
@@ -46,8 +46,12 @@ impl ConnectionFeedback {
         // Only the classic Windows service supports the elevated restart.
         // Never offer it for a missing cable or an explicit driver problem.
         let detected = matches!(presence, UsbPresence::Working | UsbPresence::PhotoOnly);
-        let previous = std::mem::replace(&mut self.usb_missing, detected);
-        detected && previous && installed()
+        self.usb_missing = if detected {
+            self.usb_missing.saturating_add(1)
+        } else {
+            0
+        };
+        self.usb_missing >= 2 && installed()
     }
 
     /// Forgets the cached Apple service diagnosis, so the next service failure is checked
@@ -123,7 +127,8 @@ impl Host<'_> {
             DeviceEvent::Clip {
                 clip,
                 while_disconnected,
-            } => self.on_phone_copy(clip, while_disconnected),
+                image_trace,
+            } => self.on_phone_copy(clip, while_disconnected, image_trace),
             DeviceEvent::ClipboardCleared => {
                 self.invalidate_paste();
                 self.clear_waiting_offer();
@@ -252,11 +257,16 @@ impl Host<'_> {
         {
             // "No iPhone" covers a charge-only cable, a missing Apple driver and a locked
             // phone alike. What Windows sees on USB tells them apart.
-            let presence = crate::service::apple_usb_presence();
+            let snapshot = crate::service::usb_snapshot();
+            let presence = snapshot.presence;
             let repair = phase == ConnectionPhase::Setup
                 && self.connection.offer_usb_repair(presence, || {
                     crate::service::inspect().installed == Some(true)
                 });
+            diagnostic::event(format_args!(
+                "event=usb_presence {snapshot} mux_usb=0 consecutive_misses={} repair_offered={repair}",
+                self.connection.usb_missing
+            ));
             let notice =
                 super::driver::explain_missing_iphone(&mut connection.driver, presence, repair);
             if phase == ConnectionPhase::Setup {
@@ -264,7 +274,7 @@ impl Host<'_> {
             }
             self.settings.set_diagnosis(Some(notice));
         } else if !phase.busy() && detail != Message::new(copiago_device::NO_USB_IPHONE) {
-            self.connection.usb_missing = false;
+            self.connection.usb_missing = 0;
         }
         if self.connection.just_forgot && state == ConnState::Setup {
             connection.detail = Some(message!("已忘记 iPhone。请用数据线连接后重新配对"));
@@ -553,7 +563,9 @@ fn apple_service_repair_requires_repeated_empty_lists_and_an_installed_service()
     assert!(!feedback.offer_usb_repair(UsbPresence::Working, || true));
     assert!(!feedback.offer_usb_repair(UsbPresence::PhotoOnly, || false));
     assert!(feedback.offer_usb_repair(UsbPresence::Working, || true));
+    assert_eq!(feedback.usb_missing, 3);
     assert!(!feedback.offer_usb_repair(UsbPresence::DriverProblem, || true));
+    assert_eq!(feedback.usb_missing, 0);
     assert!(!feedback.offer_usb_repair(UsbPresence::Working, || true));
 }
 

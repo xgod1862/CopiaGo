@@ -122,37 +122,48 @@ pub(super) async fn pairing_provider(
     arrival: &Notify,
     prompt: &impl Fn(Message) -> ControlFlow<()>,
 ) -> Result<UsbmuxdProvider, PairingError> {
-    match single_usb_provider(addr).await {
-        Err(UsbProbeError::NoUsbDevice) => {}
-        other => return other.map_err(PairingError::Usb),
-    }
-    if prompt(message!(
-        "正在等待 Apple 服务识别 iPhone。请解锁手机，重新插拔数据线，识别后会自动继续。"
-    ))
-    .is_break()
-    {
-        return Err(PairingError::Stopped);
-    }
     let started = tokio::time::Instant::now();
     let mut arrivals = 0;
     let mut polls = 0;
-    let provider = timeout(Duration::from_secs(10), async {
-        loop {
-            // Unlocking doesn't always trigger an attach event.
-            tokio::select! {
-                () = arrival.notified() => arrivals += 1,
-                () = sleep(Duration::from_secs(1)) => polls += 1,
-            }
-            match single_usb_provider(addr).await {
-                Err(UsbProbeError::NoUsbDevice) => continue,
-                other => return other,
-            }
+    let first = single_usb_provider(addr).await;
+    let (provider, timed_out) = if matches!(first, Err(UsbProbeError::NoUsbDevice)) {
+        if prompt(message!(
+            "正在等待 Apple 服务识别 iPhone。请解锁手机，重新插拔数据线，识别后会自动继续。"
+        ))
+        .is_break()
+        {
+            return Err(PairingError::Stopped);
         }
-    })
-    .await
-    .unwrap_or(Err(UsbProbeError::NoUsbDevice));
+        match timeout(Duration::from_secs(10), async {
+            loop {
+                // Unlocking doesn't always trigger an attach event.
+                tokio::select! {
+                    () = arrival.notified() => arrivals += 1,
+                    () = sleep(Duration::from_secs(1)) => polls += 1,
+                }
+                match single_usb_provider(addr).await {
+                    Err(UsbProbeError::NoUsbDevice) => continue,
+                    other => return other,
+                }
+            }
+        })
+        .await
+        {
+            Ok(result) => (result, false),
+            Err(_) => (Err(UsbProbeError::NoUsbDevice), true),
+        }
+    } else {
+        (first, false)
+    };
+    // The count comes from the existing list operation, never an extra probe.
+    let count = match &provider {
+        Ok(_) => "1".to_owned(),
+        Err(UsbProbeError::NoUsbDevice) => "0".to_owned(),
+        Err(UsbProbeError::MultipleUsbDevices(n)) => n.to_string(),
+        Err(_) => "unknown".to_owned(),
+    };
     copiago_core::diagnostic::event(format_args!(
-        "event=usb_enumeration arrivals={arrivals} polls={polls} duration_ms={} error={:?}",
+        "event=usb_enumeration mux_usb={count} timed_out={timed_out} arrivals={arrivals} polls={polls} duration_ms={} error={:?}",
         started.elapsed().as_millis(),
         provider.as_ref().err()
     ));

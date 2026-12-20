@@ -111,8 +111,7 @@ fn or_dash(value: &str) -> &str {
     if value.is_empty() { "-" } else { value }
 }
 
-/// Keeps the program that holds the port out of past log lines: only the current owner,
-/// in the `service:` summary, is exported. The local log keeps it for this PC.
+/// Old builds logged the owner's executable name. Never copy it into a report.
 fn redact_port_owner(line: &str) -> std::borrow::Cow<'_, str> {
     const KEY: &str = "port_owner=";
     let Some(start) = line.find(KEY).map(|index| index + KEY.len()) else {

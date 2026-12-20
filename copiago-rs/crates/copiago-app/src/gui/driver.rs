@@ -562,7 +562,6 @@ pub(super) fn explain_missing_iphone(
     presence: UsbPresence,
     repair: bool,
 ) -> Message {
-    diagnostic::event(format_args!("event=usb_presence state={presence:?}"));
     if repair {
         *driver = DriverState::ServiceUnavailable;
         return message!(

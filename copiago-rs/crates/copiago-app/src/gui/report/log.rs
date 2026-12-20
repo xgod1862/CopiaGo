@@ -62,6 +62,8 @@ fn is_issue(line: &str) -> bool {
                             | "tcp_rst"
                             | "pull_unreadable"
                             | "ui_slow"
+                            | "ui_stall"
+                            | "ui_recovered"
                             | "push_interrupted"
                             | "push_result_unmatched"
                             | "tray_retry_stopped"

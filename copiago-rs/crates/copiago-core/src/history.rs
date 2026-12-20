@@ -54,6 +54,8 @@ impl Source {
 /// `preview` is UTF-8 text, a PNG thumbnail, or UTF-8 `name\nsize` for a file.
 #[derive(Default)]
 pub struct Entry {
+    /// Local pairing key. Zero denotes the PC or unattributed legacy rows.
+    pub device_key: i64,
     /// In original selection order, including unavailable siblings.
     pub files: Vec<FileItem>,
     pub id: i64,
@@ -85,7 +87,9 @@ pub enum StoredClip {
 }
 
 /// Opens a short-lived connection for each operation so both app versions can share the database.
+#[derive(Clone)]
 pub struct History {
+    device_key: i64,
     path: PathBuf,
     data_dir: PathBuf,
 }
@@ -94,9 +98,25 @@ impl History {
     /// Selects `history.sqlite3` in the resolved CopiaGo data directory.
     pub fn new(data_dir: &Path) -> Self {
         Self {
+            device_key: 0,
             path: data_dir.join(FILE_NAME),
             data_dir: data_dir.to_path_buf(),
         }
+    }
+
+    /// Scope only phone writes and deduplication. Reading always returns the unified history.
+    pub fn for_phone(&self, key: i64) -> Self {
+        Self {
+            device_key: key,
+            ..self.clone()
+        }
+    }
+
+    pub fn clear_phone(&self, key: i64) -> io::Result<()> {
+        self.delete(
+            c"DELETE FROM items WHERE source = 'phone' AND device_key = ?",
+            &[Param::Integer(key)],
+        )
     }
 
     /// Records a clip for the selected source. The caller checks the corresponding save setting.
@@ -161,15 +181,20 @@ impl History {
     ) -> io::Result<bool> {
         let db = self.connect(true)?;
         db.transaction(|db| {
-            if is_duplicate(db, source, kind, raw, origins)? {
+            let key = if source == Source::Phone {
+                self.device_key
+            } else {
+                0
+            };
+            if is_duplicate(db, source, key, kind, raw, origins)? {
                 return Ok(false);
             }
             let protected = protect_history(raw)?;
             let protected_preview = protect_history(preview)?;
             let created = local_minute();
             db.execute(
-                c"INSERT INTO items (created, kind, preview, payload, source, origins)
-                  VALUES (?, ?, ?, ?, ?, ?)",
+                c"INSERT INTO items (created, kind, preview, payload, source, origins, device_key)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)",
                 &[
                     Param::Text(&created),
                     Param::Text(kind),
@@ -177,6 +202,7 @@ impl History {
                     Param::Blob(&protected),
                     Param::Text(source.as_str()),
                     Param::Blob(origins),
+                    Param::Integer(key),
                 ],
             )?;
             prune(db, source)?;
@@ -215,8 +241,8 @@ impl History {
             let empty = protect_history(&[])?;
             let created = local_minute();
             db.execute(
-                c"INSERT INTO items (created, kind, preview, payload, source, location, origins)
-                  VALUES (?, ?, ?, ?, ?, ?, ?)",
+                c"INSERT INTO items (created, kind, preview, payload, source, location, origins, device_key)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     Param::Text(&created),
                     Param::Text(SyncKind::File.as_str()),
@@ -224,7 +250,7 @@ impl History {
                     Param::Blob(&empty),
                     Param::Text(Source::Phone.as_str()),
                     Param::Blob(&protected_location),
-                    Param::Blob(&origins),
+                    Param::Blob(&origins), Param::Integer(self.device_key),
                 ],
             )?;
             prune(db, Source::Phone)?;
@@ -241,7 +267,7 @@ impl History {
         let mut statement = db.prepare(
             c"SELECT id, created, kind, preview, length(payload),
                      CASE WHEN kind = 'text' AND length(payload) <= ? THEN payload END,
-                     location, origins, CASE WHEN kind = 'pc_files' THEN payload END
+                     location, origins, CASE WHEN kind = 'pc_files' THEN payload END, device_key
               FROM items WHERE source = ? ORDER BY id DESC",
             &[
                 Param::Integer(COUNT_TEXT_BYTES),
@@ -288,6 +314,7 @@ impl History {
                 _ => Vec::new(),
             };
             entries.push(Entry {
+                device_key: row.integer(9)?,
                 files,
                 id: row.integer(0)?,
                 created: row.text(1)?.to_owned(),
@@ -397,6 +424,10 @@ impl History {
             // Python and earlier Rust versions ignore unknown columns.
             ("location", c"ALTER TABLE items ADD COLUMN location BLOB"),
             ("origins", c"ALTER TABLE items ADD COLUMN origins BLOB"),
+            (
+                "device_key",
+                c"ALTER TABLE items ADD COLUMN device_key INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             if !has_column(&db, name)? {
                 db.transaction(|db| {
@@ -408,6 +439,10 @@ impl History {
                 })?;
             }
         }
+        db.execute(
+            c"CREATE INDEX IF NOT EXISTS items_by_device ON items(source, device_key, id)",
+            &[],
+        )?;
         Ok(db)
     }
 }
@@ -505,13 +540,14 @@ fn local_minute() -> String {
 fn is_duplicate(
     db: &Connection,
     source: Source,
+    key: i64,
     kind: &str,
     raw: &[u8],
     origins: &[u8],
 ) -> io::Result<bool> {
     let mut statement = db.prepare(
-        c"SELECT kind, payload, location, origins FROM items WHERE source = ? ORDER BY id DESC LIMIT 1",
-        &[Param::Text(source.as_str())],
+        c"SELECT kind, payload, location, origins FROM items WHERE source = ? AND device_key = ? ORDER BY id DESC LIMIT 1",
+        &[Param::Text(source.as_str()),Param::Integer(key)],
     )?;
     let Some(mut previous) = statement.next()? else {
         return Ok(false);

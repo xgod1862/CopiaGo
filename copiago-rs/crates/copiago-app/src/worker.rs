@@ -13,22 +13,24 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::window::WindowWaker;
 
+pub(super) type RoutedEvent = (i64, DeviceEvent);
 pub(super) struct DeviceWorker {
     pub commands: tokio_mpsc::Sender<DeviceCommand>,
     pub signals: tokio_mpsc::Sender<HostSignal>,
-    pub events: mpsc::Receiver<DeviceEvent>,
+
     thread: JoinHandle<io::Result<()>>,
 }
 
 impl DeviceWorker {
-    pub fn start(
+    pub fn start_routed(
         data_dir: PathBuf,
         options: DeviceRunOptions,
         waker: WindowWaker,
+        dispatch: mpsc::Sender<RoutedEvent>,
     ) -> io::Result<Self> {
         let (commands, mut receive_commands) = tokio_mpsc::channel(4);
         let (signals, receive_signals) = tokio_mpsc::channel(2);
-        let (send_events, events) = mpsc::channel();
+        let key = options.phone_key.ok_or(io::ErrorKind::InvalidInput)?;
         let builder = thread::Builder::new().name("copiago-device".to_owned());
         // Debug builds keep large temporary copies of nested tunnel futures
         // while polling them. Reserve extra stack only on this worker.
@@ -45,29 +47,33 @@ impl DeviceWorker {
                         &mut receive_commands,
                         receive_signals,
                         |event| {
-                            if send_events.send(event).is_err() || !waker.device_event() {
+                            if dispatch.send((key, event)).is_err() || !waker.device_event() {
                                 return ControlFlow::Break(());
                             }
                             ControlFlow::Continue(())
                         },
                     ));
                 });
+            drop(receive_commands);
             waker.worker_exited();
             result
         })?;
         Ok(Self {
             commands,
             signals,
-            events,
+
             thread,
         })
     }
 
+    pub fn stopped(&self) -> bool {
+        self.thread.is_finished() || self.commands.is_closed()
+    }
     pub fn shutdown(self) -> io::Result<()> {
         let _ = self.commands.try_send(DeviceCommand::Shutdown);
         drop(self.commands);
         drop(self.signals);
-        drop(self.events);
+
         self.thread
             .join()
             .map_err(|_| io::Error::other("device thread panicked"))?

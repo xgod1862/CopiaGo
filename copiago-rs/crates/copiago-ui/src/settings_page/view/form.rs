@@ -33,15 +33,38 @@ enum ChoiceRow {
     FileSize,
 }
 
-const FORM: [(&str, &[Row]); 5] = [
+const FORM: [(&str, &[Row]); 7] = [
     (
-        "从 iPhone 到电脑",
+        "自动同步",
         &[
             Row::Switch(
                 SettingSwitch::Pull,
                 "自动同步到电脑",
-                "在 iPhone 上复制，电脑上直接粘贴",
+                "任意手机复制，电脑直接粘贴",
             ),
+            Row::Switch(
+                SettingSwitch::Push,
+                "自动同步到 iPhone",
+                "电脑复制，所有已连接的手机都能粘贴",
+            ),
+            Row::Switch(
+                SettingSwitch::Relay,
+                "手机之间自动同步",
+                "通过电脑转发文字和图片，遵循下方内容设置",
+            ),
+        ],
+    ),
+    (
+        "剪贴板历史",
+        &[Row::Switch(
+            SettingSwitch::AllHistory,
+            "记录剪贴板历史",
+            "在本机保存电脑和手机的复制记录",
+        )],
+    ),
+    (
+        "从 iPhone 到电脑",
+        &[
             Row::Choices(ChoiceRow::Content(SyncDirection::ToPc), "同步哪些内容", ""),
             Row::Choices(
                 ChoiceRow::FileSize,
@@ -58,11 +81,6 @@ const FORM: [(&str, &[Row]); 5] = [
     (
         "从电脑到 iPhone",
         &[
-            Row::Switch(
-                SettingSwitch::Push,
-                "自动同步到 iPhone",
-                "在电脑上复制，iPhone 上直接粘贴。文件要手动发送",
-            ),
             Row::Choices(
                 ChoiceRow::Content(SyncDirection::ToPhone),
                 "同步哪些内容",
@@ -142,17 +160,17 @@ impl Builder<'_> {
             20.0,
             self.scene.theme().ink,
         )?;
-        let status = self.state.connection_status();
+        let (status, pill_text) = settings_pill(self.state, self.state.connection_status());
         let pill = StatusPill::new(
             scene,
             self.animator,
             Vector2::new(WIDTH - PAD, 20.0),
             135.0,
             self.pill_from.as_ref().map_or(status, |(shown, _)| *shown),
-            &self.pill_from.take().map_or_else(
-                || pill_label(language, status).into_owned(),
-                |(_, text)| text,
-            ),
+            &self
+                .pill_from
+                .take()
+                .map_or_else(|| pill_text, |(_, text)| text),
             self.scene.theme(),
         )?;
         self.target(false).Children()?.InsertAtTop(pill.visual())?;
@@ -166,16 +184,146 @@ impl Builder<'_> {
             y = self.update_card(update, y)? + 14.0;
             self.end();
         }
-        if let Some(device) = &self.state.connection().device {
-            y = self.device_card(device, y)? + 14.0;
-        }
-        let paired = self.state.connection().device.is_some();
-        for (section, rows) in FORM {
-            self.begin(format!("title:{section}"), String::new(), y)?;
+        if !state.phones.is_empty() {
+            self.begin(
+                "devices".into(),
+                format!("{:?}{:?}", state.phones, state.managing),
+                y,
+            )?;
             label(
                 scene,
                 self.target(true),
-                &tr!(language, section),
+                &tr!(language, "我的设备"),
+                Rect::new(PAD + 6., y + 5., 156., 22.),
+                Font::Semibold,
+                13.,
+                scene.theme().muted,
+            )?;
+            let add = tr!(language, "＋ 添加设备").into_owned();
+            let button = Button::text(
+                scene,
+                Rect::new(WIDTH - PAD - 126., y, 126., 30.),
+                ButtonStyle::Tinted,
+                &add,
+                scene.theme(),
+            )?;
+            self.add_button(
+                button,
+                add,
+                SettingsAction::AddPhone,
+                true,
+                ControlRole::Button,
+            )?;
+            y += 36.;
+            for phone in &state.phones {
+                let expanded = state.managing == Some(phone.key);
+                let rect = Rect::new(PAD, y, INNER, 62.);
+                background(scene, self.target(true), rect, 14., scene.theme().card)?;
+                let tile = Rect::new(PAD + 12., y + 13., 36., 36.);
+                background(scene, self.target(true), tile, 10., scene.theme().tint)?;
+                icon(
+                    scene,
+                    self.target(true),
+                    tile,
+                    '\u{E8EA}',
+                    18.,
+                    scene.theme().accent,
+                )?;
+                label(
+                    scene,
+                    self.target(true),
+                    &phone.title,
+                    Rect::new(PAD + 60., y + 9., INNER - 140., 22.),
+                    Font::Semibold,
+                    14.,
+                    scene.theme().ink,
+                )?;
+                label(
+                    scene,
+                    self.target(true),
+                    &phone.detail,
+                    Rect::new(PAD + 60., y + 31., INNER - 140., 20.),
+                    Font::Regular,
+                    12.,
+                    scene.theme().muted,
+                )?;
+                background(
+                    scene,
+                    self.target(true),
+                    Rect::new(WIDTH - PAD - 69., y + 27., 8., 8.),
+                    4.,
+                    if phone.online {
+                        scene.theme().accent
+                    } else {
+                        scene.theme().muted
+                    },
+                )?;
+                let manage = Button::icon(
+                    scene,
+                    Rect::new(WIDTH - PAD - 44., y + 14., 34., 34.),
+                    ButtonStyle::Neutral,
+                    if expanded { '\u{E70E}' } else { '\u{E76C}' },
+                    8.,
+                    scene.theme(),
+                )?;
+                self.add_button(
+                    manage,
+                    phone.title.clone(),
+                    SettingsAction::ManagePhone(phone.key),
+                    true,
+                    ControlRole::Button,
+                )?;
+                y += 68.;
+                if expanded {
+                    self.begin(
+                        format!("manage:{}", phone.key),
+                        format!("{confirming}{}", state.can_activate(SettingsAction::Retry)),
+                        y,
+                    )?;
+                    if state.can_activate(SettingsAction::Retry) {
+                        y += self.command_row(SettingsAction::Retry, "继续连接", "", "重试", y)?;
+                    }
+                    y += self.forget_row(confirming, y)?;
+                    self.begin(
+                        format!("devices:after:{}", phone.key),
+                        format!("{:?}", state.phones),
+                        y,
+                    )?;
+                }
+            }
+            y += 8.;
+            self.end();
+        } else if let Some(device) = &self.state.connection().device {
+            y = self.device_card(device, y)? + 14.0;
+        }
+        let paired = self.state.connection().device.is_some() && state.phones.is_empty();
+        for (section, rows) in FORM {
+            if matches!(rows, [Row::FileModes])
+                && (state.phones.len() > 1
+                    || (!state.phones.is_empty() && state.connection().device.is_none()))
+                && state.managing.is_none()
+            {
+                continue;
+            }
+            self.begin(
+                format!("title:{section}"),
+                if matches!(rows, [Row::FileModes]) {
+                    format!("{:?}", state.managing)
+                } else {
+                    String::new()
+                },
+                y,
+            )?;
+            label(
+                scene,
+                self.target(true),
+                &if matches!(rows, [Row::FileModes])
+                    && let Some(view) = state.phones.iter().find(|p| Some(p.key) == state.managing)
+                {
+                    format!("{} · {}", tr!(language, section), view.title)
+                } else {
+                    tr!(language, section).into_owned()
+                },
                 Rect::new(PAD + 6.0, y, INNER - 12.0, 18.0),
                 Font::Semibold,
                 12.0,
@@ -236,6 +384,10 @@ impl Builder<'_> {
     /// Everything a row draws that can change while the page stays open.
     fn row_sig(&self, row: &Row, confirming: bool) -> String {
         match *row {
+            Row::Switch(SettingSwitch::AllHistory, ..) => {
+                let settings = self.state.settings();
+                format!("{}:{}", settings.history, settings.pc_history)
+            }
             Row::Switch(setting, ..) => format!("{:?}", self.state.switch(setting)),
             Row::Choices(kind, ..) => kind
                 .options(self.state)
@@ -412,6 +564,12 @@ impl Builder<'_> {
         indent: f32,
     ) -> Result<f32> {
         let (checked, enabled) = self.state.switch(setting);
+        let settings = self.state.settings();
+        let note = match (setting, settings.history, settings.pc_history) {
+            (SettingSwitch::AllHistory, true, false) => "仅记录 iPhone，可在下方分开设置",
+            (SettingSwitch::AllHistory, false, true) => "仅记录电脑，可在下方分开设置",
+            _ => note,
+        };
         let x = PAD + INNER - 16.0 - Toggle::WIDTH;
         let height = self.texts(
             title,

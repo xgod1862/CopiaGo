@@ -177,16 +177,16 @@ fn upload_detail(size: u64, progress: UploadProgress) -> (Message, Option<f32>) 
 impl Host<'_> {
     /// Changing settings or forgetting the phone cannot undo a delivered file.
     pub(in crate::gui) fn stop_receipt_wait(&mut self) -> bool {
-        if let Task::Active { id, .. } = self.sender.task
-            && self.sender.batch.is_some()
+        if let Task::Active { id, .. } = self.phone.sender.task
+            && self.phone.sender.batch.is_some()
         {
             self.finish_batch(id, None, "target_or_mode_changed");
-            self.sender.batch = None;
+            self.phone.sender.batch = None;
         } else if let Task::Active {
             id,
             phase: Phase::Upload(task),
             ..
-        } = &self.sender.task
+        } = &self.phone.sender.task
             && let Some(receipt) = &task.receipt
             && !receipt.prevent_final_write()
         {
@@ -196,14 +196,14 @@ impl Host<'_> {
         }
         // A failed save can become visible during cancellation. Neither a
         // single nor a batch retry may outlive a target or protocol change.
-        if let Task::Finished { retry, .. } = &mut self.sender.task {
+        if let Task::Finished { retry, .. } = &mut self.phone.sender.task {
             *retry = None;
         }
         true
     }
 
     pub(in crate::gui) fn cancel_upload(&mut self, id: u64) {
-        if self.sender.batch.is_some() {
+        if self.phone.sender.batch.is_some() {
             self.finish_batch(id, Some(message!("已取消发送")), "cancelled");
             return;
         }
@@ -211,7 +211,7 @@ impl Host<'_> {
             id: active,
             phase: Phase::Upload(task),
             ..
-        } = &self.sender.task
+        } = &self.phone.sender.task
             && *active == id
             && let Some(receipt) = &task.receipt
             && !receipt.prevent_final_write()
@@ -220,14 +220,14 @@ impl Host<'_> {
             self.upload_finished(id, Err(UploadError::Cancelled));
             return;
         }
-        if matches!(self.sender.task, Task::Active { id: active, .. } if active == id) {
-            if !self.sender.cancel_before_write() {
+        if matches!(self.phone.sender.task, Task::Active { id: active, .. } if active == id) {
+            if !self.phone.sender.cancel_before_write() {
                 diagnostic::event(format_args!(
                     "event=file_push id={id} stage=cancel result=already_writing"
                 ));
                 return;
             }
-            if let Some(row) = self.sender.cancel("user") {
+            if let Some(row) = self.phone.sender.cancel("user") {
                 self.history_page.cancel_send(row);
             }
             self.set_status(message!("已取消发送"), StatusTone::Muted);
@@ -239,14 +239,14 @@ impl Host<'_> {
             id: active,
             phase: Phase::Upload(task),
             request,
-        } = &self.sender.task
+        } = &self.phone.sender.task
         else {
             return;
         };
         if *active != id {
             return;
         }
-        if self.sender.batch.is_some() {
+        if self.phone.sender.batch.is_some() {
             let reason = result.err().map(|e| match e {
                 UploadError::Shortcut | UploadError::AuthorizationTimeout
                     if request.mode == Mode::Unified =>
@@ -270,7 +270,7 @@ impl Host<'_> {
         }
         // The worker may be dropped during receipt I/O, even before its last
         // queued progress report arrives. The task's ACK boundary survives.
-        let possible = self.sender.delivery_possible();
+        let possible = self.phone.sender.delivery_possible();
         let save = task.receipt.as_ref().and_then(SaveReceipt::result);
         let uncertain = possible && save.is_none() && result.is_err();
         let label = match save {
@@ -292,8 +292,9 @@ impl Host<'_> {
         if uncertain {
             let row = request.row;
             let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
-            self.sender.track.outcome = Some(RowState::Unconfirmed);
-            self.sender
+            self.phone.sender.track.outcome = Some(RowState::Unconfirmed);
+            self.phone
+                .sender
                 .task
                 .finish(id, None, (notice.clone(), StatusTone::Warning));
             if let Some(row) = row {
@@ -337,8 +338,11 @@ impl Host<'_> {
             let retry = (request.mode == Mode::Unified && save == SaveResult::Failed)
                 .then_some(Retry::Same);
             let bundle = task.bundle;
-            self.sender.track.received(save, bundle);
-            self.sender.task.finish(id, retry, (notice.clone(), tone));
+            self.phone.sender.track.received(save, bundle);
+            self.phone
+                .sender
+                .task
+                .finish(id, retry, (notice.clone(), tone));
             if let Some(row) = row {
                 if tone == StatusTone::Warning {
                     self.history_page.file_warning(row, mark, notice.clone());

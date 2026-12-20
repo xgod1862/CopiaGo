@@ -16,6 +16,7 @@ fn sample(row: HistoryRowId, preview: &str) -> HistoryPage {
         enabled: true,
         entries: if source == row.source {
             vec![Entry {
+                device_key: 0,
                 id: row.id,
                 created: "2026-12-17T12:34".into(),
                 kind: "text".into(),

@@ -244,7 +244,8 @@ impl SettingsView {
         let status = state.connection_status();
         let language = self.layout.language;
         if let Some(pill) = self.body.pill.as_mut() {
-            pill.set_status(scene, animator, status, &pill_label(language, status))?;
+            let (status, title) = settings_pill(state, status);
+            pill.set_status(scene, animator, status, &title)?;
         }
         if !matches!(connection.phase, ConnectionPhase::Connected { .. }) {
             self.progress_complete_until = None;
@@ -361,6 +362,8 @@ struct LayoutKey {
 #[derive(PartialEq, Eq)]
 enum ContentKey {
     Settings {
+        phones: Vec<super::PhoneView>,
+        managing: Option<i64>,
         device: Option<DeviceInfo>,
         retry: Option<&'static str>,
         confirming: bool,
@@ -387,6 +390,8 @@ impl LayoutKey {
         let connection = state.connection();
         let content = match screen {
             SettingsScreen::Settings => ContentKey::Settings {
+                phones: state.phones.clone(),
+                managing: state.managing,
                 device: connection.device.clone(),
                 retry: state
                     .can_activate(SettingsAction::Retry)
@@ -866,6 +871,18 @@ fn icon(
 
 fn transparent(color: Color) -> Color {
     Color { A: 0, ..color }
+}
+
+fn settings_pill(state: &SettingsState, status: Status) -> (Status, String) {
+    let count = state.phones.iter().filter(|p| p.online).count();
+    if state.phones.len() > 1 && count > 0 {
+        (
+            Status::Connected,
+            tr!(state.language(), "已连接 {count} 台", count = count).into_owned(),
+        )
+    } else {
+        (status, pill_label(state.language(), status).into_owned())
+    }
 }
 
 fn pill_label(language: Language, status: Status) -> std::borrow::Cow<'static, str> {

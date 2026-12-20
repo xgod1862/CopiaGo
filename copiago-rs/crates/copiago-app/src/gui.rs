@@ -5,6 +5,7 @@ mod driver;
 mod file_send;
 mod network;
 mod open_file;
+mod phones;
 mod popup;
 mod report;
 mod reveal_file;
@@ -12,7 +13,7 @@ mod status;
 mod sync;
 mod updater;
 
-use std::{cell::OnceCell, io, path::PathBuf, time::Instant};
+use std::{cell::OnceCell, collections::BTreeMap, io, path::PathBuf, sync::mpsc, time::Instant};
 
 use copiago_core::{
     DeviceInfo, diagnostic, files,
@@ -20,7 +21,7 @@ use copiago_core::{
     i18n::{Language, Message, tr},
     paths,
 };
-use copiago_device::{DeviceRunOptions, HostSignal, has_pairing_records};
+use copiago_device::{DeviceRunOptions, HostSignal, new_phone_key, phone_dir, phone_keys};
 use copiago_ui::{
     history::{HistoryPage, HistoryTarget, StatusTone},
     settings_page::{ConnectionState, SettingsState, StartupState},
@@ -33,6 +34,7 @@ use copiago_win::{
 
 use self::{
     driver::DriverInstall,
+    phones::{Phone, phone_settings},
     popup::{Input, Models, Popup, Screen, Target},
     status::ConnectionFeedback,
     sync::{FileUi, PushTracker},
@@ -72,18 +74,11 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         report_error("cleanup_received", &error);
     }
 
-    let paired = has_pairing_records(&data_dir);
-    let mut settings = SettingsState::load(&data_dir, VERSION);
+    let mut keys = phone_keys(&data_dir)?;
+    let paired = !keys.is_empty();
+    let key = keys.pop().unwrap_or_else(new_phone_key);
+    let mut settings = phone_settings(&data_dir, key, paired, StartupState::Unavailable);
     let language = settings.language();
-    settings.set_connection(ConnectionState {
-        device: paired.then(|| DeviceInfo::load(&data_dir)),
-        driver: if paired {
-            Default::default()
-        } else {
-            driver::detect()
-        },
-        ..ConnectionState::default()
-    });
     if !launch.isolated
         && let Some(startup) = register("read_startup", read_startup())
     {
@@ -104,12 +99,17 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         NetworkNotifications::register(&window),
     );
 
-    let device_options = DeviceRunOptions {
-        language,
-        follow_saved_language: true,
-        ..DeviceRunOptions::default()
-    };
-    let worker = DeviceWorker::start(data_dir.clone(), device_options, window.waker())?;
+    let (dispatch, events) = mpsc::channel();
+    let waker = window.waker();
+    let mut peers = BTreeMap::new();
+    for other in keys {
+        let state = phone_settings(&data_dir, other, true, settings.startup());
+        peers.insert(
+            other,
+            Phone::start(&data_dir, other, state, waker, &dispatch)?,
+        );
+    }
+    let phone = Phone::start(&data_dir, key, settings, waker, &dispatch)?;
     let channel = if launch.isolated {
         // A test instance must never replace the real installation.
         Channel::PageOnly
@@ -121,7 +121,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
     let updater = Updater::start(
         &data_dir,
         channel,
-        settings.settings().update_check,
+        phone.settings.settings().update_check,
         window.waker(),
     );
     let composition = OnceCell::new();
@@ -129,7 +129,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         history: History::new(&data_dir),
         data_dir,
         clipboard_sync: ClipboardSync::new(
-            settings.settings().clone(),
+            phone.settings.settings().clone(),
             clipboard.sequence_number(),
         ),
         clipboard,
@@ -137,15 +137,19 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         updater,
         quit: false,
         history_page: HistoryPage::new(language),
-        settings,
-        worker: &worker,
+        phone,
+        peers,
+        dispatch,
+        events,
+        waker,
+        pending_send: None,
+        pending_source: None,
+        retire: None,
+        route_depth: 0,
+        deferred_redraw: None,
         popup: Popup::new(&composition),
-        connection: ConnectionFeedback::default(),
         driver_install: None,
         history_notice: None,
-        offer: FileUi::default(),
-        pushes: PushTracker::default(),
-        sender: file_send::FileSender::new(window.waker()),
         reveal_file: reveal_file::RevealFile::new(window.waker()),
         last_alert: None,
         copy_hide_at: None,
@@ -155,20 +159,24 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
     host.publish();
     diagnostic::event(format_args!(
         "event=ready paired={paired} pc_history={} file_shortcut={} notifications={}",
-        host.settings.settings().pc_history,
-        host.settings.settings().file_shortcut,
-        host.settings.settings().notifications
+        host.phone.settings.settings().pc_history,
+        host.phone.settings.settings().file_shortcut,
+        host.phone.settings.settings().notifications
     ));
     if !minimized || !paired {
         host.show(Screen::History, Instant::now(), "startup");
     }
 
     let result = host.message_loop(&window, launch.instance.activation_handle());
-    // Stop clipboard listening and unpublish the icon before joining the worker.
-    host.sender.cancel("shutdown");
-    host.pushes.interrupt("shutdown");
-    drop(host);
-    worker.shutdown()?;
+    // Release desktop resources before stopping the workers.
+    drop(host.clipboard);
+    drop(host.tray);
+    drop(host.events);
+    for mut phone in std::iter::once(host.phone).chain(host.peers.into_values()) {
+        phone.sender.cancel("shutdown");
+        phone.pushes.interrupt("shutdown");
+        phone.worker.shutdown()?;
+    }
     result?;
     diagnostic::event(format_args!("event=stopped"));
     Ok(())
@@ -181,15 +189,21 @@ struct Host<'a> {
     tray: Tray,
     updater: Updater,
     quit: bool,
-    settings: SettingsState,
+    phone: Phone,
+    peers: BTreeMap<i64, Phone>,
+    dispatch: mpsc::Sender<crate::worker::RoutedEvent>,
+    events: mpsc::Receiver<crate::worker::RoutedEvent>,
+    waker: window::WindowWaker,
+    pending_send: Option<phones::PendingSend>,
+    pending_source: Option<i64>,
+    retire: Option<i64>,
+    route_depth: usize,
+    deferred_redraw: Option<Instant>,
     history: History,
     history_page: HistoryPage,
-    worker: &'a DeviceWorker,
+
     popup: Popup<'a>,
-    connection: ConnectionFeedback,
-    offer: FileUi,
-    pushes: PushTracker,
-    sender: file_send::FileSender,
+
     reveal_file: reveal_file::RevealFile,
     driver_install: Option<DriverInstall>,
     history_notice: Option<(Message, StatusTone)>,
@@ -221,8 +235,8 @@ impl Host<'_> {
                     WindowEvent::Clipboard => self.on_windows_copy(now),
                     WindowEvent::Device => {
                         let mut changed = false;
-                        while let Ok(event) = self.worker.events.try_recv() {
-                            self.device_event(event, now);
+                        while let Ok((key, event)) = self.events.try_recv() {
+                            self.route_event(key, event, now);
                             changed = true;
                         }
                         if changed {
@@ -244,10 +258,10 @@ impl Host<'_> {
                         }
                     }
                     WindowEvent::WorkerExited => {
-                        return Err(io::Error::other("device thread exited"));
+                        self.check_workers(now);
                     }
                     WindowEvent::Update => self.update_event(now),
-                    WindowEvent::FileAnswer => self.file_prepared(now),
+                    WindowEvent::FileAnswer => self.poll_files(now),
                 }
                 continue;
             }
@@ -263,7 +277,7 @@ impl Host<'_> {
                         Models {
                             history: &self.history_page,
                             store: &self.history,
-                            settings: &self.settings,
+                            settings: &self.phone.settings,
                         },
                         now,
                     );
@@ -297,7 +311,10 @@ impl Host<'_> {
     }
 
     fn show(&mut self, screen: Screen, now: Instant, source: &'static str) {
-        let screen = if screen == Screen::History && self.settings.connection().show_guide() {
+        let screen = if screen == Screen::History
+            && !self.any_online()
+            && self.phone.settings.connection().show_guide()
+        {
             Screen::Guide
         } else {
             screen
@@ -307,9 +324,9 @@ impl Host<'_> {
         self.refresh_entries();
         if screen == Screen::Guide
             && self.driver_install.is_none()
-            && self.settings.connection().device.is_none()
+            && self.phone.settings.connection().device.is_none()
         {
-            let mut connection = self.settings.connection().clone();
+            let mut connection = self.phone.settings.connection().clone();
             let driver = driver::detect();
             // A port can listen while enumeration fails. Keep that diagnosis
             // until a connection succeeds or an explicit repair is verified.
@@ -321,7 +338,7 @@ impl Host<'_> {
                     | copiago_ui::settings_page::DriverState::AppleDevicesApp
             ) {
                 connection.driver = driver;
-                self.settings.set_connection(connection);
+                self.phone.settings.set_connection(connection);
             }
         }
         self.publish();
@@ -332,7 +349,7 @@ impl Host<'_> {
             Models {
                 history: &self.history_page,
                 store: &self.history,
-                settings: &self.settings,
+                settings: &self.phone.settings,
             },
             now,
         );
@@ -358,7 +375,7 @@ impl Host<'_> {
             Models {
                 history: &self.history_page,
                 store: &self.history,
-                settings: &self.settings,
+                settings: &self.phone.settings,
             },
             now,
         );
@@ -380,7 +397,7 @@ impl Host<'_> {
                     Models {
                         history: &self.history_page,
                         store: &self.history,
-                        settings: &self.settings,
+                        settings: &self.phone.settings,
                     },
                     now,
                 )
@@ -392,8 +409,10 @@ impl Host<'_> {
     }
 
     fn cancel_popup_confirmations(&mut self) {
-        self.settings.cancel_confirmation();
+        self.phone.settings.cancel_confirmation();
         self.history_page.cancel_confirmation();
+        self.history_page.dismiss_overlay();
+        self.pending_send = None;
         self.copy_hide_at = None;
     }
 
@@ -405,12 +424,16 @@ impl Host<'_> {
     }
 
     fn redraw(&mut self, now: Instant) {
+        if self.route_depth > 0 {
+            self.deferred_redraw = Some(now);
+            return;
+        }
         self.publish();
         let result = self.popup.render(
             Models {
                 history: &self.history_page,
                 store: &self.history,
-                settings: &self.settings,
+                settings: &self.phone.settings,
             },
             now,
         );
@@ -428,9 +451,9 @@ impl Host<'_> {
     fn deadline(&self) -> Option<Instant> {
         [
             self.popup.deadline(),
-            (self.preparation_pending() || self.reveal_file.pending())
+            (self.phones().any(|p| p.sender.preparing()) || self.reveal_file.pending())
                 .then(|| Instant::now() + std::time::Duration::from_millis(250)),
-            self.settings.confirmation_deadline(),
+            self.phone.settings.confirmation_deadline(),
             self.history_page.clear_deadline(),
             // The disconnect banner appears after a grace period, without another event.
             self.popup
@@ -438,7 +461,9 @@ impl Host<'_> {
                 .then(|| self.history_page.banner_deadline(Instant::now()))
                 .flatten(),
             self.copy_hide_at,
-            self.connection.deadline(self.settings.connection().phase),
+            self.phones()
+                .filter_map(|p| p.connection.deadline(p.settings.connection().phase))
+                .min(),
             self.driver_install.as_ref().map(DriverInstall::deadline),
         ]
         .into_iter()
@@ -448,20 +473,23 @@ impl Host<'_> {
 
     fn tick(&mut self, now: Instant) {
         // Also drain after a lost wakeup or a disconnected preparation thread.
-        if self.preparation_pending() {
-            self.file_prepared(now);
+        if self.phones().any(|p| p.sender.preparing()) {
+            self.poll_files(now);
         }
-        let mut changed = self.settings.expire_confirmation(now)
+        let mut changed = self.phone.settings.expire_confirmation(now)
             | self.history_page.expire_confirmation(now)
             | (self.popup.visible() && self.history_page.banner_changed(now))
             | self.connection_tick(now);
+        for key in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.with_phone(key, |h| changed |= h.connection_tick(now));
+        }
         if let Some(notice) = self.reveal_file.poll() {
             self.set_status(notice, StatusTone::Warning);
             changed = true;
         }
         if let Some((state, notice)) = self.driver_install.as_mut().and_then(|job| job.poll(now)) {
             if state == copiago_ui::settings_page::DriverState::Installing {
-                self.settings.set_notice(Some(notice));
+                self.phone.settings.set_notice(Some(notice));
             } else {
                 self.driver_install = None;
                 self.set_driver_result(state, notice);
@@ -482,7 +510,7 @@ impl Host<'_> {
             Models {
                 history: &self.history_page,
                 store: &self.history,
-                settings: &self.settings,
+                settings: &self.phone.settings,
             },
             now,
         );
@@ -499,7 +527,10 @@ impl Host<'_> {
     }
 
     fn signal(&mut self, signal: HostSignal) {
-        if self.worker.signals.try_send(signal).is_ok() {
+        for peer in self.peers.values() {
+            let _ = peer.worker.signals.try_send(signal);
+        }
+        if self.phone.worker.signals.try_send(signal).is_ok() {
             if signal.ends_session() {
                 self.clipboard_sync.connected(false);
             }
@@ -546,7 +577,7 @@ impl Host<'_> {
             self.last_alert = Some(message.clone());
         }
         self.tray
-            .notify(&message.render(self.settings.language()), kind);
+            .notify(&message.render(self.phone.settings.language()), kind);
     }
 
     /// A release check, the Save As dialog or a download made progress.
@@ -570,7 +601,7 @@ impl Host<'_> {
     fn publish_update(&mut self) {
         let update = self.updater.state();
         self.history_page.set_update(update.as_ref());
-        self.settings.set_update(update);
+        self.phone.settings.set_update(update);
     }
 }
 

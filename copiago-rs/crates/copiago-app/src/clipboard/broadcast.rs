@@ -1,7 +1,6 @@
-//! Windows-side routing experiment. Only the phone endpoints and OS sequence
+//! Windows clipboard routing tests. Only the phone endpoints and OS sequence
 //! numbers are simulated. No system clipboard, user data or phones are touched.
 use super::*;
-use copiago_win::image::png_for_device;
 
 struct Phone {
     sync: ClipboardSync,
@@ -35,31 +34,32 @@ fn phones() -> [Phone; 3] {
 // None means a local Windows copy already allowed by classify_windows.
 // For a phone copy, route the original event, never a Windows read-back.
 fn distribute(phones: &mut [Phone], from: Option<usize>, relay: bool, clip: Clip) -> Vec<usize> {
-    if from.is_some() && !relay {
-        return vec![];
-    }
-    let outgoing = match clip {
-        Clip::Text(_) => clip,
-        Clip::Image { bytes, .. } => Clip::Image {
-            bytes: png_for_device(bytes).unwrap(),
-            uti: "public.png".into(),
-        },
-        Clip::File(_) | Clip::OutboundFile { .. } => return vec![],
+    let outgoing = if let Some(from) = from {
+        let sync = &mut phones[from].sync;
+        sync.settings.relay = relay;
+        let Some(copy) = sync.relay(&clip) else {
+            return vec![];
+        };
+        copy
+    } else {
+        clip
     };
+    let keys: Vec<_> = phones
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.sync.connected)
+        .map(|(i, _)| i)
+        .collect();
     let mut queued = vec![];
-    for (index, phone) in phones.iter_mut().enumerate() {
-        if Some(index) != from
-            && phone.sync.connected
-            && matches!(
-                phone
-                    .sync
-                    .queue_push(outgoing.clone(), None, false, &phone.tx),
-                Ok(true)
-            )
-        {
+    fan_out(outgoing, keys, from, |index, copy| {
+        let phone = &mut phones[index];
+        if matches!(
+            phone.sync.queue_push(copy, None, false, &phone.tx),
+            Ok(true)
+        ) {
             queued.push(index);
         }
-    }
+    });
     queued
 }
 
@@ -112,7 +112,7 @@ fn multi_device_phone_copy_goes_to_windows_with_optional_relay_and_no_bounce() {
             let mut targets = phones();
             let text = Clip::Text("from phone".into());
             let PhoneClip::Write(clip, SyncKind::Text) =
-                targets[from].sync.receive_phone(text.clone(), false, 10)
+                targets[from].sync.receive_phone(text.clone(), false)
             else {
                 panic!("expected a Windows write");
             };
@@ -165,4 +165,54 @@ fn multi_device_relay_normalizes_a_phone_photo_and_excludes_files() {
     });
     assert!(distribute(&mut targets, Some(0), true, file).is_empty());
     assert!(targets.iter().all(|phone| phone.rx.is_empty()));
+}
+
+#[test]
+fn multi_device_reconnect_or_late_read_cannot_overwrite_a_newer_copy() {
+    let mut sync = connected();
+    sync.settings.relay = true;
+    let early = std::time::Instant::now();
+    let late = early + std::time::Duration::from_millis(20);
+    assert!(sync.admit_copy(late));
+    assert!(!sync.admit_copy(early));
+    sync.mark_written(12);
+    let clip = Clip::Text("old".into());
+    assert!(matches!(
+        sync.plan_phone_copy(&clip, true, late, true, || 12),
+        (true, None)
+    ));
+    assert!(matches!(
+        sync.receive_phone(clip.clone(), true),
+        PhoneClip::Hold(_)
+    ));
+    sync.settings.push_types.clear();
+    assert!(sync.relay(&clip).is_none());
+}
+
+#[test]
+fn multi_device_unhandled_windows_copy_blocks_phone_write_and_relay() {
+    let mut sync = ClipboardSync::new(Settings::default(), 10);
+    sync.settings.relay = true;
+    let clip = Clip::Text("phone".into());
+    let start = std::time::Instant::now();
+    // The previous phone's own write is not a new local copy.
+    sync.mark_written(11);
+    assert!(
+        matches!(sync.plan_phone_copy(&clip, false, start, true, || 11), (false, Some(ref sent)) if sent == &clip)
+    );
+    // Sequence 12 changed while this event was in progress. Its Windows
+    // notification is still waiting. Neither Windows nor B should receive it.
+    assert!(matches!(
+        sync.plan_phone_copy(&clip, false, start, true, || 12),
+        (true, None)
+    ));
+    assert!(!sync.should_read_windows(12, false));
+    let earlier = start - std::time::Duration::from_millis(1);
+    assert!(matches!(
+        sync.plan_phone_copy(&clip, false, earlier, true, || 12),
+        (true, None)
+    ));
+    assert!(
+        matches!(sync.plan_phone_copy(&clip, false, std::time::Instant::now(), true, || 12), (false, Some(ref sent)) if sent == &clip)
+    );
 }

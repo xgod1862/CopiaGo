@@ -7,6 +7,7 @@ fn history(ids: &[i64], enabled: bool) -> HistoryList {
         entries: ids
             .iter()
             .map(|&id| Entry {
+                device_key: 0,
                 id,
                 created: "2026-11-24T14:23".into(),
                 kind: "text".into(),
@@ -659,4 +660,78 @@ fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
         assert_eq!(items.iter().any(|item| item.key == Key::Batch(1)), batch);
         assert_eq!(items.iter().any(|item| item.key == Key::Offer(9)), incoming);
     }
+}
+
+#[test]
+fn multi_device_stream_labels_do_not_mix_same_text_or_hidden_rows() {
+    use crate::settings_page::PhoneView;
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_phones(
+        [1, 2]
+            .into_iter()
+            .map(|key| PhoneView {
+                key,
+                title: format!("phone{key}"),
+                detail: String::new(),
+                online: true,
+                file_busy: false,
+            })
+            .collect(),
+    );
+    let row = |id, device_key, kind: &str| Entry {
+        id,
+        device_key,
+        kind: kind.into(),
+        created: "2026-12-20T12:00".into(),
+        ..Default::default()
+    };
+    page.set_entries(
+        HistoryList {
+            enabled: true,
+            entries: vec![
+                row(4, 1, "image"),
+                row(3, 2, "text"),
+                row(2, 1, "text"),
+                row(1, 0, "text"),
+            ],
+        },
+        HistoryList {
+            enabled: true,
+            entries: vec![row(5, 0, "text")],
+        },
+    );
+    let ids = |p: &HistoryPage| {
+        p.visible_rows()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&page), [1, 2, 3, 4, 5]);
+    page.activate(HistoryTarget::Device(1), now);
+    assert_eq!(ids(&page), [2, 4]);
+    page.activate(HistoryTarget::Content(ContentFilter::Text), now);
+    assert_eq!(ids(&page), [2]);
+    assert!(!page.visible(HistoryRowId {
+        source: Source::Phone,
+        id: 3
+    }));
+    page.activate(HistoryTarget::Filter(Filter::Phone), now);
+    assert_eq!(ids(&page), [1, 2, 3]);
+}
+
+#[test]
+fn multi_device_files_keep_independent_retries_and_retire_only_one_target() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut failed = card(11, false, true, vec![row(RowState::Failed)]);
+    failed.id = 11;
+    let mut other = card(12, false, true, vec![row(RowState::Failed)]);
+    other.id = 12;
+    page.upsert_phone_card(101, failed);
+    page.upsert_phone_card(102, other);
+    assert!(page.can_activate(HistoryAction::RetryFile(11)));
+    assert!(page.can_activate(HistoryAction::RetryFile(12)));
+    page.retire_phone(101);
+    assert!(!page.can_activate(HistoryAction::RetryFile(11)));
+    assert!(page.can_activate(HistoryAction::RetryFile(12)));
 }

@@ -673,6 +673,9 @@ impl PanelView {
     }
 
     pub fn scroll_wheel(&mut self, delta: i16, now: Instant) -> Result<()> {
+        if self.chrome.overlay_open() {
+            return Ok(());
+        }
         self.following = false;
         self.scroll.scroll_wheel(&self.animator, delta, now)
     }
@@ -713,6 +716,18 @@ impl PanelView {
         let visible = |rect: Rect| layout.visible_bounds(rect, offset);
         let mut controls = Vec::new();
         let mut chrome = self.chrome.controls();
+        if self.chrome.overlay_open() {
+            return chrome
+                .into_iter()
+                .map(|(target, label, bounds, enabled)| PanelControl {
+                    target,
+                    label,
+                    bounds: Some(bounds),
+                    enabled,
+                    row: None,
+                })
+                .collect();
+        }
         let composer = chrome.pop();
         for (target, label, bounds, enabled) in chrome {
             controls.push(PanelControl {

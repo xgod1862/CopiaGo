@@ -27,6 +27,7 @@ use crate::{
     stream::{Filter, batch::CardAction, composer_hint},
 };
 
+mod devices;
 mod segments;
 use segments::Segments;
 
@@ -71,6 +72,7 @@ pub(super) struct Chrome {
     device: FadeLabel,
     connection: ContainerVisual,
     sources: Segments,
+    menu: devices::Menu,
     content: Segments,
     gear: ChromeButton,
     clear: Option<ChromeButton>,
@@ -222,6 +224,7 @@ impl Chrome {
             status,
             device,
             connection,
+            menu: devices::Menu::default(),
             sources,
             content,
             gear,
@@ -404,9 +407,23 @@ impl Chrome {
             };
             self.hint.set_max_width(scene, WIDTH - 3.0 * PAD - width)?;
         }
+        if !sending && (page.sources_open || page.device_filter().is_some()) {
+            hint = tr!(language, "筛选只影响历史显示").into_owned();
+        }
         self.hint
             .set(scene, animator, &hint, scene.theme().muted, !sending)?;
         self.send.button.set_enabled(animator, enabled)?;
+        self.sources.track.SetIsVisible(
+            page.phones.len() < 2 && !page.overlay_open() && page.device_filter().is_none(),
+        )?;
+        self.menu.update(
+            scene,
+            &self.root,
+            page,
+            layout.height,
+            self.sources.left,
+            self.content.left - 8.0,
+        )?;
         Ok(())
     }
 
@@ -568,6 +585,9 @@ impl Chrome {
     }
 
     pub(super) fn hit(&self, point: Vector2) -> Option<HistoryTarget> {
+        if let Some(target) = self.menu.hit(point) {
+            return Some(target);
+        }
         for button in self.button_list() {
             if button.target == HistoryTarget::Action(HistoryAction::Retry)
                 && self.banner_key.is_none()
@@ -579,15 +599,25 @@ impl Chrome {
                 return Some(button.target);
             }
         }
-        self.sources.hit(point).or_else(|| self.content.hit(point))
+        self.content.hit(point).or_else(|| {
+            if self.menu.displayed() {
+                None
+            } else {
+                self.sources.hit(point)
+            }
+        })
     }
 
+    pub(super) fn overlay_open(&self) -> bool {
+        self.menu.open()
+    }
     pub(super) fn set_interaction(
         &mut self,
         animator: &Animator,
         hovered: Option<HistoryTarget>,
         pressed: Option<HistoryTarget>,
     ) -> Result<()> {
+        self.menu.interaction(animator, hovered, pressed)?;
         self.sources.hover(hovered)?;
         self.content.hover(hovered)?;
         for button in self.buttons() {
@@ -619,6 +649,13 @@ impl Chrome {
             .controls()
             .chain(self.content.controls())
             .collect();
+        if self.menu.open() {
+            return self.menu.controls();
+        }
+        if self.menu.displayed() {
+            controls.retain(|(target, _, _, _)| !matches!(target, HistoryTarget::Filter(_)));
+            controls.extend(self.menu.controls());
+        }
         for button in self.button_list() {
             if button.target == HistoryTarget::Action(HistoryAction::Retry)
                 && self.banner_key.is_none()

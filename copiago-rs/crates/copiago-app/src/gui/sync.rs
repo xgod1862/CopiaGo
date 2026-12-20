@@ -22,7 +22,6 @@ use super::Host;
 
 #[derive(Default)]
 pub(super) struct FileUi {
-    next_id: u64,
     waiting: Option<Offered>,
     active: Option<Transfer>,
 }
@@ -148,8 +147,7 @@ impl FileUi {
     }
 
     fn allocate_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+        super::phones::next_task()
     }
 
     fn update_progress(&mut self, id: u64, report: FileProgress) -> Option<Message> {
@@ -171,7 +169,6 @@ impl FileUi {
 
 #[derive(Default)]
 pub(super) struct PushTracker {
-    next_id: u64,
     pending: HashMap<u64, PendingPush>,
 }
 struct PendingPush {
@@ -191,8 +188,7 @@ impl PushTracker {
         }
     }
     pub(super) fn allocate(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+        super::phones::next_task()
     }
     pub(super) fn file_pending(&self) -> bool {
         self.pending.values().any(|p| {
@@ -205,7 +201,7 @@ impl PushTracker {
 
 impl Host<'_> {
     pub(super) fn refresh_entries(&mut self) {
-        let settings = self.settings.settings();
+        let settings = self.phone.settings.settings();
         let (phone, pc) = match self
             .history
             .entries(Source::Phone)
@@ -235,7 +231,7 @@ impl Host<'_> {
     }
 
     pub(super) fn on_windows_copy(&mut self, now: Instant) {
-        let record = self.settings.settings().pc_history;
+        let record = self.phone.settings.settings().pc_history;
         if !self
             .clipboard_sync
             .should_read_windows(self.clipboard.sequence_number(), record)
@@ -282,8 +278,22 @@ impl Host<'_> {
     }
 
     fn push_clip(&mut self, clip: Clip, kind: SyncKind, row: Option<HistoryRowId>) {
-        let id = self.pushes.allocate();
-        self.enqueue(id, clip, kind, row);
+        self.broadcast(clip, kind, row, None);
+    }
+
+    fn broadcast(
+        &mut self,
+        clip: Clip,
+        kind: SyncKind,
+        row: Option<HistoryRowId>,
+        source: Option<i64>,
+    ) {
+        crate::clipboard::fan_out(clip, self.online_keys(), source, |key, copy| {
+            self.with_phone(key, |host| {
+                let id = host.phone.pushes.allocate();
+                host.enqueue(id, copy, kind, row);
+            });
+        });
     }
 
     pub(super) fn enqueue(
@@ -301,11 +311,12 @@ impl Host<'_> {
         };
         let manual = row.is_some() || delivery.is_some();
         match self
-            .clipboard_sync
-            .queue_push(clip, Some(id), manual, &self.worker.commands)
+            .phone
+            .outgoing
+            .queue_push(clip, Some(id), manual, &self.phone.worker.commands)
         {
             Ok(true) => {
-                self.pushes.pending.insert(
+                self.phone.pushes.pending.insert(
                     id,
                     PendingPush {
                         kind,
@@ -362,10 +373,7 @@ impl Host<'_> {
     }
 
     pub(super) fn send_from_history(&mut self, row: HistoryRowId) {
-        if !matches!(
-            self.settings.connection().phase,
-            copiago_ui::settings_page::ConnectionPhase::Connected { .. }
-        ) {
+        if !self.any_online() {
             diagnostic::event(format_args!(
                 "event=history_send_failed stage=preflight reason=disconnected"
             ));
@@ -435,7 +443,7 @@ impl Host<'_> {
             row,
             delivery,
             started,
-        }) = self.pushes.pending.remove(&id)
+        }) = self.phone.pushes.pending.remove(&id)
         else {
             diagnostic::event(format_args!(
                 "event=push_result_unmatched id={id} result={result:?}"
@@ -491,9 +499,7 @@ impl Host<'_> {
                 self.set_status(notice, StatusTone::Success);
             }
             Err(error) => {
-                if error == PasteboardError::PushBusy {
-                    self.clipboard_sync.allow_resend();
-                }
+                self.phone.outgoing.allow_resend();
                 diagnostic::event(format_args!(
                     "event=push_failed id={id} duration_ms={} reason={error:?} kind={}",
                     started.elapsed().as_millis(),
@@ -536,13 +542,21 @@ impl Host<'_> {
         }
     }
 
-    pub(super) fn on_phone_copy(&mut self, clip: Clip, stale: bool) {
+    pub(super) fn on_phone_copy(&mut self, clip: Clip, disconnected: bool, observed_at: Instant) {
         self.invalidate_paste();
         self.clear_waiting_offer();
         let bytes = payload_bytes(&clip);
-        let outcome =
-            self.clipboard_sync
-                .receive_phone(clip, stale, self.clipboard.sequence_number());
+        let (stale, outgoing) = self.clipboard_sync.plan_phone_copy(
+            &clip,
+            disconnected,
+            observed_at,
+            !self.peers.is_empty(),
+            || self.clipboard.sequence_number(),
+        );
+        if let Some(outgoing) = outgoing {
+            self.broadcast(outgoing, clip_kind(&clip), None, Some(self.phone.key));
+        }
+        let outcome = self.clipboard_sync.receive_phone(clip, stale);
         let notice = match outcome {
             PhoneClip::Ignore => return,
             PhoneClip::Filtered(kind) => {
@@ -557,9 +571,9 @@ impl Host<'_> {
                     "event=pull_held kind={} bytes={bytes} while_disconnected={stale}",
                     kind.as_str()
                 ));
-                if self.settings.settings().pull {
+                if self.phone.settings.settings().pull {
                     let notice = message!(
-                        "iPhone 断线期间复制的{kind}未覆盖电脑剪贴板，可从托盘菜单使用{note}",
+                        "已保留 iPhone 的{kind}，未覆盖电脑剪贴板。可从托盘菜单使用{note}",
                         kind = kind_name(kind),
                         note = note
                     );
@@ -583,9 +597,11 @@ impl Host<'_> {
                         kind.as_str()
                     ));
                     let saved_to_history = matches!(error, ClipboardError::Win32(_))
-                        && self.settings.settings().history
+                        && self.phone.settings.settings().history
                         && matches!(
-                            self.history.add(Source::Phone, &clip, history_preview),
+                            self.history
+                                .for_phone(self.pending_source.unwrap_or(self.phone.key))
+                                .add(Source::Phone, &clip, history_preview),
                             Ok(true)
                         );
                     if saved_to_history && self.popup.visible() {
@@ -636,9 +652,11 @@ impl Host<'_> {
             }
             Err(error) => {
                 let saved_to_history = matches!(error, ClipboardError::Win32(_))
-                    && self.settings.settings().history
+                    && self.phone.settings.settings().history
                     && matches!(
-                        self.history.add(Source::Phone, &clip, history_preview),
+                        self.history
+                            .for_phone(self.pending_source.unwrap_or(self.phone.key))
+                            .add(Source::Phone, &clip, history_preview),
                         Ok(true)
                     );
                 self.set_status(
@@ -681,13 +699,17 @@ impl Host<'_> {
     }
 
     fn record_clip(&self, source: Source, clip: &Clip) -> Message {
-        let settings = self.settings.settings();
+        let settings = self.phone.settings.settings();
         let record = match source {
             Source::Phone => settings.history,
             Source::Pc => settings.pc_history,
         };
         if record {
-            history_note(self.history.add(source, clip, history_preview))
+            history_note(
+                self.history
+                    .for_phone(self.phone.key)
+                    .add(source, clip, history_preview),
+            )
         } else {
             Message::new("")
         }
@@ -719,7 +741,7 @@ impl Host<'_> {
     }
 
     pub(super) fn on_file_offer(&mut self, offer: FileOffer) {
-        if !self.offer.observe_offer(offer.change.as_ref()) {
+        if !self.phone.offer.observe_offer(offer.change.as_ref()) {
             return;
         }
         self.clear_waiting_offer();
@@ -747,7 +769,7 @@ impl Host<'_> {
                 return;
             }
             OfferDecision::Receive => {
-                if self.offer.active.is_none() {
+                if self.phone.offer.active.is_none() {
                     self.fetch_file(offer, None);
                     return;
                 }
@@ -759,7 +781,7 @@ impl Host<'_> {
             OfferDecision::Confirm(Confirmation::OverThreshold) => {
                 message!(
                     "超过 {limit} MB，要同步到电脑吗？",
-                    limit = self.settings.settings().file_ask_mb
+                    limit = self.phone.settings.settings().file_ask_mb
                 )
             }
             OfferDecision::Confirm(Confirmation::UnknownSize) => {
@@ -768,7 +790,7 @@ impl Host<'_> {
         };
         let name = short_name(&offer.name);
         let size = size_message(bytes);
-        if !self.popup.visible() && self.settings.settings().pull {
+        if !self.popup.visible() && self.phone.settings.settings().pull {
             self.notify(
                 &message!(
                     "iPhone 上复制了「{name}」（{size}）。打开剪贴板面板选择是否同步",
@@ -788,8 +810,8 @@ impl Host<'_> {
             ),
             StatusTone::Muted,
         );
-        self.offer.waiting = Some(Offered {
-            id: self.offer.allocate_id(),
+        self.phone.offer.waiting = Some(Offered {
+            id: self.phone.offer.allocate_id(),
             offer,
             reason,
             auto: decision == OfferDecision::Receive,
@@ -798,6 +820,7 @@ impl Host<'_> {
 
     pub(super) fn answer_file_offer(&mut self, id: u64, accept: bool) {
         if self
+            .phone
             .offer
             .waiting
             .as_ref()
@@ -805,11 +828,11 @@ impl Host<'_> {
         {
             return;
         }
-        if accept && self.offer.active.is_some() {
+        if accept && self.phone.offer.active.is_some() {
             self.explain(message!("还有一个文件正在同步，请等它完成后再试"));
             return;
         }
-        let waiting = self.offer.waiting.take().unwrap();
+        let waiting = self.phone.offer.waiting.take().unwrap();
         if accept {
             self.fetch_file(waiting.offer, Some(waiting.id));
         } else {
@@ -822,11 +845,11 @@ impl Host<'_> {
     }
 
     pub(super) fn clear_waiting_offer(&mut self) {
-        self.offer.waiting = None;
+        self.phone.offer.waiting = None;
     }
 
     fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>) {
-        let id = id.unwrap_or_else(|| self.offer.allocate_id());
+        let id = id.unwrap_or_else(|| self.phone.offer.allocate_id());
         let name = offer.name.clone();
         let short = short_name(&name);
         let bytes = offer.size;
@@ -837,12 +860,13 @@ impl Host<'_> {
             total: (bytes != 0).then_some(bytes),
         });
         if self
+            .phone
             .worker
             .commands
             .try_send(DeviceCommand::FetchOffer(
                 offer,
                 id,
-                self.sender.target_epoch,
+                self.phone.sender.target_epoch,
             ))
             .is_err()
         {
@@ -864,7 +888,7 @@ impl Host<'_> {
             )
         };
         let sequence = self.clipboard.sequence_number();
-        self.offer.active = Some(Transfer {
+        self.phone.offer.active = Some(Transfer {
             id,
             name,
             change,
@@ -879,7 +903,7 @@ impl Host<'_> {
     }
 
     pub(super) fn on_file_progress(&mut self, id: u64, report: FileProgress) {
-        if let Some(notice) = self.offer.update_progress(id, report) {
+        if let Some(notice) = self.phone.offer.update_progress(id, report) {
             self.set_status(notice, StatusTone::Muted);
         }
     }
@@ -889,7 +913,7 @@ impl Host<'_> {
         id: u64,
         result: Result<ReceivedFile, FileTransferError>,
     ) {
-        let Some(active) = self.offer.active.take_if(|active| active.id == id) else {
+        let Some(active) = self.phone.offer.active.take_if(|active| active.id == id) else {
             return;
         };
         if active.replaced {
@@ -907,11 +931,15 @@ impl Host<'_> {
                     "event=file_superseded bytes={}",
                     received.bytes()
                 ));
-                let settings = self.settings.settings();
+                let settings = self.phone.settings.settings();
                 let notice = if settings.history
                     && settings.pull_types.contains(&SyncKind::File)
-                    && matches!(self.history.add_received(active.name, &received), Ok(true))
-                {
+                    && matches!(
+                        self.history
+                            .for_phone(self.phone.key)
+                            .add_received(active.name, &received),
+                        Ok(true)
+                    ) {
                     received.keep();
                     if self.popup.visible() {
                         self.refresh_entries();
@@ -935,10 +963,14 @@ impl Host<'_> {
             Ok(received) => {
                 let bytes = received.bytes();
                 if self.publish_file(&received).is_ok() {
-                    let settings = self.settings.settings();
+                    let settings = self.phone.settings.settings();
                     let note = if settings.history && settings.pull_types.contains(&SyncKind::File)
                     {
-                        history_note(self.history.add_received(active.name, &received))
+                        history_note(
+                            self.history
+                                .for_phone(self.phone.key)
+                                .add_received(active.name, &received),
+                        )
                     } else {
                         Message::new("")
                     };
@@ -958,10 +990,15 @@ impl Host<'_> {
                     diagnostic::event(format_args!("event=file_complete bytes={bytes} id={id}"));
                     Ok(())
                 } else {
-                    let settings = self.settings.settings();
+                    let settings = self.phone.settings.settings();
                     if settings.history
                         && settings.pull_types.contains(&SyncKind::File)
-                        && matches!(self.history.add_received(active.name, &received), Ok(true))
+                        && matches!(
+                            self.history
+                                .for_phone(self.phone.key)
+                                .add_received(active.name, &received),
+                            Ok(true)
+                        )
                     {
                         received.keep();
                         if self.popup.visible() {
@@ -1030,12 +1067,13 @@ impl Host<'_> {
 
     fn resume_auto_offer(&mut self) {
         if self
+            .phone
             .offer
             .waiting
             .as_ref()
             .is_some_and(|waiting| waiting.auto)
         {
-            let offer = self.offer.waiting.take().unwrap().offer;
+            let offer = self.phone.offer.waiting.take().unwrap().offer;
             // Re-evaluate the live settings before handling a deferred copy.
             self.on_file_offer(offer);
         }

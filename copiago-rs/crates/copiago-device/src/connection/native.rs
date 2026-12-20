@@ -40,10 +40,16 @@ pub(super) struct NativeDevice<'a> {
 
 impl Backend for NativeDevice<'_> {
     fn paired_device(&self) -> Result<PairedDevice, WifiProbeError> {
-        find_paired_device(self.data_dir)
+        match self.options.phone_key {
+            Some(key) => crate::profiles::bound(self.data_dir, key),
+            None => find_paired_device(self.data_dir),
+        }
     }
 
     async fn choose_paired_device(&self) -> Option<PairedDevice> {
+        if self.options.phone_key.is_some() {
+            return None;
+        }
         let records = paired_devices(self.data_dir).ok()?;
         let count = records.len();
         // Without the Apple service the choice falls back to the newest record.
@@ -66,6 +72,7 @@ impl Backend for NativeDevice<'_> {
             self.addr,
             self.data_dir,
             self.options.allow_developer_setup,
+            self.options.phone_key,
             prompt,
         )
         .await;
@@ -85,7 +92,17 @@ impl Backend for NativeDevice<'_> {
                 "read-only device worker",
             ));
         }
-        forget_remote_records(self.data_dir)
+        match self.options.phone_key {
+            Some(key) => crate::profiles::forget(self.data_dir, key),
+            None if matches!(
+                find_paired_device(self.data_dir),
+                Err(WifiProbeError::MultiplePairingRecords)
+            ) =>
+            {
+                Err(std::io::ErrorKind::InvalidInput.into())
+            }
+            None => forget_remote_records(self.data_dir),
+        }
     }
 
     async fn renew_usb_trust(&self, device: &PairedDevice) -> Result<(), PairingError> {
@@ -183,9 +200,14 @@ impl Backend for NativeDevice<'_> {
             return Ok(());
         };
         let (adapter, rsd) = tunnel.parts();
-        let info = device_info::read_rsd(adapter, rsd, self.data_dir).await;
+        let profile = self
+            .options
+            .phone_key
+            .map(|key| crate::profiles::phone_dir(self.data_dir, key));
+        let info_dir = profile.as_deref().unwrap_or(self.data_dir);
+        let info = device_info::read_rsd(adapter, rsd, info_dir).await;
         if self.options.persist_device_data {
-            let _ = info.save(self.data_dir);
+            let _ = info.save(info_dir);
         }
         let result = if emit(DeviceEvent::DeviceInfo(info)).is_break() {
             Ok(())

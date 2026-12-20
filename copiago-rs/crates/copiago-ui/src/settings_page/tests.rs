@@ -199,6 +199,7 @@ fn writes_each_json_setting_using_the_python_schema() {
             language: LanguagePreference::ZhCn,
             theme: ThemePreference::Dark,
             history: true,
+            relay: false,
             pc_history: true,
             file_shortcut: false,
             unified_file_shortcut: false,
@@ -386,6 +387,85 @@ fn appearance_choices_and_guide_render_in_both_palettes() -> windows::core::Resu
         let guide =
             SettingsView::new(&scene, &animator, &state, SettingsScreen::PairingGuide, now)?;
         assert!(guide.controls(now).any(|c| c.enabled && c.bounds.is_some()));
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_device_controls_separate_shortcut_confirmation_from_shared_sync()
+-> windows::core::Result<()> {
+    use crate::{
+        animation::{Animator, MotionPolicy},
+        composition::{CompositionThread, PopupScene},
+    };
+    let fixture = Fixture::new();
+    let _thread = CompositionThread::new()?;
+    let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;
+    let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
+    let now = Instant::now();
+    let mut a = SettingsState::load(fixture.path(), "test");
+    let mut b = SettingsState::load(fixture.path(), "test");
+    a.bind_profile(fixture.path().join("A"));
+    b.bind_profile(fixture.path().join("B"));
+    a.set_connection(ConnectionState {
+        phase: ConnectionPhase::Connected { wireless: true },
+        device: Some(Default::default()),
+        ..Default::default()
+    });
+    a.phones = (1..=2)
+        .map(|key| PhoneView {
+            key,
+            title: format!("iPhone {key}"),
+            detail: "iPhone 15 · USB".into(),
+            online: true,
+            file_busy: false,
+        })
+        .collect();
+    let history = SettingsAction::Toggle(SettingSwitch::AllHistory);
+    assert!(!a.switch(SettingSwitch::AllHistory).0);
+    assert!(a.activate(history, now).is_some());
+    b.reload();
+    assert!(b.settings().history && b.settings().pc_history);
+    assert!(
+        a.activate(SettingsAction::Toggle(SettingSwitch::PcHistory), now)
+            .is_some()
+    );
+    assert!(a.switch(SettingSwitch::AllHistory).0 && !a.settings().pc_history);
+    assert!(a.activate(history, now).is_some());
+    b.reload();
+    assert!(!b.settings().history && !b.settings().pc_history);
+    assert!(!a.settings().relay);
+    assert!(
+        a.activate(SettingsAction::Toggle(SettingSwitch::Relay), now)
+            .is_some()
+    );
+    assert!(
+        a.activate(SettingsAction::ConfirmUnifiedShortcut, now)
+            .is_some()
+    );
+    b.reload();
+    assert!(
+        a.settings().unified_file_shortcut && !b.settings().file_shortcut && b.settings().relay
+    );
+    for managing in [None, Some(1)] {
+        a.managing = managing;
+        let view = SettingsView::new(&scene, &animator, &a, SettingsScreen::Settings, now)?;
+        for target in [
+            SettingsAction::AddPhone,
+            SettingsAction::ManagePhone(1),
+            SettingsAction::ManagePhone(2),
+            SettingsAction::Toggle(SettingSwitch::Relay),
+        ] {
+            let control = view.controls(now).find(|c| c.action == target).unwrap();
+            assert!(control.enabled);
+            let bounds = control.bounds.unwrap();
+            assert_eq!(view.hit_test(bounds.origin(), now), Some(target));
+        }
+        assert_eq!(
+            view.controls(now)
+                .any(|c| c.action == SettingsAction::ForgetDevice),
+            managing.is_some()
+        );
     }
     Ok(())
 }

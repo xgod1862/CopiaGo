@@ -29,6 +29,8 @@ pub enum DeviceEvent {
     Clip {
         clip: Clip,
         while_disconnected: bool,
+        /// Monotonic time before the phone read, shared across workers.
+        observed_at: std::time::Instant,
     },
     UploadProgress(u64, UploadProgress),
     /// Transport result. A requested save has its own per-upload SaveReceipt.

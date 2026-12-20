@@ -343,6 +343,7 @@ fn assert_clip(event: Option<DeviceEvent>, expected: Clip) {
     let Some(DeviceEvent::Clip {
         clip,
         while_disconnected: false,
+        ..
     }) = event
     else {
         panic!("expected a clipboard event");
@@ -1309,4 +1310,27 @@ async fn cancelling_a_deferred_file_skips_set_and_preserves_push_order() {
         ]
     );
     backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_device_recent_writes_stay_on_their_phone_and_allow_later_recopies() {
+    let mut a = PasteboardState::default();
+    let b = PasteboardState::default();
+    let value = Clip::Text("same".into());
+    let first = snapshot(3, &[TEXT], []).change.unwrap();
+    a.begin_push(value.clone(), None).unwrap();
+    a.finish_push(Some(first.clone()), false);
+    a.begin_push(value.clone(), None).unwrap();
+    a.finish_push(snapshot(4, &[TEXT], []).change, false);
+    assert!(a.wrote_change(Some(&first)));
+    assert!(!b.wrote_change(Some(&first)));
+    assert!(a.is_echo(&value));
+    tokio::time::advance(POLL_INTERVAL + Duration::from_secs(1)).await;
+    assert!(!a.is_echo(&value));
+    assert!(a.wrote_change(Some(&first)));
+    assert!(!a.wrote_change(snapshot(5, &[TEXT], []).change.as_ref()));
+    a.begin_push(value.clone(), None).unwrap();
+    a.finish_push(None, false);
+    tokio::time::advance(POLL_INTERVAL + Duration::from_secs(1)).await;
+    assert!(a.is_echo(&value));
 }

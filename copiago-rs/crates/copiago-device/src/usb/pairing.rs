@@ -88,12 +88,30 @@ pub(crate) async fn pair_over_usb(
     addr: &UsbmuxdAddr,
     data_dir: &Path,
     allow_developer_setup: bool,
+    phone_key: Option<i64>,
     prompt: impl Fn(Message) -> ControlFlow<()>,
 ) -> Result<DeviceInfo, PairingError> {
     // idevice diagnostics include the underlying pairing payloads.
     async {
-        let provider = single_usb_provider(addr).await.map_err(PairingError::Usb)?;
-        let result = pair(&provider, data_dir, prompt).await;
+        let provider = if phone_key.is_some() {
+            // An already enrolled phone may remain attached during setup.
+            let mut devices = super::list_usb_devices(addr)
+                .await
+                .map_err(PairingError::Usb)?;
+            devices.retain(|d| matches!(crate::profiles::enrolled(data_dir, &d.udid), Ok(false)));
+            match devices.as_slice() {
+                [d] => d.to_provider(addr.clone(), "CopiaGo"),
+                [] => return Err(PairingError::Usb(UsbProbeError::NoUsbDevice)),
+                _ => {
+                    return Err(PairingError::Usb(UsbProbeError::MultipleUsbDevices(
+                        devices.len(),
+                    )));
+                }
+            }
+        } else {
+            single_usb_provider(addr).await.map_err(PairingError::Usb)?
+        };
+        let result = pair(&provider, phone_key, data_dir, prompt).await;
         if allow_developer_setup
             && matches!(
                 result,
@@ -111,6 +129,7 @@ pub(crate) async fn pair_over_usb(
 
 async fn pair(
     provider: &UsbmuxdProvider,
+    phone_key: Option<i64>,
     data_dir: &Path,
     prompt: impl Fn(Message) -> ControlFlow<()>,
 ) -> Result<DeviceInfo, PairingError> {
@@ -135,18 +154,31 @@ async fn pair(
     if prompt(message!("已确认 iPhone 信任，正在准备无线配对…")).is_break() {
         return Err(PairingError::Stopped);
     }
-    let info = device_info::read_lockdown(&mut lockdown, data_dir).await;
+    let profile = phone_key.map(|key| crate::profiles::phone_dir(data_dir, key));
+    let info_dir = profile.as_deref().unwrap_or(data_dir);
+    let info = device_info::read_lockdown(&mut lockdown, info_dir).await;
     // Older phones would otherwise fail at the next step with a generic message that
     // no retry can fix. An unreadable version is not treated as too old.
     if ios_major(&info.os_version).is_some_and(|major| major < MIN_IOS_MAJOR) {
         return Err(PairingError::UnsupportedIos);
     }
-    let _ = info.save(data_dir);
+    let _ = info.save(info_dir);
     enable_wifi_connections(&mut lockdown).await?;
 
     // A second setup may have finished since the worker last checked its records.
     match std::fs::metadata(&remote_path) {
-        Ok(metadata) if metadata.is_file() => return Ok(info),
+        Ok(metadata) if metadata.is_file() => {
+            if let Some(key) = phone_key {
+                if !matches!(
+                    crate::profiles::enrolled(data_dir, &provider.udid),
+                    Ok(false)
+                ) {
+                    return Err(PairingError::Failed);
+                }
+                crate::profiles::enroll(&remote_path, key).map_err(|_| PairingError::Failed)?;
+            }
+            return Ok(info);
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         _ => return Err(PairingError::Failed),
     }
@@ -167,6 +199,9 @@ async fn pair(
     // Do not request createRemoteUnlockKey: reconnecting never uses it, and a stored
     // remote unlock credential would only add risk to this PC's data.
     save_remote_record(&remote_path, pairing).map_err(|_| PairingError::Failed)?;
+    if let Some(key) = phone_key {
+        crate::profiles::enroll(&remote_path, key).map_err(|_| PairingError::Failed)?;
+    }
     Ok(info)
 }
 

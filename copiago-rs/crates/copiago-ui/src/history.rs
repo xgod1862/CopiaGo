@@ -66,6 +66,7 @@ pub enum FileTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    ConfirmRecipients,
     OpenFile(FileTarget),
     LoadText(HistoryRowId),
     ChooseFiles,
@@ -223,6 +224,12 @@ impl ContentFilter {
 /// produce an application action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryTarget {
+    Sources,
+    Device(i64),
+    Recipient(i64),
+    DismissOverlay,
+    OverlayBody,
+    PageOverlay(bool),
     Row(HistoryRowId),
     /// A read-only target handled by the popup, independent of row activation.
     Preview(HistoryRowId),
@@ -350,6 +357,7 @@ const SESSION_EVENTS: usize = 24;
 
 /// A file card with the time it was first shown and a revision for repaints.
 struct CardEntry {
+    owner: i64,
     card: Card,
     at: NaiveDateTime,
     revision: u64,
@@ -361,8 +369,22 @@ struct TipEntry {
     revision: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recipients {
+    pub title: String,
+    pub keys: Vec<i64>,
+    pub checked: Vec<i64>,
+}
+
 /// History state independent of a Composition scene, held only by the UI thread.
 pub struct HistoryPage {
+    pub phones: Vec<crate::settings_page::PhoneView>,
+    device: Option<i64>,
+    pub(crate) sources_open: bool,
+    pub(crate) recipients: Option<Recipients>,
+    pub(crate) overlay_page: usize,
+    names_revision: u64,
+
     language: Language,
     phone: List,
     pc: List,
@@ -395,6 +417,12 @@ impl HistoryPage {
     pub fn new(language: Language) -> Self {
         Self {
             language,
+            phones: vec![],
+            device: None,
+            sources_open: false,
+            recipients: None,
+            overlay_page: 0,
+            names_revision: 0,
             phone: List::default(),
             pc: List::default(),
             filter: Filter::All,
@@ -422,6 +450,7 @@ impl HistoryPage {
 
     /// Reset when opening from the tray. Both filters survive reopening.
     pub fn reset_for_show(&mut self) {
+        self.dismiss_overlay();
         self.selected = None;
         self.hovered = None;
         self.clear_until = None;
@@ -436,8 +465,84 @@ impl HistoryPage {
         self.language = language;
     }
 
-    /// Records a centered tip when the connection is lost or comes back, so a
-    /// short drop leaves a trace in the stream without raising the banner.
+    /// Unattributed legacy rows and forgotten phones remain browsable, but
+    /// never become eligible recipients or entries in the paired device list.
+    pub fn set_phones(&mut self, mut phones: Vec<crate::settings_page::PhoneView>) {
+        let mut old: Vec<i64> = self
+            .phone
+            .records
+            .iter()
+            .map(|r| r.entry.device_key)
+            .filter(|key| !phones.iter().any(|v| v.key == *key))
+            .collect();
+        old.sort_unstable();
+        old.dedup();
+        for (i, key) in old.iter().enumerate() {
+            let label = copiago_core::i18n::tr!(self.language, "历史 iPhone");
+            let title = if old.len() > 1 {
+                format!("{label} · {}", i + 1)
+            } else {
+                label.into_owned()
+            };
+            phones.push(crate::settings_page::PhoneView {
+                key: *key,
+                title,
+                detail: String::new(),
+                online: false,
+                file_busy: false,
+            });
+        }
+        if self.phones == phones {
+            return;
+        }
+        if let Some(pick) = self.recipients.as_mut() {
+            pick.checked
+                .retain(|key| phones.iter().any(|p| p.key == *key && p.can_receive_file()));
+        }
+        self.phones = phones;
+        self.names_revision += 1;
+        if self
+            .device
+            .is_some_and(|key| !self.phones.iter().any(|p| p.key == key))
+        {
+            self.device = None;
+            self.set_filters(Filter::All, self.content);
+        }
+    }
+    pub fn device_filter(&self) -> Option<i64> {
+        self.device
+    }
+    pub fn dismiss_overlay(&mut self) {
+        self.sources_open = false;
+        self.recipients = None;
+        self.overlay_page = 0;
+    }
+    pub fn picking(&self) -> bool {
+        self.recipients.is_some()
+    }
+    pub fn overlay_open(&self) -> bool {
+        self.sources_open || self.picking()
+    }
+    pub fn pick_recipients(&mut self, title: String, keys: Vec<i64>) {
+        self.dismiss_overlay();
+        self.recipients = Some(Recipients {
+            title,
+            keys,
+            checked: vec![],
+        });
+    }
+    pub fn take_recipients(&mut self) -> Vec<i64> {
+        self.recipients
+            .take()
+            .map(|r| r.checked)
+            .unwrap_or_default()
+    }
+    pub(crate) fn phone_title(&self, key: i64) -> Option<&str> {
+        self.phones
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| p.title.as_str())
+    }
     pub fn set_status(&mut self, status: HistoryStatus) {
         self.set_status_at(status, Instant::now(), local_now());
     }
@@ -570,11 +675,14 @@ impl HistoryPage {
 
     /// Adds or replaces the card with the same id. A finished card stays in
     /// the stream with its final rows; older cards drop out after a while.
-    pub fn upsert_card(&mut self, mut card: Card) {
+    pub fn upsert_card(&mut self, card: Card) {
+        self.upsert_phone_card(0, card)
+    }
+    pub fn upsert_phone_card(&mut self, owner: i64, mut card: Card) {
         // The sender retains retry data for just one task. Preserve results
         // on superseded cards but retire their buttons and accessibility actions.
         for entry in &mut self.cards {
-            if entry.card.id != card.id && entry.card.can_act {
+            if entry.owner == owner && entry.card.id != card.id && entry.card.can_act {
                 entry.card.can_act = false;
                 self.revision += 1;
                 entry.revision = self.revision;
@@ -596,12 +704,20 @@ impl HistoryPage {
         }
         self.revision += 1;
         self.cards.push(CardEntry {
+            owner,
             card,
             at: local_now(),
             revision: self.revision,
         });
         if self.cards.len() > SESSION_EVENTS {
             self.cards.remove(0);
+        }
+    }
+
+    pub fn retire_phone(&mut self, key: i64) {
+        self.cards.retain(|entry| entry.owner != key);
+        if let Some(picker) = &mut self.recipients {
+            picker.checked.retain(|&id| id != key);
         }
     }
 
@@ -769,7 +885,10 @@ impl HistoryPage {
             self.list(source)
                 .records
                 .iter()
-                .filter(|record| self.accepts_kind(&record.entry.kind))
+                .filter(|record| {
+                    self.device.is_none_or(|key| key == record.entry.device_key)
+                        && self.accepts_kind(&record.entry.kind)
+                })
                 .map(move |record| EntryRef {
                     source: source.into(),
                     id: record.entry.id,
@@ -822,6 +941,7 @@ impl HistoryPage {
             .filter(|file| file.local.is_some())
             .count();
         hash ^= (links as u64) << 20;
+        hash ^= self.names_revision.rotate_left(37);
         if let Some(text) = &record.expanded {
             hash ^= 1 | (text.offset() as u64) << 32;
         }
@@ -945,9 +1065,10 @@ impl HistoryPage {
 
     fn visible(&self, id: HistoryRowId) -> bool {
         self.filter.admits(Some(id.source.into()))
-            && self
-                .record(id)
-                .is_some_and(|record| self.accepts_kind(&record.entry.kind))
+            && self.record(id).is_some_and(|record| {
+                self.device.is_none_or(|key| key == record.entry.device_key)
+                    && self.accepts_kind(&record.entry.kind)
+            })
     }
 
     fn visible_rows(&self) -> Vec<HistoryRowId> {
@@ -1085,8 +1206,60 @@ impl HistoryPage {
     /// Local targets change the filter, selection or folding. Action targets
     /// produce an application action when they are currently available.
     pub fn activate(&mut self, target: HistoryTarget, now: Instant) -> Option<HistoryAction> {
+        if self.picking()
+            && !matches!(
+                target,
+                HistoryTarget::Recipient(_)
+                    | HistoryTarget::DismissOverlay
+                    | HistoryTarget::PageOverlay(_)
+                    | HistoryTarget::Action(HistoryAction::ConfirmRecipients)
+            )
+        {
+            return None;
+        }
         match target {
-            HistoryTarget::Filter(filter) => self.set_filters(filter, self.content),
+            HistoryTarget::Sources => {
+                self.sources_open = !self.sources_open;
+                self.overlay_page = 0;
+                self.clear_until = None;
+            }
+            HistoryTarget::DismissOverlay => self.dismiss_overlay(),
+            HistoryTarget::PageOverlay(next) => {
+                self.overlay_page = if next {
+                    self.overlay_page.saturating_add(1)
+                } else {
+                    self.overlay_page.saturating_sub(1)
+                }
+            }
+            HistoryTarget::Recipient(key) => {
+                if self
+                    .phones
+                    .iter()
+                    .any(|p| p.key == key && p.can_receive_file())
+                    && let Some(pick) = self.recipients.as_mut()
+                    && pick.keys.contains(&key)
+                {
+                    if pick.checked.contains(&key) {
+                        pick.checked.retain(|id| *id != key);
+                    } else {
+                        pick.checked.push(key);
+                    }
+                }
+            }
+            HistoryTarget::Device(key) if self.phone_title(key).is_some() => {
+                self.dismiss_overlay();
+                self.device = Some(key);
+                self.selected = None;
+                self.hovered = None;
+                self.clear_until = None;
+                self.set_filters(Filter::Phone, self.content);
+            }
+            HistoryTarget::Filter(filter) => {
+                self.dismiss_overlay();
+                self.device = None;
+                self.clear_until = None;
+                self.set_filters(filter, self.content);
+            }
             HistoryTarget::Content(content) => {
                 let next = (self.content != Some(content)).then_some(content);
                 self.set_filters(self.filter, next);
@@ -1208,6 +1381,10 @@ impl HistoryPage {
                     || (a == FileHintAction::RetryZip && hint == FileHint::Paste)
                     || (a == FileHintAction::Manual && hint == FileHint::Help)
             }),
+            HistoryAction::ConfirmRecipients => self
+                .recipients
+                .as_ref()
+                .is_some_and(|r| !r.checked.is_empty()),
             HistoryAction::ChooseFiles => true,
             HistoryAction::RetryFile(id) => card(id).is_some_and(|card| {
                 !card.per_item && card.row_action(0).is_some_and(|a| card.action_enabled(a))
@@ -1218,10 +1395,10 @@ impl HistoryPage {
                         .row_action(i)
                         .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
-            HistoryAction::CancelUpload(id) => {
-                self.status.upload_id == Some(id)
-                    && card(id).is_none_or(|card| card.action().is_some())
-            }
+            HistoryAction::CancelUpload(id) => card(id)
+                .map_or(self.status.upload_id == Some(id), |card| {
+                    card.action().is_some()
+                }),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),

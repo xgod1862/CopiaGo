@@ -10,7 +10,6 @@ use crate::window::WindowWaker;
 
 #[derive(Default)]
 pub(super) struct PendingOffer {
-    next_id: u64,
     pending: Option<(u64, FileOffer)>,
 }
 
@@ -22,8 +21,9 @@ impl PendingOffer {
     }
 
     pub(super) fn allocate_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(super) fn take(&mut self, id: u64) -> Option<FileOffer> {

@@ -839,6 +839,13 @@ impl Drop for Popup<'_> {
 
 fn key_input(message: &MSG, screen: Screen, models: &Models<'_>) -> Input {
     let key = message.wParam.0 as u16;
+    if screen == Screen::History && models.history.overlay_open() {
+        return if key == 27 {
+            Input::Target(Target::History(HistoryTarget::DismissOverlay))
+        } else {
+            Input::Dispatch
+        };
+    }
     let target = match screen {
         Screen::History => match key {
             key if key == VK_UP.0 => return Input::MoveSelection(-1),

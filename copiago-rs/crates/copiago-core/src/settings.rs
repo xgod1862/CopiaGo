@@ -68,6 +68,7 @@ pub struct Settings {
     pub theme: ThemePreference,
     pub history: bool,
     pub pc_history: bool,
+    pub relay: bool,
     pub file_shortcut: bool,
     /// The installed shortcut understands versioned manifests and save receipts.
     pub unified_file_shortcut: bool,
@@ -98,6 +99,8 @@ pub enum SettingsChange {
     Theme(ThemePreference),
     History(bool),
     PcHistory(bool),
+    AllHistory(bool),
+    Relay(bool),
     FileShortcut(bool),
     ConfirmUnifiedShortcut,
     ZipSingleFile(bool),
@@ -131,6 +134,7 @@ impl Settings {
             SettingsChange::FileShortcut(_) => Some(false),
             _ => None,
         };
+        let both_sources = matches!(&change, SettingsChange::AllHistory(_));
         let (key, value) = change.into_entry()?;
         let _guard = WRITE_LOCK
             .lock()
@@ -144,6 +148,9 @@ impl Settings {
             }
             Err(error) => return Err(error),
         };
+        if both_sources {
+            document.insert("pc_history".into(), value.clone());
+        }
         document.insert(key.to_owned(), value);
         if let Some(unified) = shortcut {
             if unified {
@@ -173,6 +180,7 @@ impl Settings {
                 _ => ThemePreference::System,
             },
             history: read_bool(document, "history", false),
+            relay: read_bool(document, "relay_between_phones", false),
             pc_history: read_bool(document, "pc_history", false),
             // The legacy ZIP-only shortcut cannot accept a download URL. Confirm the merged one separately.
             file_shortcut,
@@ -196,7 +204,8 @@ impl SettingsChange {
         let (key, value) = match self {
             Self::Language(value) => ("language", to_raw_value(value.as_str())),
             Self::Theme(value) => ("theme", to_raw_value(value.as_str())),
-            Self::History(value) => ("history", to_raw_value(&value)),
+            Self::History(value) | Self::AllHistory(value) => ("history", to_raw_value(&value)),
+            Self::Relay(value) => ("relay_between_phones", to_raw_value(&value)),
             Self::PcHistory(value) => ("pc_history", to_raw_value(&value)),
             Self::FileShortcut(value) => ("merged_file_shortcut_confirmed", to_raw_value(&value)),
             Self::ConfirmUnifiedShortcut => ("merged_file_shortcut_confirmed", to_raw_value(&true)),

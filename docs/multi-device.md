@@ -67,27 +67,6 @@ cargo build --locked --offline --release -p copiago-app
 
 先验证两个独立隧道和双向文字广播，再接图片、历史与文件。若真机上出现通知丢失、无线并发失稳或图片重新编码导致的回传，需要重新估算。原工作分支 `codex/fix-83-84-connection-and-tray` 已另行调整通知重订阅和后台图片处理。开始产品开发前应与其核对，避免重复改动读取和过期结果判断。
 
-## 可借鉴的实现
-
-以下结论来自对应版本源码和项目文档，未运行第三方程序。最值得复用的是 pymobiledevice3 的写入识别、CrossPaste 的来源过滤和 Clipp 的独立发送队列。
-
-| 项目 | 代码依据 | 适合 CopiaGo 的做法 |
-| --- | --- | --- |
-| **pymobiledevice3** | [一次扫描匹配多份记录](https://github.com/doronz88/pymobiledevice3/blob/b6e6fe98216c3c69542147ff49bf4a2027f5bd61/pymobiledevice3/remote/tunnel_service.py#L1597-L1657)，[按设备检查重复隧道并清理旧任务](https://github.com/doronz88/pymobiledevice3/blob/b6e6fe98216c3c69542147ff49bf4a2027f5bd61/pymobiledevice3/tunneld/server.py#L604-L667)。剪贴板监控[记录最近写入编号](https://github.com/doronz88/pymobiledevice3/blob/b6e6fe98216c3c69542147ff49bf4a2027f5bd61/pymobiledevice3/remote/core_device/pasteboard_service.py#L444-L458)并[结合短时内容指纹抑制回传](https://github.com/doronz88/pymobiledevice3/blob/b6e6fe98216c3c69542147ff49bf4a2027f5bd61/pymobiledevice3/remote/core_device/pasteboard_service.py#L482-L510)。 | 同一手机多地址只维护一个有效会话。对连续多次写入保留有限的确认记录，解决通知早于写入回复的问题。 |
-| **iPhoneMirror** | [独立管理设备会话](https://github.com/RayrenSX/iPhoneMirror/blob/7f40c1355d82877ca7e974d67c3560665ce1db49/src/App/ViewModels/MainViewModel.MultiControl.cs#L11-L72)，[写入前重查来源及 Windows 序号](https://github.com/RayrenSX/iPhoneMirror/blob/7f40c1355d82877ca7e974d67c3560665ce1db49/src/App/Services/ClipboardSyncState.cs#L114-L168)。[双机真机验收仍待做](https://github.com/RayrenSX/iPhoneMirror/blob/7f40c1355d82877ca7e974d67c3560665ce1db49/docs/MULTI_DEVICE_CONTROL.md#L17-L41)。 | 可复用独立重连和防旧数据覆盖的思路。其剪贴板跟随选中设备的策略不适合本方案。 |
-| **CrossPaste** | [按在线状态、来源和已接收设备筛选接收方，再按设备处理结果](https://github.com/CrossPaste/crosspaste-desktop/blob/76b25c70f43f5fd9262978dc1c9fd0387e01f5e2/app/src/commonMain/kotlin/com/crosspaste/task/SyncPasteTaskExecutor.kt#L109-L161)。 | 直接从原始复制事件计算目标。CopiaGo 只有一个 Windows 中转点，排除来源即可。iOS 系统剪贴板不会替我们维护应用自定义的转发记录。 |
-| **Clipp** | [同一个只读载荷发给所有连接](https://github.com/martona/clipp/blob/d79b7bf841e1d7564a8c19e167f5ee84838975fa/src/PeerManager.cpp#L217-L223)，[每个连接独立入队](https://github.com/martona/clipp/blob/d79b7bf841e1d7564a8c19e167f5ee84838975fa/src/Peer.cpp#L238-L241)。 | 图片只转码一次，队列共享只读数据。网络传输量仍随接收设备数增加。 |
-| **clipboard-sync** | [协议区分本次发送者和原始来源](https://github.com/chendx-github/clipboard-sync/blob/64f219ae23858d106371c0a2a2a57db61752eab2/protocol/messages.go#L52-L66)，[接收时丢弃自己发出或源自本机的消息](https://github.com/chendx-github/clipboard-sync/blob/64f219ae23858d106371c0a2a2a57db61752eab2/internal/app/agent.go#L265-L282)。 | Windows 内部保留真实来源，避免把 A 的复制再次记为 Windows 复制。 |
-| **KDE Connect** | [单个监听器通知各设备插件](https://github.com/KDE/kdeconnect-kde/blob/7c150e50d4e9bf657d7394649bfacc1aaac79fed/plugins/clipboard/clipboardplugin.cpp#L32-L69)，[配置按设备分开](https://github.com/KDE/kdeconnect-kde/blob/7c150e50d4e9bf657d7394649bfacc1aaac79fed/core/kdeconnectpluginconfig.cpp#L30-L45)，[写入前更新缓存抑制回送](https://github.com/KDE/kdeconnect-kde/blob/7c150e50d4e9bf657d7394649bfacc1aaac79fed/plugins/clipboard/clipboardlistener.cpp#L108-L125)。 | 只借鉴桌面端分发。按每台设备的状态过滤和去重。iOS 仍走 CopiaGo 的配对隧道。 |
-
-### 其他同类项目的边界
-
-| 项目 | 已实现的行为 | 借鉴范围 |
-| --- | --- | --- |
-| **Pantul**，Rust、idevice 和 CoreDevice | [工具栏按窗口 ID 找会话](https://github.com/rsmnarts/pantul/blob/5f47ac2ee586b4d7c49902503b90cbdcca830300/apps/desktop/src/android.rs#L3279-L3292)，[按会话中的 UDID 写入文本](https://github.com/rsmnarts/pantul/blob/5f47ac2ee586b4d7c49902503b90cbdcca830300/apps/desktop/src/android.rs#L3549-L3605)。[多设备演示](https://github.com/rsmnarts/pantul/blob/5f47ac2ee586b4d7c49902503b90cbdcca830300/docs/MULTI_DEVICE.md#L43-L69)使用两份录制样本。 | 点击时就确定目标。已关闭会话的按钮失效，不能退回到列表最后一台。这个例子支持定向操作的设计，不能证明两台 iPhone 自动同步实测通过。 |
-| **devicehub_rs**，Rust iOS 设备管理 | [枚举设备、缓存名称、切换时关闭旧会话](https://github.com/jkcoxson/devicehub_rs/blob/5bcd100281bd0afa56a139735f3bf1fa78caf3dd/src/session.rs#L263-L365)。 | 只借鉴枚举和缓存。单会话切换不能满足同时广播。 |
-| **icloud-copy-board**，Windows 与 iPhone 文字同步 | [无线和 USB 都要求选定唯一目标](https://github.com/wyxu95/icloud-copy-board/blob/0532bb1260448509994ea94c15e81153ac3d6cd6/src/phone.rs#L23-L74)，多台可用时传入 `--device`。 | 可参考诊断工具如何明确目标，避免误把多份配对记录当成多台在线。 |
-
 ## 原单机版本的改动位置分析
 
 以下引用的文件行号、单机限制与实验结论对应调研提交 `7d760d9`，可用 `git show 7d760d9:docs/multi-device.md` 回看。当前分支的实现见文首。

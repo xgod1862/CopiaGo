@@ -153,6 +153,15 @@ impl<'a> Popup<'a> {
         }
     }
 
+    pub fn reactivate(&self, activate: bool) -> Result<()> {
+        if !self.held
+            && let Some(host) = &self.host
+        {
+            host.reshow(activate)?;
+        }
+        Ok(())
+    }
+
     pub fn show(
         &mut self,
         tray: &Tray,
@@ -175,10 +184,7 @@ impl<'a> Popup<'a> {
             } else {
                 self.navigate(screen, models, now)?;
             }
-            if activate && let Some(host) = &self.host {
-                host.activate()?;
-            }
-            return Ok(());
+            return self.reactivate(activate);
         }
         self.hide();
         self.appearance.invalidate();

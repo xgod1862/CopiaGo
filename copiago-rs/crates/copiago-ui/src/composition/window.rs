@@ -42,6 +42,7 @@ pub(super) const CLOSE_POPUP: u32 = WM_APP + 2;
 /// A system settings broadcast was received. Re-read system preferences on the UI thread.
 pub const POPUP_SETTINGS_CHANGED: u32 = WM_APP + 3;
 pub(super) const DISMISS_POPUP: u32 = WM_APP + 4;
+pub(super) const RETRY_ACTIVATION: u32 = WM_APP + 7;
 const DISMISS_TIMER: usize = 0xC043;
 const DISMISS_MS: u32 = 150;
 
@@ -132,6 +133,7 @@ pub(super) struct PopupWindows {
     visual: Window,
     input: Window,
     data: Box<WindowData>,
+    activation_retry: Cell<Option<(HWND, Instant)>>,
 }
 
 impl PopupWindows {
@@ -198,6 +200,7 @@ impl PopupWindows {
                 visual,
                 input,
                 data,
+                activation_retry: Cell::new(None),
             })
         }
     }
@@ -252,11 +255,13 @@ impl PopupWindows {
             || !self
                 .data
                 .dismiss_at
-                .take()
+                .get()
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return false;
         }
+        // A queued message from the previous open must not consume a newer timer.
+        self.data.dismiss_at.set(None);
         // SAFETY: Both functions inspect the visible window on its creation thread.
         unsafe { IsWindowVisible(self.input.0).as_bool() && GetFocus() != self.input.0 }
     }
@@ -312,16 +317,25 @@ impl PopupWindows {
     }
 
     pub(super) fn show(&self, activate: bool) -> Result<()> {
+        self.data.cancel_dismiss(self.input.0);
+        self.activation_retry.set(None);
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
         // SAFETY: Both HWNDs are live and belong to this thread.
         unsafe {
             SetWindowPos(self.input.0, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
             SetWindowPos(self.visual.0, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
+            let previous = GetForegroundWindow();
             let activation = if !activate {
                 "skipped"
             } else if SetForegroundWindow(self.input.0).as_bool() {
                 "accepted"
             } else {
+                // Explorer can still be processing the tray click. Try once after
+                // returning to the pump, only if the foreground hasn't changed.
+                if PostMessageW(Some(self.input.0), RETRY_ACTIVATION, WPARAM(0), LPARAM(0)).is_ok()
+                {
+                    self.activation_retry.set(Some((previous, Instant::now())));
+                }
                 "denied"
             };
             let visible =
@@ -335,7 +349,30 @@ impl PopupWindows {
         Ok(())
     }
 
+    pub(super) fn retry_activation(&self) {
+        let Some((previous, requested)) = self.activation_retry.take() else {
+            return;
+        };
+        // SAFETY: Both windows are owned by this thread. The saved foreground
+        // HWND is only compared, never sent messages or used for activation.
+        unsafe {
+            if requested.elapsed() <= Duration::from_millis(250)
+                && self.data.dismiss_at.get().is_none()
+                && IsWindowVisible(self.input.0).as_bool()
+                && previous != self.input.0
+                && GetForegroundWindow() == previous
+            {
+                let accepted = SetForegroundWindow(self.input.0).as_bool();
+                let foreground = GetForegroundWindow() == self.input.0;
+                copiago_core::diagnostic::event(format_args!(
+                    "event=popup_activation_retry accepted={accepted} foreground={foreground}"
+                ));
+            }
+        }
+    }
+
     pub(super) fn hide(&self) {
+        self.activation_retry.set(None);
         // SAFETY: Both HWNDs are live and belong to this thread.
         unsafe {
             let _ = ShowWindow(self.visual.0, SW_HIDE);
@@ -450,5 +487,28 @@ extern "system" fn window_proc(
             _ => {}
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_dismiss_message_does_not_consume_a_new_focus_timeout() {
+        let windows = PopupWindows::new().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        windows.data.dismiss_at.set(Some(deadline));
+        assert!(!windows.should_dismiss());
+        assert_eq!(windows.data.dismiss_at.get(), Some(deadline));
+    }
+
+    #[test]
+    fn reopening_invalidates_a_queued_dismiss_even_without_a_focus_message() {
+        let windows = PopupWindows::new().unwrap();
+        windows.data.dismiss_at.set(Some(Instant::now()));
+        windows.show(false).unwrap();
+        assert!(!windows.should_dismiss());
+        windows.hide();
     }
 }

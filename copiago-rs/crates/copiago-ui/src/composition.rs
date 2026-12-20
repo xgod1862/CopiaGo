@@ -23,7 +23,7 @@ use crate::{
 };
 use drawing::Drawing;
 use position::TrayPlacement;
-use window::{CLOSE_POPUP, DISMISS_POPUP, DPI_CHANGED, Placement, PopupWindows};
+use window::{CLOSE_POPUP, DISMISS_POPUP, DPI_CHANGED, Placement, PopupWindows, RETRY_ACTIVATION};
 use windows::{
     UI::{
         Color,
@@ -327,9 +327,9 @@ impl<'ui> PopupHost<'ui> {
         self.animate_dismissal = enabled;
     }
 
-    pub fn activate(&self) -> Result<()> {
+    pub fn reshow(&self, activate: bool) -> Result<()> {
         if self.visible.is_some() && self.closing_until.is_none() {
-            self.windows.show(true)?;
+            self.windows.show(activate)?;
         }
         Ok(())
     }
@@ -372,6 +372,11 @@ impl<'ui> PopupHost<'ui> {
             CLOSE_POPUP => {
                 copiago_core::diagnostic::event(format_args!("event=popup_close reason=window"));
                 self.request_hide(Instant::now())?;
+            }
+            RETRY_ACTIVATION => {
+                if self.visible.is_some() && self.closing_until.is_none() {
+                    self.windows.retry_activation();
+                }
             }
             DISMISS_POPUP => {
                 if self.windows.should_dismiss() {

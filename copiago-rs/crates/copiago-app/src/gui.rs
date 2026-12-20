@@ -149,6 +149,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         reveal_file: reveal_file::RevealFile::new(window.waker()),
         last_alert: None,
         copy_hide_at: None,
+        last_tray_open: None,
         activate: launch.activate,
         isolated: launch.isolated,
     };
@@ -195,6 +196,7 @@ struct Host<'a> {
     history_notice: Option<(Message, StatusTone)>,
     last_alert: Option<Message>,
     copy_hide_at: Option<Instant>,
+    last_tray_open: Option<Instant>,
     activate: bool,
     isolated: bool,
 }
@@ -312,6 +314,23 @@ impl Host<'_> {
         } else {
             screen
         };
+        // A double-click can produce two open actions. Reassert visibility
+        // without rebuilding the panel, resetting selection or starting over.
+        if source == "tray"
+            && self.popup.visible()
+            && self.popup.screen() == screen
+            && self.last_tray_open.is_some_and(|last| {
+                now.saturating_duration_since(last) < std::time::Duration::from_millis(300)
+            })
+        {
+            self.copy_hide_at = None;
+            if let Err(error) = self.popup.reactivate(self.activate) {
+                self.render_failed(error);
+            } else {
+                diagnostic::event(format_args!("event=popup_reactivated source=tray"));
+            }
+            return;
+        }
         self.cancel_popup_confirmations();
         self.history_page.reset_for_show();
         self.refresh_entries();
@@ -349,6 +368,7 @@ impl Host<'_> {
         if let Err(error) = result {
             self.render_failed(error);
         } else {
+            self.last_tray_open = (source == "tray").then_some(now);
             let page = match screen {
                 Screen::History => "history",
                 Screen::Settings => "settings",

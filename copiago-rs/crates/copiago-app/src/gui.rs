@@ -144,6 +144,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         dispatch,
         events,
         waker,
+        picker: None,
         pending_send: None,
         pending_source: None,
         retire: None,
@@ -202,6 +203,7 @@ struct Host<'a> {
     events: mpsc::Receiver<crate::worker::RoutedEvent>,
     waker: window::WindowWaker,
     pending_send: Option<phones::PendingSend>,
+    picker: Option<file_send::Picker>,
     pending_source: Option<i64>,
     retire: Option<i64>,
     route_depth: usize,
@@ -496,7 +498,8 @@ impl Host<'_> {
     fn deadline(&self) -> Option<Instant> {
         [
             self.popup.deadline(),
-            (self.phones().any(|p| p.sender.preparing())
+            (self.picker.is_some()
+                || self.phones().any(|p| p.sender.preparing())
                 || self.reveal_file.pending()
                 || self.images.pending())
             .then(|| Instant::now() + std::time::Duration::from_millis(250)),
@@ -520,7 +523,7 @@ impl Host<'_> {
 
     fn tick(&mut self, now: Instant) {
         // Also drain after a lost wakeup or a disconnected preparation thread.
-        if self.phones().any(|p| p.sender.preparing()) {
+        if self.picker.is_some() || self.phones().any(|p| p.sender.preparing()) {
             self.poll_files(now);
         }
         let mut changed = self.poll_images(now)

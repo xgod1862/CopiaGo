@@ -390,6 +390,7 @@ impl Host<'_> {
     }
 
     pub(super) fn poll_files(&mut self, now: Instant) {
+        self.poll_picker(now);
         let keys: Vec<_> = self
             .phones()
             .filter(|p| p.sender.preparing())

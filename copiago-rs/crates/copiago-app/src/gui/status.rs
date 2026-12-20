@@ -97,6 +97,7 @@ impl Host<'_> {
             DeviceEvent::FileTargetChanged(epoch) => {
                 self.phone.offer.clear();
                 self.history_notice = None;
+                self.invalidate_picker();
                 self.phone.sender.switch_target(epoch);
                 if self.peers.is_empty() {
                     self.history_page.clear_send_target();

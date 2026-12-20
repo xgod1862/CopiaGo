@@ -3,6 +3,7 @@ mod archive;
 mod batch;
 mod card;
 mod picker;
+pub(super) use picker::Picker;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -150,7 +151,6 @@ impl Drop for InlineWrite {
 
 pub(super) struct FileSender {
     wake: WindowWaker,
-    picker: Option<picker::Picker>,
     batch: Option<Batch>,
     task: Task<HistoryRowId, Phase, (Message, StatusTone)>,
     pub(super) first: bool,
@@ -164,7 +164,6 @@ impl FileSender {
     pub(super) fn new(wake: WindowWaker) -> Self {
         Self {
             wake,
-            picker: None,
             batch: None,
             task: Task::Idle,
             first: false,
@@ -197,16 +196,9 @@ impl FileSender {
 
     pub(super) fn switch_target(&mut self, epoch: u64) {
         self.target_epoch = epoch;
-        self.invalidate_picker();
         self.cancel("target_changed");
         self.paste_result = None;
         diagnostic::event(format_args!("event=file_target_changed"));
-    }
-
-    pub(super) fn invalidate_picker(&mut self) {
-        if let Some(picker) = &mut self.picker {
-            picker.invalidate();
-        }
     }
 
     /// Decide before displaying a cancellation notice. The worker can claim
@@ -341,7 +333,7 @@ impl Host<'_> {
     }
 
     fn can_start_file(&mut self) -> bool {
-        let (reason, notice) = if self.phone.sender.picker.is_some() {
+        let (reason, notice) = if self.picker.is_some() {
             ("picker", message!("请先完成文件选择"))
         } else if self.phone.file_busy() {
             ("busy", message!("文件正在发送，请稍候"))
@@ -516,22 +508,17 @@ impl FileSender {
         matches!(self.task, Task::Active{id,..}|Task::Finished{id,..} if id==task)
     }
     pub(super) fn preparing(&self) -> bool {
-        self.picker.is_some()
-            || matches!(
-                self.task,
-                Task::Active {
-                    phase: Phase::Preparing(_),
-                    ..
-                }
-            )
+        matches!(
+            self.task,
+            Task::Active {
+                phase: Phase::Preparing(_),
+                ..
+            }
+        )
     }
 }
 impl Host<'_> {
     pub(super) fn file_prepared(&mut self, now: Instant) {
-        if self.phone.sender.picker.is_some() {
-            self.poll_picker(now);
-            return;
-        }
         let Task::Active {
             id,
             phase: Phase::Preparing(job),
@@ -718,7 +705,7 @@ impl Host<'_> {
     }
 
     pub(super) fn file_disconnected(&mut self) {
-        self.phone.sender.invalidate_picker();
+        self.invalidate_picker();
         if let Task::Active { id, .. } = self.phone.sender.task {
             diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));
             if self.phone.sender.batch.is_some() {

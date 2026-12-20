@@ -377,14 +377,14 @@ impl Host<'_> {
         if matches!(change, SettingsChange::ZipSingleFile(_))
             && !self.phone.settings.settings().file_shortcut
         {
-            self.phone.sender.invalidate_picker();
+            self.invalidate_picker();
         }
         if matches!(
             change,
             SettingsChange::FileShortcut(_) | SettingsChange::ConfirmUnifiedShortcut
         ) {
             self.history_page.clear_file_hint();
-            self.phone.sender.invalidate_picker();
+            self.invalidate_picker();
             if !self.stop_receipt_wait() {
                 let cancelled = self.phone.sender.cancel_before_write();
                 if self.phone.sender.upload_status().is_some() {
@@ -482,7 +482,7 @@ impl Host<'_> {
             self.images.cancel_session(self.phone.key);
         }
         self.history_page.clear_file_hint();
-        self.phone.sender.invalidate_picker();
+        self.invalidate_picker();
         if !self.stop_receipt_wait()
             && let Some(row) = self.phone.sender.cancel("forget")
         {

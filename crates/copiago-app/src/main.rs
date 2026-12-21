@@ -14,6 +14,8 @@ mod headless;
 mod launch;
 #[cfg(windows)]
 mod service;
+#[cfg(any(windows, test))]
+mod tray_click;
 #[cfg(windows)]
 mod window;
 #[cfg(windows)]

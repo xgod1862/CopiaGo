@@ -370,7 +370,7 @@ mod tests {
             assert_ne!(posted, 0);
             assert!(matches!(
                 window.next_event().unwrap(),
-                Some(WindowEvent::Tray(TrayAction::OpenHistory))
+                Some(WindowEvent::Tray(TrayAction::OpenHistory, 0))
             ));
             ticks += 1;
             assert!(started.elapsed() < Duration::from_secs(30));

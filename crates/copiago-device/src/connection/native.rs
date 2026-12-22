@@ -164,7 +164,7 @@ impl Backend for NativeDevice<'_> {
         // session discards any idle discovery time from the previous attempt.
         self.scan_idle.set(std::time::Duration::ZERO);
         let opened = open_pasteboard(
-            async || self.open(device, transport).await,
+            async || self.open(device, transport, &emit).await,
             async |tunnel: &mut Tunnel| {
                 let (adapter, rsd) = tunnel.parts();
                 let mut provider = crate::tcp_diag::upload::SetupTransport::new(adapter, rsd);
@@ -246,7 +246,12 @@ impl Backend for NativeDevice<'_> {
 }
 
 impl NativeDevice<'_> {
-    async fn open(&self, device: &PairedDevice, transport: Transport) -> Result<Tunnel, Failure> {
+    async fn open(
+        &self,
+        device: &PairedDevice,
+        transport: Transport,
+        emit: &impl Fn(DeviceEvent) -> ControlFlow<()>,
+    ) -> Result<Option<Tunnel>, Failure> {
         let open = match transport {
             Transport::Wifi => {
                 let options = WifiProbeOptions {
@@ -257,10 +262,23 @@ impl NativeDevice<'_> {
                         .then_some(crate::discovery::QUICK_DISCOVERY_TIMEOUT),
                     ..WifiProbeOptions::default()
                 };
-                let (tunnel, _) =
-                    open_wifi_tunnel_timed(device, options, |idle| self.scan_idle.set(idle))
-                        .await
-                        .map_err(Failure::Wifi)?;
+                let mut stopped = false;
+                let result = open_wifi_tunnel_timed(
+                    device,
+                    options,
+                    |idle| self.scan_idle.set(idle),
+                    |summary, error| {
+                        stopped = emit(DeviceEvent::WifiAttempt { summary, error }).is_break();
+                    },
+                )
+                .await;
+                if stopped {
+                    if let Ok((tunnel, _)) = result {
+                        Tunnel::Wifi(tunnel).close().await;
+                    }
+                    return Ok(None);
+                }
+                let (tunnel, _) = result.map_err(Failure::Wifi)?;
                 self.wifi_local.set(tunnel.local_addr);
                 Ok(Tunnel::Wifi(tunnel))
             }
@@ -277,18 +295,20 @@ impl NativeDevice<'_> {
             };
             copiago_core::diagnostic::event(format_args!("tunnel_open transport={transport}"));
         }
-        open
+        open.map(Some)
     }
 }
 
 async fn open_pasteboard<T: PasteboardTunnel>(
-    mut open: impl AsyncFnMut() -> Result<T, Failure>,
+    mut open: impl AsyncFnMut() -> Result<Option<T>, Failure>,
     prepare: impl AsyncFnOnce(&mut T) -> Result<(), SetupError>,
     wireless: bool,
     allow_setup: bool,
     emit: &impl Fn(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<T>, Failure> {
-    let mut tunnel = open().await?;
+    let Some(mut tunnel) = open().await? else {
+        return Ok(None);
+    };
     if tunnel.has_pasteboard() {
         return Ok(Some(tunnel));
     }
@@ -336,7 +356,9 @@ async fn open_pasteboard<T: PasteboardTunnel>(
     {
         return Ok(None);
     }
-    let reopened = open().await?;
+    let Some(reopened) = open().await? else {
+        return Ok(None);
+    };
     if reopened.has_pasteboard() {
         return Ok(Some(reopened));
     }

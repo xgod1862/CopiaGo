@@ -49,8 +49,8 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 手机弹出提示时点「信任」，并输入锁屏密码。	Tap Trust on your iPhone when prompted and enter your passcode.
 连接并检查 iPhone 服务	Connect and check iPhone services
 请保持电脑联网、iPhone 解锁和数据线连接。	Keep your PC online and your iPhone connected and unlocked.
-拔掉数据线，开始使用	Unplug the cable
-之后 iPhone 和电脑在同一 Wi-Fi 下会自动连接。	Your iPhone and PC will connect automatically on the same local network.
+确认连接方式	Check the connection
+通过 USB 即可同步，确认已无线连接后可拔线。	Sync over USB. Unplug once CopiaGo connects over Wi-Fi.
 我已开启，继续连接	Developer Mode is on. Continue
 继续连接	Continue
 连接并信任你的 iPhone	Connect and trust your iPhone
@@ -71,8 +71,8 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 忘记此 iPhone	Forget this iPhone
 配对完成	Pairing complete
 连接 iPhone	Connect iPhone
-现在可以拔掉数据线	You can unplug the cable
-之后 iPhone 和电脑在同一 Wi-Fi 下会自动连接，在手机上复制即可粘贴到电脑。	Your iPhone and PC will connect on the same local network. Copy on your iPhone and paste on your PC.
+已通过 Wi-Fi 连接	Connected over Wi-Fi
+现在可以拔掉数据线，继续无线同步。	You can unplug the cable and keep syncing over Wi-Fi.
 开始使用	Get started
 开启开发者模式并重启手机	Enable Developer Mode and restart
 需要先安装 Apple 设备连接组件。将通过 Windows 包管理器安装 Apple Mobile Device Support，并代表你接受其许可协议。	Apple Mobile Device Support is required. Windows Package Manager will install it and accept its license agreement on your behalf.
@@ -140,9 +140,9 @@ iPhone 上复制了新的{kind} · 未自动写入电脑，可在面板或托盘
  · 历史保存失败	 · Could not save to history
 已使用 iPhone 上的{kind} · 可直接粘贴	Loaded {kind} from iPhone · Ready to paste
 已重新连接 iPhone	Reconnected to iPhone.
-iPhone 已断开 {minutes} 分钟，正在自动重连。请确认手机已解锁并在同一局域网	iPhone disconnected {minutes} minutes ago. Reconnecting. Keep your iPhone unlocked and on the same local network.
-iPhone 已连接成功。复制即可同步到电脑。	iPhone connected. Copy on your iPhone to sync to this PC.
-iPhone 已连接成功。现在可以拔掉数据线，之后在同一 Wi-Fi 下自动连接。	iPhone connected. Unplug the cable to continue over Wi-Fi.
+iPhone 已断开 {minutes} 分钟，正在自动重连。可在 CopiaGo 中查看连接状态。	iPhone disconnected {minutes} min ago. Reconnecting. Check the connection in CopiaGo.
+已通过 Wi-Fi 连接 iPhone，可以拔掉数据线。	iPhone connected over Wi-Fi. You can unplug the cable.
+已通过 USB 连接 iPhone。拔线后会尝试通过 Wi-Fi 连接。	iPhone connected via USB. CopiaGo will try Wi-Fi when you unplug.
 已通过 Wi-Fi 连接 iPhone，在手机上复制即可同步到电脑	iPhone connected over Wi-Fi. Copy on your iPhone to sync to this PC.
 {status}（上次连接 {time}）	{status} (last connected at {time})
 未找到 USB 连接的 iPhone。请用数据线连接并解锁后重试	No USB-connected iPhone found. Connect and unlock your iPhone, then try again.
@@ -201,7 +201,7 @@ iPhone 拒绝了开发组件。请重启 iPhone 并确认开发者模式已开�
 当前开发组件不适配这台 iPhone 的型号或系统版本。请把 CopiaGo 更新到最新版，仍失败请点「复制诊断信息」反馈。	These developer files do not match this iPhone’s model or iOS version. Update CopiaGo to the latest version. If it still fails, select Copy diagnostics and report it.
 这台电脑上缓存的开发组件无法读取。请点「继续连接」重新校验，仍失败请点「复制诊断信息」反馈。	Developer files cached on this PC could not be read. Select Continue to verify them again. If it still fails, select Copy diagnostics and report it.
 已连接（无线）	Connected (Wi-Fi)
-已连接（USB） · 可以拔掉数据线，之后将通过无线连接	Connected (USB) · Unplug the cable to continue wirelessly
+已通过 USB 连接	Connected via USB
 iPhone 上复制了{kind}，目前只同步文字、图片和「文件」App 里的文件	Unsupported item ({kind}). CopiaGo syncs text, images, and files from the Files app.
 iPhone 文件 {timestamp}.{extension}	iPhone file {timestamp}.{extension}
 返回	Back
@@ -249,7 +249,7 @@ CopiaGo 需要 iOS 17 或更高版本，这台 iPhone 的系统版本过低。�
 正在等待 Apple 服务识别 iPhone。请解锁手机，重新插拔数据线，识别后会自动继续。	Waiting for Apple's service to find your iPhone. Unlock it and reconnect the cable. Pairing will continue automatically.
 Apple 服务仍未识别 iPhone。请点「修复连接服务」，允许 Windows 重启服务并重新识别手机。	Apple's service still can't find your iPhone. Select Repair connection service to let Windows restart it and detect your phone again.
 Windows 检测到了 iPhone，Apple 服务尚未识别。请解锁手机，拔下数据线，等 5 秒再插回，然后点「连接 iPhone」。	Windows sees your iPhone but Apple's service doesn't. Unlock your phone, unplug the cable for 5 seconds, reconnect it, then select Connect iPhone.
-等待 iPhone 连接。电脑正在使用 VPN 或代理虚拟网卡「{adapter}」，它可能拦截局域网连接；如果一直连不上，请暂时关闭它或开启局域网直连，并确认手机和电脑在同一 Wi-Fi。	Waiting for iPhone. This PC is using the VPN or proxy adapter {adapter}, which can block local network connections. If it never connects, turn it off or allow direct LAN access, and make sure the phone and PC share the same Wi-Fi.
+检测到 VPN 或代理网卡「{adapter}」。请检查是否允许局域网连接。	VPN or proxy adapter “{adapter}” detected. Check local network access.
 Apple USB 驱动仍未正常工作。请重新插拔数据线后再点「修复 Apple 驱动」；仍不行请重启电脑，或点「手动下载安装」重新安装 Apple 组件。	The Apple USB driver still is not working. Reconnect the cable and select Repair Apple driver again. If that fails, restart your PC, or select Download manually to reinstall Apple components.
 Apple 连接服务仍不可用。请重启电脑后再试；仍不行请点「手动下载安装」重新安装 Apple 组件。	The Apple connection service is still unavailable. Restart your PC and try again. If that fails, select Download manually to reinstall Apple components.
 iPhone 已锁定，解锁后会自动重新连接。	iPhone is locked. It reconnects automatically once unlocked.
@@ -263,7 +263,7 @@ iPhone 已锁定，解锁后会自动重新连接。	iPhone is locked. It reconn
 无法连接电脑上的 Apple 设备连接服务（与手机和数据线无关）。	Cannot reach the Apple connection service on this PC (not a phone or cable problem).
 Windows 尚未返回修复结果。如果看到管理员授权提示，请批准或取消。	Windows has not finished the repair. If an administrator prompt is open, approve or cancel it.
 没有获得管理员权限，无法修复。请用管理员账户登录 Windows 后再试；公司或学校的电脑请联系管理员。	Administrator rights were not granted, so nothing was repaired. Sign in to Windows with an administrator account and try again. On a work or school PC, contact the administrator.
-电脑上的 Apple 设备连接服务不可用，暂时无法通过数据线连接（不影响 Wi-Fi 连接）。需要修复时，请在设置的 iPhone 卡片上点「继续连接」，再按提示操作。	The Apple connection service on this PC is unavailable, so USB connections do not work for now (Wi-Fi is not affected). To repair it, select Continue on the iPhone card in Settings and follow the prompts.
+电脑上的 Apple 连接服务不可用，暂时无法使用 USB。可在设置中点「立即重试」修复。	Apple device service unavailable. For USB repair, select Retry now in Settings.
 自动安装没有完成（可能是网络问题，或取消了管理员授权）。请点「手动下载安装」，装好后回到这里点「连接 iPhone」。	Automatic installation did not finish (a network problem, or administrator permission was cancelled). Select Download manually, install the components, then come back and select Connect iPhone.
 这台电脑没有可用的 Windows 包管理器（winget），无法自动安装。请点「手动下载安装」，装好后回到这里点「连接 iPhone」。	This PC has no working Windows Package Manager (winget), so automatic installation is not possible. Select Download manually, install the components, then come back and select Connect iPhone.
 未找到 Apple 设备连接组件，而且这台电脑没有 Windows 包管理器（winget），无法自动安装。请点「手动下载安装」，装好后回到这里点「连接 iPhone」。	Apple connection components were not found, and this PC has no Windows Package Manager (winget) to install them automatically. Select Download manually, install the components, then come back and select Connect iPhone.
@@ -283,25 +283,24 @@ Apple Devices 已打开，但它的设备连接进程仍未就绪。请稍等片
 无法自动打开 Apple Devices。请从开始菜单打开「Apple Devices」，然后回到这里点「连接 iPhone」。	Could not open Apple Devices automatically. Open Apple Devices from the Start menu, then come back and select Connect iPhone.
 等待下一次自动重试	Waiting for the next automatic retry
 正在重新连接…	Reconnecting…
-当前 Wi-Fi 中未发现这台 iPhone。请确认手机已解锁、与电脑连接同一 Wi-Fi 且未开启 VPN；手机回到网络后会自动连接。	This iPhone was not found on the current Wi-Fi. Make sure it is unlocked, on the same Wi-Fi as this PC, and not using a VPN. It reconnects automatically when it is back on the network.
-已在 Wi-Fi 中发现 iPhone，但电脑连不上它。当前网络可能禁止设备互相访问（校园网、公司网和公共 Wi-Fi 常见），请改用手机热点、电脑热点或数据线连接。	The iPhone was found on Wi-Fi, but this PC cannot reach it. The network may block devices from talking to each other (common on campus, corporate, and public Wi-Fi). Use the phone's hotspot, a PC hotspot, or a cable instead.
+未发现 iPhone。请解锁手机，确认两台设备连着同一 Wi-Fi。	iPhone not found. Unlock it and check both use the same Wi-Fi.
+已发现 iPhone，但无法连接。网络可能限制互访，请换网络或用数据线。	iPhone found. Network may block access. Try another Wi-Fi or USB.
 电脑无法在局域网中搜索 iPhone，USB 也未检测到它。请把手机直接接到电脑后重试；仍不行请重启电脑。	This PC cannot search the local network for the iPhone, and it was not found over USB. Plug the phone directly into the PC and retry; if that fails, restart the PC.
 已在 Wi-Fi 中发现 iPhone，但电脑连不上它，USB 也未检测到它。当前网络可能禁止设备互相访问，请把手机接到电脑，或改用手机热点后重试。	The iPhone was found on Wi-Fi, but this PC cannot reach it, and it was not found over USB. The network may block devices from talking to each other. Plug the phone into the PC, or switch to the phone's hotspot and retry.
-iPhone 未通过这台电脑的无线配对验证，USB 也未检测到它。请在设置中点「忘记此 iPhone」，再用数据线重新配对。	The iPhone rejected this PC's wireless pairing check, and it was not found over USB. Select Forget this iPhone in Settings, then pair again with a cable.
-电脑无法在局域网中搜索 iPhone。请重启电脑后重试；也可以先用数据线连接。	This PC cannot search the local network for the iPhone. Restart the PC and retry, or connect with a cable for now.
-已在 Wi-Fi 中发现 iPhone，但无法建立连接。请检查网络并解锁手机，稍后会自动重试。	Found your iPhone on Wi-Fi but couldn't connect. Check the network and unlock your phone. CopiaGo will retry automatically.
-已找到 iPhone，无线握手超时。请保持手机解锁，将自动重试。	Found iPhone, but the handshake timed out. Keep it unlocked. CopiaGo will retry.
-iPhone 未通过这台电脑的无线配对验证，可能已在手机上取消信任。可先插上数据线使用；若反复出现，请在设置中点「忘记此 iPhone」后重新配对。	The iPhone rejected this PC's wireless pairing check; trust may have been removed on the phone. You can use a cable for now. If this keeps happening, select Forget this iPhone in Settings and pair again.
-已连上 iPhone，但无线加密通道未能建立。请保持手机解锁，稍后会自动重试；反复出现时请重启 iPhone 或改用数据线。	Reached the iPhone, but the encrypted wireless tunnel could not be opened. Keep the phone unlocked; CopiaGo retries automatically. If this keeps happening, restart the iPhone or use a cable.
-已连上 iPhone，但未能读取手机提供的服务。请保持手机解锁，稍后会自动重试；反复出现时请重启 iPhone。	Reached the iPhone, but could not read the services it provides. Keep the phone unlocked; CopiaGo retries automatically. If this keeps happening, restart the iPhone.
+无线配对验证失败。请用数据线连接 iPhone 后重试。	Could not verify pairing over Wi-Fi. Connect via USB and retry.
+电脑无法搜索 iPhone。请检查网络设置，或用数据线连接。	Cannot search for iPhone. Check network settings or use USB.
+已发现 iPhone，但连接失败。请检查网络或用数据线。	iPhone found. Connection failed. Check the network or use USB.
+已找到 iPhone，但建立无线连接超时。请保持手机解锁。	Wi-Fi handshake timed out. Keep your iPhone unlocked.
+已连上 iPhone，但加密通道建立失败。请解锁手机或改用数据线。	Secure connection failed. Unlock your iPhone or use USB.
+已连上 iPhone，但无法读取手机服务。请保持手机解锁。	Cannot read iPhone services. Keep your iPhone unlocked.
 已连上 iPhone，但剪贴板服务未能启动。请保持手机解锁，稍后会自动重试。	Reached the iPhone, but its clipboard service did not start. Keep the phone unlocked; CopiaGo retries automatically.
 无法读取电脑上保存的配对信息。请在设置中点「忘记此 iPhone」后重新配对。	Could not read the pairing saved on this PC. Select Forget this iPhone in Settings and pair again.
-与 iPhone 的连接已断开，正在自动重新连接。若长时间未恢复，请解锁手机并确认与电脑在同一 Wi-Fi，或插上数据线。	The connection to the iPhone was lost. Reconnecting automatically. If it does not recover, unlock the phone and make sure it is on the same Wi-Fi as this PC, or connect a cable.
+正在重新连接 iPhone…	Reconnecting to iPhone…
 USB 已检测不到这台 iPhone。请检查数据线是否插紧，稍后会自动重试。	This iPhone is no longer detected over USB. Check that the cable is firmly connected; CopiaGo retries automatically.
 USB 连接超时，稍后会自动重试。请把 iPhone 直接插在电脑机身的 USB 口并保持解锁。	The USB connection timed out; CopiaGo retries automatically. Plug the iPhone directly into a USB port on the PC and keep it unlocked.
 已通过 USB 找到 iPhone，但开发者通道未能打开，稍后会自动重试；反复出现时请重新插拔数据线。	Found the iPhone over USB, but the developer channel did not open. CopiaGo retries automatically; if this keeps happening, reconnect the cable.
 已通过 USB 找到 iPhone，但 USB 会话未能建立，稍后会自动重试；反复出现时请重新插拔数据线。	Found the iPhone over USB, but the USB session could not be started. CopiaGo retries automatically; if this keeps happening, reconnect the cable.
-USB 信任已失效。请解锁 iPhone 后点「继续连接」，并在手机上点「信任」。	USB trust is no longer valid. Unlock the iPhone, select Continue, then tap Trust on the phone.
+USB 信任已失效。请解锁 iPhone 后点「立即重试」，并在手机上点「信任」。	Unlock your iPhone, select Retry now and tap Trust on the phone.
 电脑上复制了{kind}，但设置中未开启「{kind}」同步到 iPhone。如需同步，请在设置的「自动同步到 iPhone」中勾选「{kind}」	{kind} copied on this PC, but syncing {kind} to iPhone is turned off. To sync it, select {kind} under Auto-sync to iPhone in Settings.
 正在发送{kind}到 iPhone…	Sending {kind} to iPhone…
 前面还有内容在发送，暂时无法加入。请稍后再点「发送」	Other items are still being sent. Select Send again in a moment.
@@ -545,7 +544,7 @@ iPhone 剪贴板内容已变化	The iPhone clipboard has changed.
 展开全部 · 共 {count} 字	Show all · {count} characters
 查看	View
 iPhone 已断开 {minutes} 分钟，正在重连	iPhone disconnected for {minutes} min. Reconnecting.
-已断开 {minutes} 分钟 · {reason}	Disconnected for {minutes} min · {reason}
+已断开 {minutes} 分钟 · {reason}	Offline {minutes} min · {reason}
 连接 iPhone 后才能发送文件	Connect your iPhone to send files.
 发送中请保持 iPhone 解锁	Keep your iPhone unlocked while sending.
 在 iPhone 上复制，这里就会出现	Copy on your iPhone and it appears here.
@@ -591,3 +590,9 @@ iPhone 已断开，正在自动重连	iPhone disconnected. Reconnecting.
 无线	Wi-Fi
 无法启动设备连接，请重试	Could not start the connection. Try again.
 用数据线连接新 iPhone 并解锁。添加后沿用当前同步设置，包括已允许的密码管理器内容。	Connect and unlock the new iPhone via USB. Your sync settings will apply, including password manager copies if allowed.
+立即重试	Retry now
+拔掉数据线后，CopiaGo 会尝试通过 Wi-Fi 连接。	CopiaGo will try Wi-Fi when you unplug the cable.
+iPhone 暂未连接	iPhone disconnected
+仍未发现 iPhone。网络可能限制设备发现，请换 Wi-Fi 或用数据线。	iPhone not found. Try another Wi-Fi network or USB.
+已通过 USB 连接。无线连接暂不可用，请保持数据线连接。	Connected via USB. Keep the cable connected while Wi-Fi is unavailable.
+暂未通过 Wi-Fi 连接，请保持数据线连接。	Keep the cable connected until Wi-Fi is available.

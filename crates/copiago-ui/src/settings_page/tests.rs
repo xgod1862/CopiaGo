@@ -555,3 +555,27 @@ fn multi_device_file_settings_open_under_the_selected_phone() -> windows::core::
     }
     Ok(())
 }
+
+#[test]
+fn only_live_wifi_confirms_the_cable_can_be_unplugged() {
+    let mut connection = ConnectionState {
+        phase: ConnectionPhase::Connected { wireless: false },
+        first_connection: true,
+        device: Some(DeviceInfo::default()),
+        ..Default::default()
+    };
+    assert!(connection.pairing_result().1.contains("尝试"));
+    assert!(
+        !connection
+            .default_detail()
+            .render(Language::ZhCn)
+            .contains("拔掉")
+    );
+    connection.detail = Some(message!(USB_WIFI_UNAVAILABLE));
+    assert!(connection.pairing_result().1.contains("保持数据线"));
+    connection.phase = ConnectionPhase::Connected { wireless: true };
+    assert!(connection.pairing_result().1.contains("可以拔掉"));
+    connection.phase = ConnectionPhase::Waiting;
+    assert!(connection.pairing_complete());
+    assert!(!connection.pairing_result().1.contains("拔掉"));
+}

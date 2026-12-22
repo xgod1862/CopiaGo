@@ -43,6 +43,9 @@ impl SettingsLayout {
         if let Some(hint) = state.retry_hint() {
             add(hint.render(language).into_owned(), true);
         } else if (state.diagnosis().is_none() || connection.detail.is_some())
+            && !(guide
+                && connection.pairing_complete()
+                && matches!(phase, ConnectionPhase::Connected { .. }))
             && (guide_detail_visible(state) || !guide && connection.device.is_some())
             && !(phase.busy() && detail == &default)
         {

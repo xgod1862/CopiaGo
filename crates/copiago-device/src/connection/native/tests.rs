@@ -33,10 +33,10 @@ async fn missing_pasteboard_installs_then_checks_one_fresh_tunnel() {
                     .borrow_mut()
                     .pop_front()
                     .expect("at most one reconnect");
-                Ok(TestTunnel {
+                Ok(Some(TestTunnel {
                     has_service,
                     closed: &closed,
-                })
+                }))
             },
             async |_: &mut TestTunnel<'_>| {
                 prepared.set(prepared.get() + 1);
@@ -71,4 +71,17 @@ async fn missing_pasteboard_installs_then_checks_one_fresh_tunnel() {
             assert!(matches!(result, Err(error) if error == Failure::setup(DdiStage::Install)));
         }
     }
+}
+
+#[tokio::test]
+async fn stopping_on_the_attempt_summary_skips_setup_and_fallback() {
+    let opened = open_pasteboard(
+        async || Ok(None),
+        async |_: &mut TestTunnel<'_>| panic!("setup after stop"),
+        true,
+        true,
+        &|_| panic!("event after stop"),
+    )
+    .await;
+    assert!(matches!(opened, Ok(None)));
 }

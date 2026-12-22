@@ -304,7 +304,7 @@ impl Host<'_> {
                 }
                 self.on_phone_clipboard(clip, stale, image_trace);
             }
-            DeviceEvent::FileWriteStarted(_) => {}
+            DeviceEvent::FileWriteStarted(_) | DeviceEvent::WifiAttempt { .. } => {}
             DeviceEvent::FileTargetChanged(epoch) => {
                 peer.target_epoch = epoch;
                 peer.pending_offer.clear();

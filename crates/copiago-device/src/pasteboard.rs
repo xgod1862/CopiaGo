@@ -410,7 +410,7 @@ async fn watch_updates(
     let connected = Message::new(if wireless {
         "已连接（无线）"
     } else {
-        "已连接（USB） · 可以拔掉数据线，之后将通过无线连接"
+        "已通过 USB 连接"
     });
     if emit(DeviceEvent::Status(
         ConnState::Connected { wireless },

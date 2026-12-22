@@ -296,9 +296,10 @@ impl Builder<'_> {
                 if expanded {
                     y = self.form_section(FILE_SECTION, y + 6., confirming)? + 2.;
                     if state.can_activate(SettingsAction::Retry) {
+                        let caption = continue_label(state.connection().phase);
                         y +=
-                            self.row(format!("retry:{}", phone.key), String::new(), y, |draw| {
-                                draw.command_row(SettingsAction::Retry, "继续连接", "", "重试", 0.)
+                            self.row(format!("retry:{}", phone.key), caption.into(), y, |draw| {
+                                draw.command_row(SettingsAction::Retry, caption, "", "重试", 0.)
                             })?;
                     }
                     y += self.row(
@@ -1097,10 +1098,12 @@ impl ChoiceRow {
 }
 
 pub(super) fn continue_label(phase: ConnectionPhase) -> &'static str {
-    if phase == ConnectionPhase::DeveloperMode {
-        "我已开启，继续连接"
-    } else {
-        "继续连接"
+    match phase {
+        ConnectionPhase::DeveloperMode => "我已开启，继续连接",
+        _ => crate::stream::retry_label(matches!(
+            phase,
+            ConnectionPhase::Waiting | ConnectionPhase::Connecting
+        )),
     }
 }
 

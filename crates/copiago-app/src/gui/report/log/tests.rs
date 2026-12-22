@@ -176,3 +176,31 @@ fn report_distinguishes_legacy_sends_from_receipt_and_transport_problems() {
         assert!(!recent.contains(line), "{line}");
     }
 }
+
+#[test]
+fn discovery_failures_remain_distinct_and_tray_activity_is_retained() {
+    let mut lines = [
+        "no_announcement",
+        "resolve_failed",
+        "no_match",
+        "no_announcement",
+    ]
+    .map(|stage| {
+        row(
+            1,
+            &format!("event=wifi_connect error=Some(NoEndpoint) discovery_stage={stage}"),
+        )
+    })
+    .to_vec();
+    lines.extend(
+        ["tray_input", "popup_state", "popup_close", "popup_hidden"]
+            .map(|name| row(2, &format!("event={name}"))),
+    );
+    let report = compose("recent_steps=Tray,Show,Popup,Hide\n".into(), lines);
+    assert_eq!(report.matches("event=wifi_connect").count(), 3);
+    assert!(report.contains("occurrences=2"));
+    assert!(report.contains("recent_steps=Tray,Show,Popup,Hide"));
+    for name in ["tray_input", "popup_state", "popup_close", "popup_hidden"] {
+        assert!(report.contains(&format!("event={name}")));
+    }
+}

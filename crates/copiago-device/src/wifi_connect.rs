@@ -6,6 +6,8 @@ use std::{collections::VecDeque, io, net::SocketAddr, pin::pin, sync::Mutex, tim
 use futures_util::{StreamExt, future::OptionFuture, stream::FuturesUnordered};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+pub(crate) mod diagnostics;
+
 const STAGGER: Duration = Duration::from_millis(250);
 const HANDSHAKE_GRACE: Duration = Duration::from_secs(1);
 const PROGRESS_GRACE: Duration = Duration::from_millis(1500);
@@ -42,6 +44,8 @@ impl<E> Failure<E> {
 pub(crate) struct Stats {
     pub first_match: Option<Instant>,
     pub last_failure: Option<Instant>,
+    /// No socket addresses or error strings in exported diagnostics.
+    pub last_tcp_error: Option<(io::ErrorKind, Option<i32>)>,
     pub advertisements: usize,
     pub candidates: usize,
     pub attempts: usize,
@@ -114,18 +118,20 @@ async fn dial_tcp<S, E>(
     attempt: Attempt,
     deadline: Instant,
     tcp: impl Future<Output = io::Result<S>>,
-) -> (Attempt, Result<S, Failure<E>>) {
+) -> (Attempt, Result<S, (Failure<E>, io::ErrorKind, Option<i32>)>) {
     use io::ErrorKind::{HostUnreachable, NetworkUnreachable, TimedOut};
 
     let limit = deadline.min(attempt.start + ENDPOINT_TIMEOUT);
-    let result = match timeout_at(limit, tcp).await {
-        Ok(Ok(socket)) => Ok(socket),
-        Ok(Err(error)) => match error.kind() {
-            TimedOut | HostUnreachable | NetworkUnreachable => Err(Failure::Unreachable),
-            _ => Err(Failure::Connect),
-        },
-        Err(_) => Err(Failure::Unreachable),
-    };
+    let result = timeout_at(limit, tcp)
+        .await
+        .unwrap_or_else(|_| Err(TimedOut.into()))
+        .map_err(|error| {
+            let failure = match error.kind() {
+                TimedOut | HostUnreachable | NetworkUnreachable => Failure::Unreachable,
+                _ => Failure::Connect,
+            };
+            (failure, error.kind(), error.raw_os_error())
+        });
     (attempt, result)
 }
 
@@ -268,7 +274,8 @@ pub(crate) async fn connect<S, T, E: Copy, F: Future<Output = io::Result<S>>>(
                                     continue 'next_socket;
                                 }
                             }
-                            Err(error) => {
+                            Err((error, kind, code)) => {
+                                stats.last_tcp_error = Some((kind, code));
                                 stats.last_failure = Some(Instant::now());
                                 let tcp = Stage { step: "tcp", since: attempt.start };
                                 failed(attempt, &tcp, error, stats);

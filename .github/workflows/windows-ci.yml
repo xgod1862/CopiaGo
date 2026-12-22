@@ -10,9 +10,8 @@
 name: Windows CI
 
 on:
+  # Stacked PRs can target any feature branch.
   pull_request:
-    # Stacked PRs target the preceding feature branch until it lands on main.
-    branches: [main, 'codex/pr-*']
   push:
     branches: [main]
   workflow_dispatch:

@@ -1,6 +1,10 @@
 //! A modal layer on the existing history popup. All geometry is in DIPs.
+use crate::zoom::Zoom;
 use copiago_core::{history::Source, i18n::Language, tr};
-use windows::{UI::Composition::ContainerVisual, core::Result};
+use windows::{
+    UI::Composition::{CompositionStretch, CompositionSurfaceBrush, ContainerVisual, SpriteVisual},
+    core::{Interface, Result},
+};
 use windows_numerics::Vector2;
 
 use super::widgets::{label, shape};
@@ -44,7 +48,36 @@ pub struct PreviewButton {
     pub button: Button,
 }
 
+struct Picture {
+    frame: Rect,
+    zoom: Zoom,
+    canvas: ContainerVisual,
+    base: SpriteVisual,
+    base_size: [u32; 2],
+    detail: Option<SpriteVisual>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PreviewPixels<'a> {
+    pub original: [u32; 2],
+    pub size: [u32; 2],
+    pub bgra: &'a [u8],
+}
+
+impl Picture {
+    fn update(&mut self) -> Result<()> {
+        if let Some(previous) = self.detail.take() {
+            self.canvas.Children()?.Remove(&previous)?;
+            self.base.SetIsVisible(true)?;
+        }
+        let z = self.zoom;
+        self.base.SetSize(Vector2::new(z.extent(0), z.extent(1)))?;
+        self.base.SetOffset(xy(z.origin[0], z.origin[1]))
+    }
+}
+
 pub struct Preview {
+    picture: Option<Picture>,
     pub root: ContainerVisual,
     pub bounds: PopupBounds,
     pub buttons: Vec<PreviewButton>,
@@ -66,13 +99,10 @@ pub fn pixel_limit(available: Vector2, scale: f32) -> (u32, u32) {
     (pixels(area.X), pixels(area.Y))
 }
 
-fn layout(available: Vector2, width: u32, height: u32) -> (PopupBounds, Rect) {
+fn layout(available: Vector2, width: u32, height: u32, dpi: f32) -> (PopupBounds, Rect) {
     let area = canvas(available);
     let (w, h) = (width as f32, height as f32);
-    // Avoid magnifying tiny originals to the entire desktop.
-    let scale = (area.X / w)
-        .min(area.Y / h)
-        .min((480.0 / w.max(h)).max(1.0));
+    let scale = Zoom::fit_scale([width, height], [area.X, area.Y], dpi);
     let (w, h) = (w * scale, h * scale);
     let bounds = PopupBounds::new(
         (w + 2.0 * PAD).ceil().max(360.0).min(available.X),
@@ -90,10 +120,10 @@ impl Preview {
         available: Vector2,
         language: Language,
         source: Source,
-        image: Option<(u32, u32, &[u8])>,
+        image: Option<PreviewPixels<'_>>,
     ) -> Result<Self> {
         let (bounds, picture) = match image {
-            Some((w, h, _)) => layout(available, w, h),
+            Some(data) => layout(available, data.original[0], data.original[1], scene.scale()),
             None => (
                 PopupBounds::new(420.0_f32.min(available.X), 160.0_f32.min(available.Y), 24.0),
                 Rect::default(),
@@ -132,11 +162,46 @@ impl Preview {
             (Font::Semibold, 15.0),
             scene.theme().ink,
         )?;
-        if let Some((width, height, bgra)) = image {
-            let sprite = scene.thumbnail(width, height, bgra, picture.size())?;
-            sprite.SetOffset(xy(picture.x, picture.y))?;
-            shape(scene, &root, picture, 0.0, scene.theme().card)?;
-            root.Children()?.InsertAtTop(&sprite)?;
+        let picture = if let Some(data) = image {
+            let frame = Rect::new(
+                PAD,
+                HEADER,
+                (bounds.width - 2. * PAD).max(1.),
+                (bounds.height - HEADER - PAD).max(1.),
+            );
+            let canvas = holder(scene, frame)?;
+            canvas.SetClip(&scene.compositor().CreateInsetClip()?)?;
+            shape(
+                scene,
+                &canvas,
+                Rect::new(0., 0., frame.width, frame.height),
+                0.,
+                scene.theme().card,
+            )?;
+            let base = scene.thumbnail(data.size[0], data.size[1], data.bgra, picture.size())?;
+            // The fitted bitmap's short side may be rounded to just a few pixels.
+            // Stretch it to the original aspect ratio without cropping either edge.
+            base.Brush()?
+                .cast::<CompositionSurfaceBrush>()?
+                .SetStretch(CompositionStretch::Fill)?;
+            canvas.Children()?.InsertAtTop(&base)?;
+            root.Children()?.InsertAtTop(&canvas)?;
+            let zoom = Zoom::new(
+                data.original,
+                [frame.width, frame.height],
+                picture.width / data.original[0] as f32,
+                scene.scale(),
+            );
+            let mut picture = Picture {
+                frame,
+                zoom,
+                canvas,
+                base,
+                base_size: data.size,
+                detail: None,
+            };
+            picture.update()?;
+            Some(picture)
         } else {
             label(
                 scene,
@@ -148,7 +213,8 @@ impl Preview {
                 (Font::Regular, 14.0),
                 scene.theme().danger,
             )?;
-        }
+            None
+        };
         let labels: Vec<_> = buttons.iter().map(|b| b.label.as_str()).collect();
         let tooltip = Tooltip::new(
             scene,
@@ -158,12 +224,98 @@ impl Preview {
         )?;
         root.Children()?.InsertAtTop(tooltip.visual())?;
         Ok(Self {
+            picture,
             feedback: super::feedback(scene, &root)?,
             root,
             bounds,
             buttons,
             tooltip,
         })
+    }
+
+    pub fn on_picture(&self, point: Vector2) -> bool {
+        self.picture.as_ref().is_some_and(|p| {
+            let z = p.zoom;
+            p.frame.contains(point)
+                && Rect::new(
+                    p.frame.x + z.origin[0],
+                    p.frame.y + z.origin[1],
+                    z.extent(0),
+                    z.extent(1),
+                )
+                .contains(point)
+        })
+    }
+
+    /// Return true only when the visible region changed.
+    pub fn zoom(&mut self, point: Vector2, wheel: Option<i16>) -> Result<bool> {
+        let Some(p) = self.picture.as_mut().filter(|p| p.frame.contains(point)) else {
+            return Ok(false);
+        };
+        let old = p.zoom;
+        p.zoom
+            .zoom([point.X - p.frame.x, point.Y - p.frame.y], wheel);
+        if p.zoom == old {
+            return Ok(wheel.is_none()
+                && p.detail.is_none()
+                && p.zoom.detail(p.base_size).is_some());
+        }
+        p.update()?;
+        Ok(true)
+    }
+
+    pub fn pan(&mut self, delta: Vector2) -> Result<bool> {
+        let Some(p) = &mut self.picture else {
+            return Ok(false);
+        };
+        let old = p.zoom;
+        p.zoom.pan([delta.X, delta.Y]);
+        if p.zoom == old {
+            return Ok(false);
+        }
+        p.update()?;
+        Ok(true)
+    }
+
+    /// No second decode for small originals already fully resident.
+    pub fn detail_request(&self) -> Option<([u32; 4], u32)> {
+        let p = self.picture.as_ref()?;
+        if p.detail.is_some() {
+            return None;
+        }
+        p.zoom.detail(p.base_size)
+    }
+
+    /// Replace the fitted layer, so transparent pixels never blend twice.
+    pub fn show_detail(
+        &mut self,
+        scene: &PopupScene,
+        [x, y, w, h]: [u32; 4],
+        size: (u32, u32),
+        bgra: &[u8],
+    ) -> Result<()> {
+        let Some(p) = &mut self.picture else {
+            return Ok(());
+        };
+        let z = p.zoom;
+        let sprite = scene.preview_surface(
+            size.0,
+            size.1,
+            bgra,
+            Vector2::new(w as f32 * z.scale, h as f32 * z.scale),
+        )?;
+        sprite
+            .Brush()?
+            .cast::<CompositionSurfaceBrush>()?
+            .SetStretch(CompositionStretch::Fill)?;
+        sprite.SetOffset(xy(
+            z.origin[0] + x as f32 * z.scale,
+            z.origin[1] + y as f32 * z.scale,
+        ))?;
+        p.canvas.Children()?.InsertAtTop(&sprite)?;
+        p.base.SetIsVisible(false)?;
+        p.detail = Some(sprite);
+        Ok(())
     }
 
     pub fn hit(&self, point: Vector2) -> Option<PreviewAction> {
@@ -209,7 +361,11 @@ mod tests {
         let size = Vector2::new(360.0, 360.0);
         let scene = PopupScene::offscreen(PopupBounds::new(size.X, size.Y, 24.0))?;
         let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
-        let image = Some((1, 1, &[255u8; 4][..]));
+        let image = Some(PreviewPixels {
+            original: [1, 1],
+            size: [1, 1],
+            bgra: &[255u8; 4],
+        });
         for (source, picture, expected) in [
             (
                 Source::Pc,
@@ -241,6 +397,35 @@ mod tests {
     }
 
     #[test]
+    fn double_click_loads_a_crop_and_drag_invalidates_it() -> Result<()> {
+        use crate::composition::CompositionThread;
+        let _thread = CompositionThread::new()?;
+        let scene = PopupScene::offscreen(PopupBounds::new(600., 600., 24.))?;
+        let mut preview = Preview::new(
+            &scene,
+            Vector2::new(600., 600.),
+            Language::En,
+            Source::Phone,
+            Some(PreviewPixels {
+                original: [1200, 20000],
+                size: [30, 500],
+                bgra: &vec![127; 30 * 500 * 4],
+            }),
+        )?;
+        let center = Vector2::new(preview.bounds.width / 2., 300.);
+        assert!(!preview.zoom(Vector2::new(55., 15.), Some(120))?);
+        assert!(preview.on_picture(center));
+        assert!(preview.zoom(center, None)?);
+        let (rect, _) = preview.detail_request().unwrap();
+        preview.show_detail(&scene, rect, (1, 1), &[0, 0, 0, 0])?;
+        assert!(preview.pan(Vector2::new(0., -20000.))?);
+        assert!(preview.picture.as_ref().unwrap().detail.is_none());
+        let ([_, y, _, h], _) = preview.detail_request().unwrap();
+        assert_eq!(y + h, 20000);
+        Ok(())
+    }
+
+    #[test]
     fn long_wide_and_small_images_fit_without_cropping() {
         for available in [
             Vector2::new(576., 356.),
@@ -248,7 +433,7 @@ mod tests {
             Vector2::new(850., 1500.),
         ] {
             for (w, h) in [(123, 1550), (1600, 100), (32, 32), (800, 600)] {
-                let (card, image) = layout(available, w, h);
+                let (card, image) = layout(available, w, h, 1.);
                 assert!(card.width <= available.X && card.height <= available.Y);
                 assert!(image.x >= PAD - 0.01 && image.right() <= card.width - PAD + 0.01);
                 assert!(image.y >= HEADER - 0.01 && image.bottom() <= card.height - PAD + 0.01);

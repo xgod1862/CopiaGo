@@ -20,3 +20,6 @@ pub mod settings_page;
 #[cfg(windows)]
 mod shortcut;
 pub mod stream;
+
+#[cfg(any(windows, test))]
+mod zoom;

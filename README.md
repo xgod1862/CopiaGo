@@ -90,6 +90,7 @@ In **Settings → My devices**, expand the iPhone and look for **How files are s
 - PC history stores encrypted file references. CopiaGo reads local files when you click Send. Manual paste replaces the phone clipboard. Folders, network paths and reparse points are unsupported.
 - History for both directions is off by default. Once on, you can view, copy, send and clear it from the Windows tray panel. Files received from iPhone over 32 MB are not copied into history. Their entries point to the files in the `received` folder and disappear once those files are cleaned up.
 - When auto-sync to iPhone is on, it includes copies from password managers by default and sends them to all connected iPhones. Turn off **Include password manager copies** in Settings to stop this. PC clipboard history never records them.
+- Click an image in history to preview it. Scroll to zoom, drag to pan, and double-click to switch between fit and actual pixels. Press Esc to return to the same history position.
 - Image pasting depends on what the source app puts on the clipboard. If an app provides only text or a file name, save the image to Photos first and copy it there. Copying videos from the Photos app is not supported yet.
 - When your iPhone leaves the network, CopiaGo reconnects as soon as it is back, without opening the panel.
 

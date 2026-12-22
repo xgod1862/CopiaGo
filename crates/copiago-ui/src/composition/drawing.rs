@@ -254,8 +254,9 @@ impl Drawing {
         let stride = width.checked_mul(4).unwrap_or_default();
         if width == 0
             || height == 0
-            || width > MAX_THUMBNAIL_SIDE
-            || height > MAX_THUMBNAIL_SIDE
+            || width > 4096
+            || height > 4096
+            || width * height > 6_000_000
             || stride as usize * height as usize != straight_bgra.len()
         {
             return Err(Error::new(

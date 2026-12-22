@@ -13,10 +13,10 @@ use super::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, control_down,
 };
 
-pub(super) struct TextDrag(HWND);
+pub(super) struct MouseCapture(HWND);
 
-impl TextDrag {
-    fn capture(hwnd: HWND) -> Option<Self> {
+impl MouseCapture {
+    pub(super) fn capture(hwnd: HWND) -> Option<Self> {
         // SAFETY: This is the popup HWND owned by the current UI thread.
         unsafe {
             let _ = SetCapture(hwnd);
@@ -25,13 +25,13 @@ impl TextDrag {
         drag.owns_capture().then_some(drag)
     }
 
-    fn owns_capture(&self) -> bool {
+    pub(super) fn owns_capture(&self) -> bool {
         // SAFETY: GetCapture queries only the current thread.
         unsafe { GetCapture() == self.0 }
     }
 }
 
-impl Drop for TextDrag {
+impl Drop for MouseCapture {
     fn drop(&mut self) {
         if self.owns_capture() {
             // SAFETY: Never release a different window's capture.
@@ -86,7 +86,7 @@ impl Popup<'_> {
                     && let Some(Target::History(HistoryTarget::Row(row))) = target
                     && panel.begin_text_selection(row, point, now)?
                 {
-                    self.text_drag = TextDrag::capture(message.hwnd);
+                    self.text_drag = MouseCapture::capture(message.hwnd);
                     if self.text_drag.is_none() {
                         panel.clear_text_selection()?;
                     }

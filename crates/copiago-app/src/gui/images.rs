@@ -150,7 +150,7 @@ impl Images {
 
 impl Host<'_> {
     pub(super) fn poll_images(&mut self, now: Instant) -> bool {
-        self.prepare_preview();
+        self.prepare_preview(now);
         let mut changed = false;
         while self.images.pending() {
             match self.images.poll() {
@@ -184,6 +184,19 @@ mod tests {
             assert!(queue.pending() && start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn closing_preview_skips_pending_decode_before_next_copy() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::ReadWindows, Box::new(|| 1));
+        assert!(queue.poll().unwrap().is_none());
+        queue.push(Operation::Preview, Box::new(|| panic!("obsolete crop")));
+        queue.cancel(Operation::Preview);
+        queue.push(Operation::CopyHistory, Box::new(|| 2));
+        assert_eq!(next(&mut queue), 1);
+        assert_eq!(next(&mut queue), 2);
+        assert!(!queue.pending());
     }
 
     #[test]

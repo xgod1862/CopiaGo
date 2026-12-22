@@ -663,6 +663,21 @@ impl PopupScene {
         bgra: &[u8],
         tile: Vector2,
     ) -> Result<SpriteVisual> {
+        if width > MAX_THUMBNAIL_SIDE || height > MAX_THUMBNAIL_SIDE {
+            return Err(Error::new(E_INVALIDARG, "Invalid thumbnail dimensions"));
+        }
+        self.preview_surface(width, height, bgra, tile)
+    }
+
+    /// The zoomed crop can cover a high-DPI window. The drawing layer
+    /// independently caps surface dimensions and total pixels.
+    pub(crate) fn preview_surface(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        tile: Vector2,
+    ) -> Result<SpriteVisual> {
         self.draw(|drawing| drawing.thumbnail(&self.compositor, width, height, bgra, tile))
     }
 

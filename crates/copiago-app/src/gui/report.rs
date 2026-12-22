@@ -67,6 +67,7 @@ impl Host<'_> {
         let _ = writeln!(text, "version={VERSION} {}", driver::system_summary());
         let _ = writeln!(text, "{}", diagnostic::health::snapshot());
         let _ = writeln!(text, "{}", diagnostic::context::snapshot());
+        let _ = writeln!(text, "{}", self.phone.connection.history);
         let _ = writeln!(
             text,
             "usb: {} image_pending={}",

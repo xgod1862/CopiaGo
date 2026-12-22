@@ -29,7 +29,7 @@ use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_sys::core::PCWSTR;
 
-use super::Advertisement;
+use super::{Advertisement, ScanLog};
 
 const SERVICE: &str = "_remotepairing._tcp.local";
 const MAX_IN_FLIGHT_RESOLVES: usize = 64;
@@ -86,6 +86,7 @@ impl ResolveTracker {
 }
 
 pub(super) struct Scan {
+    log: ScanLog,
     browse_rx: Receiver<(Interface, String)>,
     resolve_tx: UnboundedSender<(usize, Option<Advertisement>)>,
     resolve_rx: UnboundedReceiver<(usize, Option<Advertisement>)>,
@@ -95,30 +96,36 @@ pub(super) struct Scan {
 }
 
 impl Scan {
-    pub(super) fn start() -> io::Result<Self> {
+    pub(super) fn start(log: ScanLog) -> io::Result<Self> {
         let (browse_tx, browse_rx) = mpsc::channel(64);
         let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
         let mut browsers = Vec::new();
         let mut first_error = None;
-        for interface in ipv4_interfaces()? {
+        let interfaces =
+            ipv4_interfaces().inspect_err(|e| log.record(|d| d.browse_error = e.raw_os_error()))?;
+        log.record(|d| d.interfaces = interfaces.len());
+        for interface in interfaces {
             match Query::start(
                 Kind::Browse,
                 interface,
                 SERVICE,
-                CallbackTarget::Browse(browse_tx.clone()),
+                CallbackTarget::Browse(browse_tx.clone(), log.clone()),
             ) {
                 Ok(query) => browsers.push(query),
                 Err(error) => {
+                    log.record(|d| d.browse_error = error.raw_os_error());
                     first_error.get_or_insert(error);
                 }
             }
         }
+        log.record(|d| d.browsers = browsers.len());
         if browsers.is_empty()
             && let Some(error) = first_error
         {
             return Err(error);
         }
         Ok(Self {
+            log,
             browse_rx,
             resolve_tx,
             resolve_rx,
@@ -153,16 +160,21 @@ impl Scan {
                     let (interface, name) = browse?;
                     let key = name.trim_end_matches('.').to_ascii_lowercase();
                     if self.tracker.should_start(interface.ipv4_index, &key, Instant::now()) {
+                        self.log.record(|d| d.resolving += 1);
                         match Query::start(
                             Kind::Resolve,
                             interface,
                             &name,
-                            CallbackTarget::Resolve(self.resolve_tx.clone()),
+                            CallbackTarget::Resolve(self.resolve_tx.clone(), self.log.clone()),
                         ) {
                             Ok(query) => {
                                 self.resolves.insert(query.id, (query, key));
                             }
-                            Err(_) => {
+                            Err(error) => {
+                                self.log.record(|d| {
+                                    d.failed += 1;
+                                    d.resolve_error = error.raw_os_error();
+                                });
                                 self.tracker.abort(interface.ipv4_index, &key);
                             }
                         }
@@ -195,8 +207,8 @@ unsafe impl Send for Query {}
 
 #[derive(Clone)]
 enum CallbackTarget {
-    Browse(Sender<(Interface, String)>),
-    Resolve(UnboundedSender<(usize, Option<Advertisement>)>),
+    Browse(Sender<(Interface, String)>, ScanLog),
+    Resolve(UnboundedSender<(usize, Option<Advertisement>)>, ScanLog),
 }
 
 #[derive(Clone)]
@@ -305,11 +317,15 @@ unsafe extern "system" fn browse_callback(
             callbacks.get(&context.addr()).cloned()
         }
     };
-    if status == ERROR_SUCCESS
-        && let Some(callback) = callback
-        && let CallbackTarget::Browse(sender) = &callback.target
+    if let Some(callback) = callback
+        && let CallbackTarget::Browse(sender, log) = &callback.target
     {
-        let mut next = records;
+        let mut next = if status == ERROR_SUCCESS {
+            records
+        } else {
+            log.record(|d| d.browse_error = Some(status as i32));
+            null()
+        };
         // SAFETY: DNS-SD supplies a linked list valid for the callback.
         while let Some(record) = unsafe { next.as_ref() } {
             next = record.pNext;
@@ -319,7 +335,12 @@ unsafe extern "system" fn browse_callback(
                 if let Some(name) = unsafe { read_wide(record.Data.PTR.pNameHost) }
                     && is_service_instance(&name)
                 {
-                    let _ = sender.try_send((callback.interface, name));
+                    log.record(|d| {
+                        d.announcements += 1;
+                        if sender.try_send((callback.interface, name)).is_err() {
+                            d.dropped += 1;
+                        }
+                    });
                 }
             }
         }
@@ -355,8 +376,18 @@ unsafe extern "system" fn resolve_callback(
         unsafe { DnsServiceFreeInstance(instance) };
     }
     if let Some(callback) = callback
-        && let CallbackTarget::Resolve(sender) = callback.target
+        && let CallbackTarget::Resolve(sender, log) = callback.target
     {
+        log.record(|d| {
+            if status != ERROR_SUCCESS {
+                d.failed += 1;
+                d.resolve_error = Some(status as i32);
+            } else if result.is_none() {
+                d.no_address += 1;
+            } else {
+                d.resolved += 1;
+            }
+        });
         let _ = sender.send((id, result));
     }
 }

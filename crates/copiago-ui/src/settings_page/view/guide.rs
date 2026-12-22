@@ -18,8 +18,8 @@ const STEPS: [(&str, &str); 4] = [
         "请保持电脑联网、iPhone 解锁和数据线连接。",
     ),
     (
-        "拔掉数据线，开始使用",
-        "之后 iPhone 和电脑在同一 Wi-Fi 下会自动连接。",
+        "确认连接方式",
+        "通过 USB 即可同步，确认已无线连接后可拔线。",
     ),
 ];
 /// Shown after CopiaGo asked the phone to reveal the switch, which iOS hides until a
@@ -417,8 +417,9 @@ impl Builder<'_> {
             34.0,
             self.scene.theme().accent,
         )?;
+        let (title, hint) = self.state.connection().pairing_result();
         let title = scene.text(
-            &tr!(language, "现在可以拔掉数据线"),
+            &tr!(language, title),
             TextStyle {
                 font: Font::Bold,
                 size: 16.0,
@@ -428,16 +429,13 @@ impl Builder<'_> {
         )?;
         center(&title, Rect::new(PAD, start + 111.0, INNER, 30.0))?;
         self.target(true).Children()?.InsertAtTop(&title.visual)?;
+        if hint.is_empty() {
+            return Ok(start + 158.0);
+        }
         let hint_width = INNER - 24.0;
-        let hint = self.measure.lines(
-            &tr!(
-                language,
-                "之后 iPhone 和电脑在同一 Wi-Fi 下会自动连接，在手机上复制即可粘贴到电脑。"
-            ),
-            hint_width - 4.0,
-            Font::Regular,
-            12.0,
-        )?;
+        let hint =
+            self.measure
+                .lines(&tr!(language, hint), hint_width - 4.0, Font::Regular, 12.0)?;
         let mut y = start + 158.0;
         for line in hint {
             let surface = scene.text(

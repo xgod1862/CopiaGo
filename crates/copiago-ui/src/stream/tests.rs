@@ -539,3 +539,11 @@ fn mixed_sources_sort_by_observation_before_insert_id() {
     );
     assert_eq!(keys(&rows)[1..], [phone(101), phone(103), pc(102)]);
 }
+
+#[test]
+fn reconnect_action_retries_now_in_both_languages() {
+    assert_eq!(retry_label(false), "继续连接");
+    let label = TipAction::Reconnect.label();
+    assert_eq!(label.render(Language::ZhCn), "立即重试");
+    assert_eq!(label.render(Language::En), "Retry now");
+}

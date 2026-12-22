@@ -358,6 +358,7 @@ enum ContentKey {
     Guide {
         phase: ConnectionPhase,
         complete: bool,
+        result: (&'static str, &'static str),
     },
 }
 
@@ -390,6 +391,7 @@ impl LayoutKey {
             SettingsScreen::PairingGuide => ContentKey::Guide {
                 phase: connection.phase,
                 complete: connection.pairing_complete(),
+                result: connection.pairing_result(),
             },
         };
         Self {

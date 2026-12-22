@@ -22,6 +22,11 @@ pub enum ConnState {
 
 /// Events the device worker sends to the host.
 pub enum DeviceEvent {
+    /// Latest completed Wi-Fi attempt. Only fixed diagnostic fields, never peer data.
+    WifiAttempt {
+        summary: String,
+        error: Option<crate::WifiProbeError>,
+    },
     Status(ConnState, Message),
     DeviceInfo(DeviceInfo),
     /// Revoke any retry belonging to the previously paired phone.

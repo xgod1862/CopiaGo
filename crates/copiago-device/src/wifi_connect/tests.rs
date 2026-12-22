@@ -704,3 +704,33 @@ async fn slow_dial_cannot_take_the_turn_of_a_connected_backup() {
     assert_eq!(winner, V4);
     assert_eq!(started.elapsed(), Duration::from_millis(9200));
 }
+
+#[tokio::test(start_paused = true)]
+async fn tcp_summary_distinguishes_refusal_and_deadline_without_recording_addresses() {
+    for refused in [false, true] {
+        let mut stats = Stats::default();
+        let result = connect(
+            Instant::now() + DISCOVERY,
+            false,
+            once(vec![V4]),
+            |_| async {
+                if refused {
+                    Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionRefused))
+                } else {
+                    pending().await
+                }
+            },
+            async |_, _, _| Ok::<_, ()>(()),
+            &mut stats,
+            |_, _, _, _| {},
+        )
+        .await;
+        let (expected, kind) = if refused {
+            (Failure::Connect, io::ErrorKind::ConnectionRefused)
+        } else {
+            (Failure::Unreachable, io::ErrorKind::TimedOut)
+        };
+        assert_eq!(result.err(), Some(expected));
+        assert_eq!(stats.last_tcp_error, Some((kind, None)));
+    }
+}

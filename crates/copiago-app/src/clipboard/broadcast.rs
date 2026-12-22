@@ -144,6 +144,29 @@ fn multi_device_busy_or_offline_peer_does_not_block_the_remaining_peer() {
 }
 
 #[test]
+fn relay_reuses_the_windows_png_only_for_automatic_pull() {
+    let mut sync = connected();
+    sync.settings.relay = true;
+    sync.settings.pull = true;
+    let bytes = include_bytes!("../../../copiago-win/src/image/fixtures/two-colors.heic");
+    assert!(sync.share_image_write());
+    let (staged, copy) = prepare_phone_image(bytes, true);
+    let mut staged = staged.unwrap();
+    let Some(Clip::Image { bytes: sent, uti }) = copy else {
+        panic!("missing relay")
+    };
+    assert_eq!(uti, "public.png");
+    staged.with_png(|png| assert_eq!(png, sent)).unwrap();
+    sync.settings.pull = false;
+    assert!(!sync.share_image_write());
+    assert!(sync.may_relay(SyncKind::Image));
+    sync.settings.pull = true;
+    sync.settings.relay = false;
+    assert!(!sync.share_image_write());
+    assert!(prepare_phone_image(bytes, false).1.is_none());
+}
+
+#[test]
 fn multi_device_relay_normalizes_a_phone_photo_and_excludes_files() {
     let mut targets = phones();
     let image = Clip::Image {

@@ -20,7 +20,7 @@ use copiago_device::{
     ConnState, DeviceCommand, DeviceEvent, DeviceRunOptions, FileTransferError, HostSignal,
     PasteboardError,
 };
-use copiago_win::clipboard::{Clipboard, PreparedFiles, PreparedImage};
+use copiago_win::clipboard::{Clipboard, PreparedFiles};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use self::files::{Answer, PendingOffer};
@@ -292,11 +292,12 @@ impl Host<'_> {
                 image_trace,
             } => {
                 let sequence = self.clipboard.sequence_number();
+                let shared = matches!(clip, Clip::Image { .. }) && self.sync.share_image_write();
                 let (stale, outgoing) = self.sync.plan_phone_copy(
                     &clip,
                     while_disconnected,
                     observed_at,
-                    !self.peers.is_empty(),
+                    !shared && !self.peers.is_empty(),
                     || self.clipboard.sequence_number(),
                 );
                 peer.pending_offer.clear();
@@ -519,8 +520,15 @@ impl Host<'_> {
                     Clip::Text(text) => self.clipboard.write_text(&text).map(|_| true),
                     Clip::Image { bytes, .. } => {
                         let start = Instant::now();
-                        let staged = PreparedImage::new(&bytes);
+                        let relay =
+                            self.sync.share_image_write() && self.peers.values().any(|p| p.online);
+                        let (staged, copy) = crate::clipboard::prepare_phone_image(&bytes, relay);
                         trace.prepared(start.elapsed());
+                        if let Some(copy) = copy
+                            && !superseded(sequence, self.clipboard.sequence_number())
+                        {
+                            self.broadcast(copy, kind);
+                        }
                         staged.and_then(|image| {
                             let start = Instant::now();
                             let result = self.clipboard.publish_image(image, sequence);

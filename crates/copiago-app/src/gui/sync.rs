@@ -11,7 +11,7 @@ use copiago_core::{
 use copiago_device::{DeviceCommand, FileProgress, FileTransferError, ImageTrace, PasteboardError};
 use copiago_ui::history::{FileHint, HistoryList, HistoryOffer, HistoryRowId, StatusTone};
 use copiago_win::{
-    clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedFiles, PreparedImage},
+    clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedFiles},
     image::{ImageError, decode_preview, decode_scaled, encode_png, png_for_device},
     tray::NotificationKind,
 };
@@ -675,7 +675,10 @@ impl Host<'_> {
         );
         if !stale {
             self.images.phone_changed(self.phone.key);
-            if image && self.clipboard_sync.may_relay(SyncKind::Image) {
+            if image
+                && self.clipboard_sync.may_relay(SyncKind::Image)
+                && !self.clipboard_sync.share_image_write()
+            {
                 self.queue_relay(&clip, observed_at, sequence);
             }
         }
@@ -790,26 +793,39 @@ impl Host<'_> {
             self.images
                 .cancel_matching(|op| matches!(op, Operation::Phone(_)));
         }
+        // Snapshot recipients now, excluding the origin and any later connections.
+        let mut targets = if matches!(target, ImageTarget::Phone { .. })
+            && self.clipboard_sync.share_image_write()
+        {
+            self.online_keys()
+        } else {
+            Vec::new()
+        };
+        targets.retain(|other| *other != key);
+        let relay_image = !targets.is_empty();
         let pending = self.images.begin_copy(sequence);
         self.images.submit(
             op,
             move || {
-                let Clip::Image { bytes, .. } = &clip else {
+                let Clip::Image { bytes, uti } = &clip else {
                     unreachable!()
                 };
                 diagnostic::context::mark(diagnostic::context::Step::Prepare);
                 let preparing = Instant::now();
-                let staged = PreparedImage::new(bytes);
+                let (mut staged, relay) = crate::clipboard::prepare_phone_image(bytes, relay_image);
                 let prepare_time = preparing.elapsed();
-                let thumbnail = if staged.is_ok() || matches!(staged, Err(ClipboardError::Win32(_)))
-                {
-                    prepare_thumbnail(bytes, record)
-                } else {
-                    Ok(Vec::new())
+                let thumbnail = match &mut staged {
+                    Ok(image) if record && uti == "public.heic" && bytes.len() <= history::MAX_ITEM_BYTES => {
+                        image.with_png(|png| {
+                            history_preview(png, history::THUMBNAIL_WIDTH, history::THUMBNAIL_HEIGHT)
+                        }).and_then(|result| result)
+                    }
+                    Ok(_) | Err(ClipboardError::Win32(_)) => prepare_thumbnail(bytes, record),
+                    _ => Ok(Vec::new()),
                 };
-                (clip, staged, thumbnail, prepare_time)
+                (clip, staged, thumbnail, prepare_time, relay)
             },
-            move |host, (clip, staged, thumbnail, prepare_time), now| {
+            move |host, (clip, staged, thumbnail, prepare_time, relay), now| {
                 trace.prepared(prepare_time);
                 if !matches!(target, ImageTarget::Phone { .. }) || diagnostic::verbose() {
                     let elapsed = started.elapsed().as_millis();
@@ -824,6 +840,9 @@ impl Host<'_> {
                 let result = if outdated || !host.images.current_copy(pending, host.clipboard.sequence_number()) {
                     Ok(false)
                 } else {
+                    if let Some(copy) = relay && host.clipboard_sync.may_relay(SyncKind::Image) {
+                        host.broadcast_to(copy, SyncKind::Image, None, Some(key), targets);
+                    }
                     staged.and_then(|image| {
                         let start = Instant::now();
                         diagnostic::context::mark(diagnostic::context::Step::Publish);
@@ -1627,9 +1646,6 @@ fn history_note(result: io::Result<bool>) -> Message {
 fn clipboard_error(error: ClipboardError, saved_to_history: bool) -> Message {
     Message::new(match error {
         ClipboardError::ImageTooLarge => "图片过大，未同步到电脑",
-        _ if error.is_missing_codec() => {
-            "这台电脑缺少 HEIC 照片解码组件，未能写入。请在 Microsoft Store 安装「HEIF 图像扩展」和「HEVC 视频扩展」，或在 iPhone「设置 → 相机 → 格式」选「兼容性最佳」"
-        }
         ClipboardError::ImageCodec(_) | ClipboardError::InvalidImage => {
             "图片格式无法在电脑上解码，未同步。可在 iPhone 上截图后复制截图，或在「照片」中将图片导出为 JPEG 后再复制"
         }

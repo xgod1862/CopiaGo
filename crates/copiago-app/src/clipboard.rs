@@ -6,8 +6,35 @@ use copiago_core::{
     settings::{Settings, SyncKind},
 };
 use copiago_device::{DeviceCommand, DeviceEvent};
-use copiago_win::clipboard::{ClipboardCopy, ClipboardRead};
+use copiago_win::clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage};
 use tokio::sync::mpsc;
+
+/// A phone copy that goes to both Windows and other phones needs only one
+/// decode and one PNG encode. The unlocked PNG stays owned by the Windows
+/// publication, so make the relay copy before handing it to the UI thread.
+pub(super) fn prepare_phone_image(
+    bytes: &[u8],
+    relay: bool,
+) -> (Result<PreparedImage, ClipboardError>, Option<Clip>) {
+    let mut staged = PreparedImage::new(bytes);
+    let copy = if relay {
+        let png = match &mut staged {
+            Ok(image) => image.with_png(<[u8]>::to_vec).ok(),
+            // Preserve phone-to-phone delivery if only Windows staging failed.
+            Err(ClipboardError::Win32(_)) => {
+                copiago_win::image::png_for_device(bytes.to_vec()).ok()
+            }
+            Err(_) => None,
+        };
+        png.map(|bytes| Clip::Image {
+            bytes,
+            uti: "public.png".into(),
+        })
+    } else {
+        None
+    };
+    (staged, copy)
+}
 
 pub(super) struct ClipboardSync {
     settings: Settings,
@@ -210,6 +237,11 @@ impl ClipboardSync {
 
     pub(super) fn is_latest(&self, at: std::time::Instant) -> bool {
         self.latest == Some(at)
+    }
+
+    /// With automatic pull disabled, a relay still runs independently.
+    pub(super) fn share_image_write(&self) -> bool {
+        self.settings.pull && self.may_relay(SyncKind::Image)
     }
 
     pub(super) fn may_relay(&self, kind: SyncKind) -> bool {

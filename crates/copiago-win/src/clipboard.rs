@@ -85,16 +85,7 @@ impl ClipboardError {
     /// Whether decoding failed because an optional Windows codec is absent, as with
     /// HEIC photos when the HEIF/HEVC Store extensions are not installed.
     pub fn is_missing_codec(&self) -> bool {
-        const MF_E_TOPO_CODEC_NOT_FOUND: i32 = 0xc00d5212_u32 as i32;
-        matches!(
-            self,
-            Self::ImageCodec(code) if [
-                windows::Win32::Foundation::WINCODEC_ERR_COMPONENTNOTFOUND.0,
-                windows::Win32::Foundation::WINCODEC_ERR_COMPONENTINITIALIZEFAILURE.0,
-                MF_E_TOPO_CODEC_NOT_FOUND,
-            ]
-            .contains(code)
-        )
+        matches!(self, Self::ImageCodec(code) if image::missing_codec(*code))
     }
 }
 
@@ -166,6 +157,12 @@ pub struct PreparedImage {
 unsafe impl Send for PreparedImage {}
 
 impl PreparedImage {
+    /// Borrow the already normalized PNG on the preparation thread. In particular
+    /// this avoids decoding a large HEIC a second time for its history thumbnail.
+    pub fn with_png<T>(&mut self, read: impl FnOnce(&[u8]) -> T) -> io::Result<T> {
+        self.png.with_bytes(|bytes| read(bytes))
+    }
+
     pub fn new(encoded: &[u8]) -> Result<Self> {
         let (dib, mut png) = prepare_image_write(encoded)?;
         // The encoded PNG already has the same orientation and alpha as the
@@ -503,7 +500,9 @@ fn require_published(published: bool) -> Result<()> {
 }
 
 fn prepare_image_write(encoded: &[u8]) -> Result<(OwnedMemory, OwnedMemory)> {
-    image::with_clipboard_source(encoded, |factory, source, size, original_png| {
+    // WIC can report a missing decoder during frame creation, DIB reading
+    // or PNG encoding. Handle both layers of errors before publishing.
+    let native = image::with_clipboard_source(encoded, |factory, source, size, original_png| {
         let mut dib = OwnedMemory::new(size.dib_bytes())?;
         dib.with_bytes(|data| image::write_dib_v5(source, size, data))??;
         let png = match original_png {
@@ -511,7 +510,31 @@ fn prepare_image_write(encoded: &[u8]) -> Result<(OwnedMemory, OwnedMemory)> {
             None => OwnedMemory::from_bytes(&image::encode_source_png(factory, source, size)?)?,
         };
         Ok((dib, png))
-    })?
+    })
+    .map_err(ClipboardError::from)
+    .and_then(|result| result);
+    finish_image_write(encoded, native)
+}
+
+fn finish_image_write(
+    encoded: &[u8],
+    native: Result<(OwnedMemory, OwnedMemory)>,
+) -> Result<(OwnedMemory, OwnedMemory)> {
+    match native {
+        Err(error) if error.is_missing_codec() && crate::heic::is_heic(encoded) => {
+            prepare_heic(encoded)
+        }
+        other => other,
+    }
+}
+
+fn prepare_heic(encoded: &[u8]) -> Result<(OwnedMemory, OwnedMemory)> {
+    let frame = image::decode_heic(encoded)?;
+    let png = image::encode_png(&frame)?;
+    let mut dib = OwnedMemory::new(frame.dib_bytes())?;
+    dib.with_bytes(|data| frame.write_dib(data))??;
+    drop(frame);
+    Ok((dib, OwnedMemory::from_bytes(&png)?))
 }
 
 impl Drop for Clipboard {

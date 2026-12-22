@@ -761,6 +761,18 @@ impl HistoryPage {
         )))
     }
 
+    /// A copy can reuse a single original only if its recorded identity
+    /// was still valid when the history row was loaded.
+    pub fn single_local_file(
+        &self,
+        row: HistoryRowId,
+    ) -> Option<copiago_core::files::local::LocalFile> {
+        let [item] = self.record(row)?.entry.files.as_slice() else {
+            return None;
+        };
+        item.local.clone()
+    }
+
     pub fn local_file(&self, target: FileTarget) -> Option<&copiago_core::files::local::LocalFile> {
         match target {
             FileTarget::History {

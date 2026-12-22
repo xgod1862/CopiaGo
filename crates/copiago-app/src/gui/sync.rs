@@ -11,14 +11,17 @@ use copiago_core::{
 use copiago_device::{DeviceCommand, FileProgress, FileTransferError, ImageTrace, PasteboardError};
 use copiago_ui::history::{FileHint, HistoryList, HistoryOffer, HistoryRowId, StatusTone};
 use copiago_win::{
-    clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage},
+    clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedFiles, PreparedImage},
     image::{ImageError, decode_preview, decode_scaled, encode_png, png_for_device},
     tray::NotificationKind,
 };
 
 use crate::clipboard::{PhoneClip, PushQueueError, clip_kind, superseded};
 
-use super::{Host, images::Operation};
+use super::{
+    Host,
+    images::{Operation, PendingCopy},
+};
 
 mod broadcast;
 pub(super) use broadcast::Broadcasts;
@@ -66,7 +69,7 @@ struct Offered {
     id: u64,
     offer: FileOffer,
     reason: Message,
-    auto: bool,
+    auto: Option<PendingCopy>,
 }
 
 struct Transfer {
@@ -75,10 +78,9 @@ struct Transfer {
     change: Option<PasteboardChange>,
     replaced: bool,
     progress: Option<TransferProgress>,
-    /// Windows clipboard sequence when the download began. Reads run beside
-    /// downloads, so a newer copy can reach the clipboard first; a changed
-    /// sequence means the finished file must not replace it.
-    sequence: u32,
+    /// Automatic downloads keep the copy order from the original offer,
+    /// including time spent waiting for a previous transfer to finish.
+    copy: PendingCopy,
 }
 
 struct TransferProgress {
@@ -267,6 +269,7 @@ impl Host<'_> {
     }
 
     pub(super) fn on_windows_copy(&mut self, now: Instant) {
+        self.clipboard.clipboard_changed();
         let record = self.phone.settings.settings().pc_history;
         let sequence = self.clipboard.sequence_number();
         if !self.clipboard_sync.should_read_windows(sequence, record) {
@@ -787,7 +790,7 @@ impl Host<'_> {
             self.images
                 .cancel_matching(|op| matches!(op, Operation::Phone(_)));
         }
-        self.images.cancel(Operation::CopyHistory);
+        let pending = self.images.begin_copy(sequence);
         self.images.submit(
             op,
             move || {
@@ -818,7 +821,7 @@ impl Host<'_> {
                 let outdated = matches!(target, ImageTarget::Phone { observed_at } if !host.clipboard_sync.is_latest(observed_at));
                 let thumbnail = (record && host.images.history_revision(Source::Phone) == revision)
                     .then_some(thumbnail);
-                let result = if outdated || superseded(sequence, host.clipboard.sequence_number()) {
+                let result = if outdated || !host.images.current_copy(pending, host.clipboard.sequence_number()) {
                     Ok(false)
                 } else {
                     staged.and_then(|image| {
@@ -1044,26 +1047,90 @@ impl Host<'_> {
                 );
                 return Ok(HistoryCopy::Preparing);
             }
-            StoredClip::PcFiles(paths) => {
-                self.clipboard
-                    .write_files(&paths)
-                    .map_err(io::Error::other)?;
-                self.clipboard_sync
-                    .mark_written(self.clipboard.sequence_number());
-                Ok(())
-            }
-            StoredClip::File { name, bytes } => {
-                let received = files::restore_received(&self.data_dir, &name, &bytes)?;
-                self.publish_file(&received).map_err(io::Error::other)?;
-                received.keep();
-                Ok(())
-            }
-            StoredClip::Received { location } => {
-                let received = files::open_received(&self.data_dir, &location)?;
-                self.publish_file(&received).map_err(io::Error::other)
-            }
+            files => return self.copy_history_files(id, files),
         }?;
         Ok(HistoryCopy::Published)
+    }
+
+    fn copy_history_files(
+        &mut self,
+        id: HistoryRowId,
+        clip: StoredClip,
+    ) -> io::Result<HistoryCopy> {
+        let sequence = self.clipboard.sequence_number();
+        let local = self.history_page.single_local_file(id);
+        let data_dir = self.data_dir.clone();
+        let image = match &clip {
+            StoredClip::PcFiles(paths) => {
+                matches!(paths.as_slice(), [path] if PreparedFiles::is_image_path(path))
+            }
+            StoredClip::File { name, .. } => PreparedFiles::is_image_path(name.as_ref()),
+            StoredClip::Received { location } => PreparedFiles::is_image_path(location.as_ref()),
+            _ => unreachable!(),
+        };
+        let prepare = move || -> io::Result<_> {
+            let received = match clip {
+                StoredClip::PcFiles(paths) => {
+                    let prepared = local
+                        .and_then(|file| PreparedFiles::from_local(file, None))
+                        .unwrap_or_else(|| PreparedFiles::plain(paths));
+                    return Ok((prepared, None));
+                }
+                StoredClip::File { name, bytes } => {
+                    if image
+                        && let Some(file) = local
+                        && let Some(prepared) =
+                            PreparedFiles::from_local(file.clone(), Some(&bytes))
+                        && files::refresh_received(&data_dir, &file).is_ok()
+                    {
+                        return Ok((prepared, None));
+                    }
+                    files::restore_received(&data_dir, &name, &bytes)?
+                }
+                StoredClip::Received { location } => {
+                    let received = files::open_received(&data_dir, &location)?;
+                    let prepared = local
+                        .and_then(|file| PreparedFiles::from_local(file, None))
+                        .unwrap_or_else(|| PreparedFiles::plain(vec![received.path().to_owned()]));
+                    return Ok((prepared, Some(received)));
+                }
+                _ => unreachable!(),
+            };
+            Ok((
+                PreparedFiles::new(vec![received.path().to_owned()]),
+                Some(received),
+            ))
+        };
+        if !image {
+            let (files, received) = prepare()?;
+            self.publish_files(files, sequence)
+                .map_err(io::Error::other)?;
+            if let Some(received) = received {
+                received.keep();
+            }
+            return Ok(HistoryCopy::Published);
+        }
+        self.images
+            .cancel_matching(|op| matches!(op, Operation::Phone(_)));
+        self.images.begin_copy(sequence);
+        self.images.submit(
+            Operation::CopyHistory,
+            prepare,
+            move |host, prepared, now| {
+                let copied = prepared.is_ok_and(|(files, received)| {
+                    if host.publish_files(files, sequence).is_err() {
+                        return false;
+                    }
+                    if let Some(received) = received {
+                        received.keep();
+                    }
+                    true
+                });
+                let hide = host.hide_after_image.take() == Some(id);
+                host.finish_history_copy(id, copied, hide, now);
+            },
+        );
+        Ok(HistoryCopy::Preparing)
     }
 
     fn record_clip(
@@ -1100,16 +1167,17 @@ impl Host<'_> {
         match clip {
             Clip::Text(text) => self.clipboard.write_text(text),
             Clip::Image { .. } => unreachable!("images are prepared on the image worker"),
-            Clip::File(_) | Clip::OutboundFile { .. } => unreachable!("files use publish_file"),
+            Clip::File(_) | Clip::OutboundFile { .. } => unreachable!("files use publish_files"),
         }?;
         self.clipboard_sync
             .mark_written(self.clipboard.sequence_number());
         Ok(())
     }
 
-    fn publish_file(&mut self, received: &ReceivedFile) -> Result<(), ClipboardError> {
-        self.clipboard
-            .write_files(&[received.path().to_path_buf()])?;
+    fn publish_files(&mut self, files: PreparedFiles, sequence: u32) -> Result<(), ClipboardError> {
+        if !self.clipboard.publish_files(files, sequence)? {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
         self.clipboard_sync
             .mark_written(self.clipboard.sequence_number());
         Ok(())
@@ -1120,6 +1188,10 @@ impl Host<'_> {
             return;
         }
         self.clear_waiting_offer();
+        self.consider_offer(offer, None);
+    }
+
+    fn consider_offer(&mut self, offer: FileOffer, mut auto: Option<PendingCopy>) {
         let bytes = offer.size;
         let decision = self.clipboard_sync.decide_offer(bytes);
         let reason = match decision {
@@ -1144,8 +1216,11 @@ impl Host<'_> {
                 return;
             }
             OfferDecision::Receive => {
+                let copy = *auto.get_or_insert_with(|| {
+                    self.images.begin_copy(self.clipboard.sequence_number())
+                });
                 if self.phone.offer.active.is_none() {
-                    self.fetch_file(offer, None);
+                    self.fetch_file(offer, None, copy);
                     return;
                 }
                 message!("同步中…")
@@ -1189,7 +1264,7 @@ impl Host<'_> {
             id: self.phone.offer.allocate_id(),
             offer,
             reason,
-            auto: decision == OfferDecision::Receive,
+            auto: auto.filter(|_| decision == OfferDecision::Receive),
         });
     }
 
@@ -1209,7 +1284,8 @@ impl Host<'_> {
         }
         let waiting = self.phone.offer.waiting.take().unwrap();
         if accept {
-            self.fetch_file(waiting.offer, Some(waiting.id));
+            let copy = self.images.begin_copy(self.clipboard.sequence_number());
+            self.fetch_file(waiting.offer, Some(waiting.id), copy);
         } else {
             self.set_status(
                 message!("已忽略「{name}」", name = short_name(&waiting.offer.name)),
@@ -1223,7 +1299,7 @@ impl Host<'_> {
         self.phone.offer.waiting = None;
     }
 
-    fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>) {
+    fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>, copy: PendingCopy) {
         let id = id.unwrap_or_else(|| self.phone.offer.allocate_id());
         let name = offer.name.clone();
         let short = short_name(&name);
@@ -1262,14 +1338,13 @@ impl Host<'_> {
                 size = human_size(bytes)
             )
         };
-        let sequence = self.clipboard.sequence_number();
         self.phone.offer.active = Some(Transfer {
             id,
             name,
             change,
             replaced: false,
             progress,
-            sequence,
+            copy,
         });
         self.set_status(notice, StatusTone::Muted);
         diagnostic::event(format_args!(
@@ -1288,6 +1363,46 @@ impl Host<'_> {
         id: u64,
         result: Result<ReceivedFile, FileTransferError>,
     ) {
+        let Some(active) = self
+            .phone
+            .offer
+            .active
+            .as_ref()
+            .filter(|active| active.id == id)
+        else {
+            return;
+        };
+        if !active.replaced
+            && self
+                .images
+                .current_copy(active.copy, self.clipboard.sequence_number())
+            && result
+                .as_ref()
+                .is_ok_and(|file| PreparedFiles::is_image_path(file.path()))
+        {
+            // Leave the transfer active while decoding. New offers can still
+            // supersede it before the completion runs on the owning UI thread.
+            let key = self.phone.key;
+            self.images.submit(
+                Operation::File(key, id),
+                move || result.map(|file| (PreparedFiles::new(vec![file.path().to_owned()]), file)),
+                move |host, prepared, _| {
+                    host.with_phone(key, |owner| owner.finish_file_result(id, prepared))
+                },
+            );
+            return;
+        }
+        self.finish_file_result(
+            id,
+            result.map(|file| (PreparedFiles::plain(vec![file.path().to_owned()]), file)),
+        );
+    }
+
+    fn finish_file_result(
+        &mut self,
+        id: u64,
+        result: Result<(PreparedFiles, ReceivedFile), FileTransferError>,
+    ) {
         let Some(active) = self.phone.offer.active.take_if(|active| active.id == id) else {
             return;
         };
@@ -1301,7 +1416,12 @@ impl Host<'_> {
         }
         let name = short_name(&active.name);
         let result = match result {
-            Ok(received) if superseded(active.sequence, self.clipboard.sequence_number()) => {
+            Ok((files, received))
+                if !self
+                    .images
+                    .current_copy(active.copy, self.clipboard.sequence_number()) =>
+            {
+                drop(files);
                 diagnostic::event(format_args!(
                     "event=file_superseded bytes={}",
                     received.bytes()
@@ -1335,9 +1455,9 @@ impl Host<'_> {
                 self.explain(notice);
                 Ok(())
             }
-            Ok(received) => {
+            Ok((files, received)) => {
                 let bytes = received.bytes();
-                if self.publish_file(&received).is_ok() {
+                if self.publish_files(files, active.copy.sequence).is_ok() {
                     let settings = self.phone.settings.settings();
                     let note = if settings.history && settings.pull_types.contains(&SyncKind::File)
                     {
@@ -1441,16 +1561,15 @@ impl Host<'_> {
     }
 
     fn resume_auto_offer(&mut self) {
-        if self
+        if let Some(waiting) = self
             .phone
             .offer
             .waiting
-            .as_ref()
-            .is_some_and(|waiting| waiting.auto)
+            .take_if(|waiting| waiting.auto.is_some())
         {
-            let offer = self.phone.offer.waiting.take().unwrap().offer;
-            // Re-evaluate the live settings before handling a deferred copy.
-            self.on_file_offer(offer);
+            // Re-evaluate live settings without treating the delayed file as
+            // a new copy. Only manual acceptance starts a fresh sequence.
+            self.consider_offer(waiting.offer, waiting.auto);
         }
     }
 }

@@ -22,11 +22,12 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-            GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, PostMessageW,
-            RegisterClassW, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-            WM_DPICHANGED, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETTINGCHANGE,
-            WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+            GetCursorPos, GetMessageTime, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer,
+            PostMessageW, RegisterClassW, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
+            SetTimer, SetWindowLongPtrW, SetWindowPos, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+            WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -90,7 +91,8 @@ impl Tray {
 
     /// Creates the tray after acquiring the primary instance. Keep that guard alive while the
     /// tray is in use. Commands are posted to `receiver`
-    /// as `action_message` (an app-defined message), with a [TrayAction] in `wParam`.
+    /// as `action_message` (an app-defined message), with a [TrayAction] in `wParam`
+    /// and the original mouse message time in `lParam` for icon presses and clicks.
     #[expect(
         clippy::not_unsafe_ptr_arg_deref,
         reason = "GetWindowThreadProcessId takes HWND as an opaque identifier"
@@ -404,8 +406,15 @@ impl State {
     }
 
     fn post_action(&self, action: TrayAction) {
+        let time = match action {
+            // SAFETY: Read the current UI thread's message time before posting to the host.
+            TrayAction::IconPress | TrayAction::TogglePopup => unsafe {
+                GetMessageTime() as LPARAM
+            },
+            _ => 0,
+        };
         diagnostic::event(format_args!("event=tray_action action={action:?}"));
-        post(self.receiver, self.action_message, action as WPARAM);
+        post(self.receiver, self.action_message, action as WPARAM, time);
     }
 
     fn callback(&self, window: HWND, wparam: WPARAM, lparam: LPARAM) {
@@ -427,18 +436,19 @@ impl State {
             return;
         };
         match (format, input) {
+            (_, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) => self.post_action(TrayAction::IconPress),
             (CallbackFormat::Version4, NIN_SELECT | NIN_KEYSELECT)
             | (CallbackFormat::Legacy, WM_LBUTTONUP) => {
-                let kind = if input == NIN_KEYSELECT {
-                    "keyboard"
+                let (kind, action) = if input == NIN_KEYSELECT {
+                    ("keyboard", TrayAction::OpenHistory)
                 } else {
-                    "select"
+                    ("select", TrayAction::TogglePopup)
                 };
                 diagnostic::event(format_args!(
                     "event=tray_input kind={kind} format={format:?}"
                 ));
-                post(window, WM_RELOCATE, 0);
-                self.post_action(TrayAction::OpenHistory);
+                post(window, WM_RELOCATE, 0, 0);
+                self.post_action(action);
             }
             (CallbackFormat::Version4, WM_CONTEXTMENU) | (CallbackFormat::Legacy, WM_RBUTTONUP) => {
                 diagnostic::event(format_args!(
@@ -534,7 +544,7 @@ unsafe extern "system" fn window_proc(
         }
         if message == state.taskbar_created {
             // A broadcast can be sent during a shell call. Restore once that call has returned.
-            post(window, WM_RESTORE, 0);
+            post(window, WM_RESTORE, 0, 0);
             return 0;
         }
         match message {
@@ -544,7 +554,7 @@ unsafe extern "system" fn window_proc(
             WM_TIMER if wparam == PROMOTION_TIMER => state.promote(window),
             WM_DPICHANGED => {
                 // The window is hidden and only its monitor matters. Use the supplied DPI.
-                post(window, WM_ICON_DPI, wparam & 0xffff);
+                post(window, WM_ICON_DPI, wparam & 0xffff, 0);
             }
             WM_ICON_DPI if wparam != 0 => {
                 let dpi = wparam as u32;
@@ -552,7 +562,7 @@ unsafe extern "system" fn window_proc(
                     state.modify_icon(window);
                 }
             }
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => post(window, WM_RELOCATE, 0),
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => post(window, WM_RELOCATE, 0, 0),
             WM_RELOCATE => state.relocate(window),
             WM_CLOSE => state.post_action(TrayAction::Exit),
             // SAFETY: Forward messages outside our tray protocol with their original parameters.
@@ -637,9 +647,9 @@ fn stop_timer(window: HWND, id: usize) {
     unsafe { KillTimer(window, id) };
 }
 
-fn post(window: HWND, message: u32, wparam: WPARAM) {
+fn post(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
     // SAFETY: Only opaque identifiers and value data are passed.
-    if unsafe { PostMessageW(window, message, wparam, 0) } == 0 {
+    if unsafe { PostMessageW(window, message, wparam, lparam) } == 0 {
         // SAFETY: Read this thread's error immediately after the failed post.
         let code = unsafe { GetLastError() };
         diagnostic::event(format_args!(

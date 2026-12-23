@@ -67,6 +67,25 @@ fn shortcut_refresh_uses_raw_contents_and_preserves_last_good_cache() {
 }
 
 #[test]
+fn disabling_during_cache_replacement_keeps_the_committed_qr() {
+    let original = ShortcutConfig::parse(GOOD.to_vec()).unwrap().id();
+    let next = ShortcutConfig::parse(NEWER.to_vec()).unwrap().id();
+    let mut check = ShortcutCheck {
+        check: Check::start(true, || {}, |_| None),
+        id: Arc::new(Mutex::new(original)),
+    };
+    let stop = check.check.pending.as_ref().unwrap().cancel.clone();
+    // The worker accepted a valid configuration but hasn't returned from IO.
+    publish(&check.id, &stop, next).unwrap();
+    check.set_enabled(false);
+    assert_eq!(check.id(), next);
+    // A worker still before the commit point must not change either target.
+    assert!(publish(&check.id, &stop, original).is_none());
+    check.poll();
+    assert_eq!(check.id(), next);
+}
+
+#[test]
 fn disabling_cancels_delayed_worker_before_network_access() {
     let mut check = Check::start(true, || {}, |_| Some(42));
     let stop = check.pending.as_ref().unwrap().cancel.clone();

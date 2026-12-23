@@ -1,6 +1,10 @@
 //! iPhone connections and clipboard synchronization.
 
 #[cfg(any(windows, test))]
+mod auto_sync;
+#[cfg(any(windows, test))]
+pub use auto_sync::{SyncControl, SyncEpoch};
+#[cfg(any(windows, test))]
 mod batch;
 #[cfg(windows)]
 pub use batch::{Batch, BatchFile, ItemResult};

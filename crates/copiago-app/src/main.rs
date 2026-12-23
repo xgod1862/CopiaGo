@@ -14,6 +14,8 @@ mod gui;
 mod headless;
 #[cfg(windows)]
 mod launch;
+#[cfg(any(windows, test))]
+mod pause;
 #[cfg(windows)]
 mod service;
 #[cfg(any(windows, test))]

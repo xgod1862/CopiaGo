@@ -209,6 +209,7 @@ impl Host<'_> {
             }
             HistoryAction::CancelUpload(id) => self.with_task(id, |h| h.cancel_upload(id)),
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
+            HistoryAction::ResumeSync => self.set_pause(crate::pause::Pause::Off, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
             // The footer link leads to the update card at the top of Settings.
             HistoryAction::OpenUpdate => self.navigate(Screen::Settings, now),

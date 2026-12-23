@@ -64,7 +64,7 @@ fn distribute(phones: &mut [Phone], from: Option<usize>, relay: bool, clip: Clip
 }
 
 fn take(phone: &mut Phone) -> Clip {
-    let DeviceCommand::Push(clip, None) = phone.rx.try_recv().unwrap() else {
+    let DeviceCommand::AutoPush(clip, None, _) = phone.rx.try_recv().unwrap() else {
         panic!("expected an automatic push");
     };
     clip

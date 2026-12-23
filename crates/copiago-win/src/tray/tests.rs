@@ -13,6 +13,10 @@ const ACTION_MESSAGE: u32 = WM_APP + 19;
 const LABELS: TrayMenuLabels<'static> = TrayMenuLabels {
     history: "剪贴板历史",
     use_latest: "使用 iPhone 上最新复制的内容",
+    pause_15: "暂停 15 分钟",
+    pause_hour: "暂停 1 小时",
+    pause_manual: "暂停直到手动恢复",
+    resume: "立即恢复",
     settings: "连接与设置",
     exit: "退出",
 };

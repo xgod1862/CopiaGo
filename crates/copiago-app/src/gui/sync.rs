@@ -74,6 +74,7 @@ struct Offered {
 
 struct Transfer {
     id: u64,
+    automatic: bool,
     name: String,
     change: Option<PasteboardChange>,
     replaced: bool,
@@ -199,6 +200,13 @@ impl FileUi {
         Some(progress.status(&active.name))
     }
 
+    /// Drop unconfirmed offers and invalidate automatic results, including a
+    /// file already being decoded. A confirmed transfer retains its owner.
+    pub(super) fn stop_automatic(&mut self) -> Option<u64> {
+        self.waiting = None;
+        self.active.take_if(|t| t.automatic).map(|t| t.id)
+    }
+
     pub fn clear(&mut self) {
         self.waiting = None;
         self.active = None;
@@ -216,6 +224,11 @@ struct PendingPush {
     started: Instant,
 }
 impl PushTracker {
+    pub(super) fn stop_automatic(&mut self) {
+        self.pending
+            .retain(|_, push| push.row.is_some() || push.delivery.is_some());
+    }
+
     pub(super) fn interrupt(&mut self, reason: &'static str) {
         for (id, pending) in self.pending.drain() {
             diagnostic::event(format_args!(
@@ -279,6 +292,7 @@ impl Host<'_> {
         let targets = self.online_keys();
         let observed_at = now;
         if let Some(reader) = self.clipboard.image_reader() {
+            let epoch = self.pause.control.current();
             let revision = self.images.history_revision(Source::Pc);
             self.images.submit(
                 Operation::ReadWindows,
@@ -296,6 +310,11 @@ impl Host<'_> {
                 move |host, (read, thumbnail), now| {
                     if !superseded(sequence, host.clipboard.sequence_number()) {
                         let record = record && host.images.history_revision(Source::Pc) == revision;
+                        let targets = if host.pause.control.current().accepts(epoch) {
+                            targets
+                        } else {
+                            Vec::new()
+                        };
                         host.finish_windows_copy(
                             read,
                             record,
@@ -335,7 +354,7 @@ impl Host<'_> {
                     "event=pc_read_failed {}",
                     error.diagnostic_fields()
                 ));
-                if self.clipboard_sync.auto_push() {
+                if !targets.is_empty() && self.clipboard_sync.auto_push() {
                     self.set_status(clipboard_read_error(&error), StatusTone::Warning);
                 }
                 return;
@@ -347,7 +366,9 @@ impl Host<'_> {
             }
             return;
         }
-        if let Some(kind) = self.clipboard_sync.push_filtered(&read) {
+        if !targets.is_empty()
+            && let Some(kind) = self.clipboard_sync.push_filtered(&read)
+        {
             diagnostic::event(format_args!("event=push_filtered kind={}", kind.as_str()));
             self.explain(message!(
                 "电脑上复制了{kind}，但设置中未开启「{kind}」同步到 iPhone。如需同步，请在设置的「自动同步到 iPhone」中勾选「{kind}」",
@@ -365,7 +386,7 @@ impl Host<'_> {
                 self.redraw(now);
             }
         }
-        if action.push {
+        if action.push && !targets.is_empty() {
             self.broadcast_to(action.clip, action.kind, None, None, targets);
         }
     }
@@ -1319,6 +1340,7 @@ impl Host<'_> {
     }
 
     fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>, copy: PendingCopy) {
+        let automatic = id.is_none();
         let id = id.unwrap_or_else(|| self.phone.offer.allocate_id());
         let name = offer.name.clone();
         let short = short_name(&name);
@@ -1333,11 +1355,16 @@ impl Host<'_> {
             .phone
             .worker
             .commands
-            .try_send(DeviceCommand::FetchOffer(
-                offer,
-                id,
-                self.phone.sender.target_epoch,
-            ))
+            .try_send(if automatic {
+                DeviceCommand::AutoFetchOffer(
+                    offer,
+                    id,
+                    self.phone.sender.target_epoch,
+                    self.pause.control.current(),
+                )
+            } else {
+                DeviceCommand::FetchOffer(offer, id, self.phone.sender.target_epoch)
+            })
             .is_err()
         {
             let notice = message!("iPhone 未连接，无法同步文件");
@@ -1359,6 +1386,7 @@ impl Host<'_> {
         };
         self.phone.offer.active = Some(Transfer {
             id,
+            automatic,
             name,
             change,
             replaced: false,
@@ -1434,6 +1462,10 @@ impl Host<'_> {
             return;
         }
         let name = short_name(&active.name);
+        let settings = self.phone.settings.settings();
+        let record = !self.pause.control.current().paused()
+            && settings.history
+            && settings.pull_types.contains(&SyncKind::File);
         let result = match result {
             Ok((files, received))
                 if !self
@@ -1445,9 +1477,7 @@ impl Host<'_> {
                     "event=file_superseded bytes={}",
                     received.bytes()
                 ));
-                let settings = self.phone.settings.settings();
-                let notice = if settings.history
-                    && settings.pull_types.contains(&SyncKind::File)
+                let notice = if record
                     && matches!(
                         self.history
                             .for_phone(self.phone.key)
@@ -1477,9 +1507,7 @@ impl Host<'_> {
             Ok((files, received)) => {
                 let bytes = received.bytes();
                 if self.publish_files(files, active.copy.sequence).is_ok() {
-                    let settings = self.phone.settings.settings();
-                    let note = if settings.history && settings.pull_types.contains(&SyncKind::File)
-                    {
+                    let note = if record {
                         history_note(
                             self.history
                                 .for_phone(self.phone.key)
@@ -1504,9 +1532,7 @@ impl Host<'_> {
                     diagnostic::event(format_args!("event=file_complete bytes={bytes} id={id}"));
                     Ok(())
                 } else {
-                    let settings = self.phone.settings.settings();
-                    if settings.history
-                        && settings.pull_types.contains(&SyncKind::File)
+                    if record
                         && matches!(
                             self.history
                                 .for_phone(self.phone.key)

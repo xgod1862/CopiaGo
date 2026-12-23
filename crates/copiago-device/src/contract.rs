@@ -28,6 +28,8 @@ pub enum DeviceEvent {
         error: Option<crate::WifiProbeError>,
     },
     Status(ConnState, Message),
+    /// FIFO barrier: subsequent clipboard observations use this fresh baseline.
+    SyncBoundary(crate::SyncEpoch),
     DeviceInfo(DeviceInfo),
     /// Revoke any retry belonging to the previously paired phone.
     FileTargetChanged(u64),
@@ -76,6 +78,22 @@ pub enum DeviceEvent {
     Error(Message),
 }
 
+impl DeviceEvent {
+    /// Clipboard observations are fenced by SyncBoundary; connection events and
+    /// user-initiated transfers must continue through a pause.
+    pub fn is_observation(&self) -> bool {
+        matches!(
+            self,
+            Self::Clip { .. }
+                | Self::FileOffer(_)
+                | Self::ClipboardCleared
+                | Self::Unsupported { .. }
+                | Self::ReadFailed { .. }
+                | Self::RemoteClipboard
+        )
+    }
+}
+
 /// File payload bytes written so far and the validated payload length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileProgress {
@@ -87,9 +105,13 @@ pub struct FileProgress {
 pub enum DeviceCommand {
     /// The optional host-supplied id is echoed on success, rejection and disconnect.
     Push(Clip, Option<u64>),
+    /// Like Push, but revoked by any subsequent pause, including a short one.
+    AutoPush(Clip, Option<u64>, crate::SyncEpoch),
     /// The host-supplied id is echoed by progress and the terminal result.
     /// Offer, request ID and target generation when the offer was received.
     FetchOffer(FileOffer, u64, u64),
+    /// An automatic download, unlike a user-confirmed FetchOffer.
+    AutoFetchOffer(FileOffer, u64, u64, crate::SyncEpoch),
     Upload(Upload, u64),
     /// Pair one USB iPhone when no record exists, or retry a paused connection.
     RequestPair,
@@ -97,6 +119,24 @@ pub enum DeviceCommand {
     Forget,
     Retry,
     Shutdown,
+}
+
+impl DeviceCommand {
+    pub(crate) fn into_push(self) -> (Clip, Option<u64>, Option<crate::SyncEpoch>) {
+        match self {
+            Self::Push(clip, id) => (clip, id, None),
+            Self::AutoPush(clip, id, epoch) => (clip, id, Some(epoch)),
+            _ => unreachable!("not a push"),
+        }
+    }
+
+    pub(crate) fn into_offer(self) -> (FileOffer, u64, u64, Option<crate::SyncEpoch>) {
+        match self {
+            Self::FetchOffer(offer, id, target) => (offer, id, target, None),
+            Self::AutoFetchOffer(offer, id, target, epoch) => (offer, id, target, Some(epoch)),
+            _ => unreachable!("not a file request"),
+        }
+    }
 }
 
 /// Only prevalidated handles cross the device queue, never local paths.

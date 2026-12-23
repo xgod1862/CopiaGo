@@ -90,6 +90,7 @@ pub enum HistoryAction {
         accept: bool,
     },
     Retry,
+    ResumeSync,
     CancelUpload(u64),
     OpenSettings,
     OpenUpdate,
@@ -261,6 +262,8 @@ pub enum StatusTone {
 
 #[derive(Clone, PartialEq)]
 pub struct HistoryStatus {
+    /// Desktop-wide pause; independent of the connection pill and transfer cards.
+    pub pause: Option<Message>,
     pub connection: Status,
     pub device_name: String,
     pub detail: Option<Message>,
@@ -280,6 +283,7 @@ impl Default for HistoryStatus {
             upload_detail: None,
             awaiting_receipt: false,
             can_retry: false,
+            pause: None,
         }
     }
 }
@@ -575,6 +579,12 @@ impl HistoryPage {
 
     /// The blocking strip under the header, if any.
     pub fn banner(&self, now: Instant) -> Option<Banner> {
+        if let Some(text) = &self.status.pause {
+            return Some(Banner {
+                text: text.clone(),
+                tone: Tone::Info,
+            });
+        }
         if let Some(since) = self.initial_wait {
             return (now.saturating_duration_since(since).as_secs()
                 >= stream::BANNER_GRACE_SECONDS)
@@ -607,6 +617,9 @@ impl HistoryPage {
 
     /// When the banner first appears or its minute count changes.
     pub fn banner_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.status.pause.is_some() {
+            return None;
+        }
         if let Some(since) = self.initial_wait {
             let due = since + Duration::from_secs(stream::BANNER_GRACE_SECONDS);
             return (now < due).then_some(due);
@@ -1423,6 +1436,7 @@ impl HistoryPage {
                     card.action().is_some()
                 }),
             HistoryAction::Retry => self.status.can_retry,
+            HistoryAction::ResumeSync => self.status.pause.is_some(),
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
             HistoryAction::Clear(_) => false,

@@ -189,7 +189,13 @@ impl<T: Send + 'static> Queue<T> {
     }
 
     fn push(&mut self, op: Operation, work: Work<T>) {
-        self.cancel(op);
+        if op == Operation::PausedHistory {
+            // A running read may already own the bytes. Only an unstarted
+            // read must be replaced, as it can no longer capture that copy.
+            self.waiting.retain(|(queued, _)| *queued != op);
+        } else {
+            self.cancel(op);
+        }
         self.waiting.push_back((op, work));
     }
 
@@ -312,6 +318,18 @@ mod tests {
             assert!(queue.pending() && start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn next_paused_image_only_supersedes_unstarted_history_reads() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::PausedHistory, Box::new(|| 1));
+        assert_eq!(queue.poll().unwrap(), None);
+        queue.push(Operation::PausedHistory, Box::new(|| panic!("stale read")));
+        queue.push(Operation::PausedHistory, Box::new(|| 3));
+        assert_eq!(next(&mut queue), 1);
+        assert_eq!(next(&mut queue), 3);
+        assert!(!queue.pending());
     }
 
     #[test]

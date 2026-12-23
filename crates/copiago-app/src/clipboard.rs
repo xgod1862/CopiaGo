@@ -521,8 +521,7 @@ mod tests {
 
     #[test]
     fn late_windows_notification_is_recorded_once_under_the_paused_epoch() {
-        // Ordinary and delayed CF_UNICODETEXT, with and without a paired phone.
-        for (connected, rendered) in [(false, 11), (true, 11), (false, 12), (true, 12)] {
+        for connected in [false, true] {
             let control = copiago_device::SyncControl::default();
             let mut sync = ClipboardSync::new(
                 Settings {
@@ -539,15 +538,18 @@ mod tests {
             sync.set_epoch(paused, 10);
             // On resume, observe the sequence before installing the baseline.
             assert!(sync.should_read_windows(11, true));
+            let reading = sync.begin_windows_read();
             let action = sync
                 .classify_windows(copy(ClipboardRead::Text("late".into()), false), true)
                 .unwrap();
             assert!(action.record && !action.push);
             control.set_paused(false);
-            sync.set_epoch(control.current(), rendered);
+            sync.set_epoch(control.current(), 11);
             assert!(!control.current().accepts(paused));
-            assert!(!sync.should_read_windows(rendered, true));
-            assert!(sync.should_read_windows(rendered + 1, true));
+            assert!(!sync.should_read_windows(11, true));
+            assert!(sync.windows_read.is_some() && reading.matches(11));
+            assert!(sync.should_read_windows(12, true));
+            assert!(sync.windows_read.is_none());
             let next = sync
                 .classify_windows(copy(ClipboardRead::Text("next".into()), false), true)
                 .unwrap();

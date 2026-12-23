@@ -211,6 +211,7 @@ fn native_clipboard_round_trip() {
     })
     .expect("read written text and privacy markers from native clipboard");
 
+    delayed_text_baseline(&clipboard, &external);
     let image_started = clipboard.sequence_number();
     replace(
         external.0,
@@ -504,6 +505,69 @@ fn native_clipboard_round_trip() {
     eprintln!(
         "Native clipboard text, PNG, DIBV5, DIB, files, markers, limits and notifications verified. PNG write: {write_png:?}."
     );
+}
+
+/// Exercise delayed CF_UNICODETEXT under the same lock as the resume read.
+/// Keep this inside the single opt-in test that owns the system clipboard.
+fn delayed_text_baseline(clipboard: &Clipboard, external: &TestWindow) {
+    use windows_sys::Win32::UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::WM_RENDERFORMAT,
+    };
+    unsafe extern "system" fn render(
+        hwnd: HWND,
+        msg: u32,
+        w: usize,
+        l: isize,
+        _: usize,
+        _: usize,
+    ) -> isize {
+        if msg == WM_RENDERFORMAT && w == CF_UNICODETEXT as usize {
+            if let Ok(bytes) = encode_text(TEXT)
+                && let Ok(data) = OwnedMemory::from_bytes(&bytes)
+                // SAFETY: The requester holds the clipboard open. A successful
+                // SetClipboardData transfers this movable allocation to Windows.
+                && !unsafe { SetClipboardData(CF_UNICODETEXT.into(), data.handle()) }.is_null()
+            {
+                data.transfer();
+            }
+            return 0;
+        }
+        // SAFETY: Forward unchanged arguments through the same subclass chain.
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+
+    assert_ne!(
+        // SAFETY: The external test window belongs to this thread. No borrowed context.
+        unsafe { SetWindowSubclass(external.0, Some(render), 1, 0) },
+        0
+    );
+    OpenClipboardGuard::run(external.0, |open| {
+        open.empty()?;
+        // SAFETY: The owner supplies the text later in WM_RENDERFORMAT.
+        unsafe { SetClipboardData(CF_UNICODETEXT.into(), null_mut()) };
+        Ok(())
+    })
+    .unwrap();
+    let reading = ReadSequence::new(clipboard.sequence_number());
+    assert!(matches!(
+        clipboard.read_if_current(&reading).map(|copy| copy.content),
+        Ok(ClipboardRead::Text(text)) if text == TEXT
+    ));
+    assert!(reading.matches(clipboard.sequence_number()));
+    assert_ne!(
+        // SAFETY: Remove the callback from the same live window on its owner thread.
+        unsafe { RemoveWindowSubclass(external.0, Some(render), 1) },
+        0
+    );
+    replace(
+        external.0,
+        [(
+            CF_UNICODETEXT.into(),
+            OwnedMemory::from_bytes(&encode_text("next").unwrap()).unwrap(),
+        )],
+    );
+    assert!(!reading.matches(clipboard.sequence_number()));
 }
 
 fn replace(owner: HWND, formats: impl IntoIterator<Item = (u32, OwnedMemory)>) {

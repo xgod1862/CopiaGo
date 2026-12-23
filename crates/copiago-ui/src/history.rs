@@ -388,6 +388,8 @@ pub struct HistoryPage {
     language: Language,
     phone: List,
     pc: List,
+    /// The first-run PC view is not a permanent filter for a newly paired phone.
+    local_only: bool,
     filter: Filter,
     content: Option<ContentFilter>,
     /// The keyboard row. Pointer hover never moves it.
@@ -425,6 +427,7 @@ impl HistoryPage {
             names_revision: 0,
             phone: List::default(),
             pc: List::default(),
+            local_only: false,
             filter: Filter::All,
             content: None,
             selected: None,
@@ -465,9 +468,28 @@ impl HistoryPage {
         self.language = language;
     }
 
+    /// Open the PC tab without enabling recording. A stale phone or content
+    /// filter must not hide the opt-in or existing entries on explicit entry.
+    pub fn open_pc_history(&mut self) {
+        self.local_only = true;
+        self.dismiss_overlay();
+        self.device = None;
+        self.set_filters(Filter::Pc, None);
+    }
+
+    pub fn local_only(&self) -> bool {
+        self.local_only
+    }
+
     /// Unattributed legacy rows and forgotten phones remain browsable, but
     /// never become eligible recipients or entries in the paired device list.
     pub fn set_phones(&mut self, mut phones: Vec<crate::settings_page::PhoneView>) {
+        if self.local_only && !phones.is_empty() {
+            self.local_only = false;
+            if self.filter == Filter::Pc {
+                self.set_filters(Filter::All, self.content);
+            }
+        }
         let mut old: Vec<i64> = self
             .phone
             .records

@@ -448,6 +448,7 @@ fn mark_text(theme: &Theme, mark: SendMark) -> (&'static str, Color) {
         SendMark::Sent => ("已发送到 iPhone", theme.accent),
         SendMark::Saved => ("已保存到 iPhone", theme.accent),
         SendMark::PartiallySaved => ("部分已保存，请核对后重试", theme.disconnected.text),
+        SendMark::CheckBatch => ("请逐项核对发送结果", theme.disconnected.text),
         SendMark::SaveFailed => ("已发送，iPhone 保存失败", theme.danger),
         SendMark::SaveUnconfirmed => ("已发送，保存未确认", theme.disconnected.text),
         SendMark::DeliveryUnconfirmed => ("发送结果未确认", theme.disconnected.text),

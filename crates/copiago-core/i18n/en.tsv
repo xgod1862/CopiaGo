@@ -106,6 +106,7 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 无法保存主题设置	Could not save the theme preference.
 无法保存语言设置	Could not save the language preference.
 iPhone 未连接，无法发送	Connect your iPhone before sending items.
+无法向原 iPhone 发送，请检查连接后重新发起	Can't send to the original iPhone. Check its connection and start a new send.
 无法读取这条历史	Could not read this history item.
 发送到 iPhone 失败	Could not send to iPhone.
 已发送{kind}到 iPhone	Sent {kind} to iPhone.
@@ -494,6 +495,7 @@ iPhone 保存失败。请检查「我的 iPhone → 下载 → CopiaGo」和快�
 发送结果未确认，请先在 iPhone 上核对，重发可能产生副本	Delivery unconfirmed. Check your iPhone before resending to avoid duplicates.
 已保存到 iPhone	Saved on iPhone
 部分已保存，请核对后重试	Some saved. Check before retrying.
+请逐项核对发送结果	Check the result for each file.
 快捷指令不支持此文件名，请重命名后重新选择	Unsupported shortcut filename. Rename the file and select it again.
 文件名不受支持	Unsupported filename
 文件未发送	File not sent

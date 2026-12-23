@@ -73,7 +73,8 @@ impl Host<'_> {
                     self.set_status(message!("无法读取历史"), StatusTone::Warning);
                 }
             },
-            HistoryAction::ChooseFiles => self.choose_files(),
+            HistoryAction::ChooseFiles => self.choose_files(None),
+            HistoryAction::ReselectFiles(task, _) => self.choose_files(Some(task)),
             HistoryAction::ConfirmRecipients => self.confirm_recipients(),
             HistoryAction::RetryItem(id, i) => self.with_task(id, |h| h.retry_batch_item(id, i)),
             HistoryAction::RetryFile(id) => self.with_task(id, |h| h.retry_file(id)),

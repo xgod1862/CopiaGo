@@ -1,6 +1,10 @@
 //! Offline HEIC fallback. Work in displayed coordinates for both the fitted
 //! image and its zoomed region, including container rotation and mirroring.
-use heifer::{Image, Options, PreviewOptions, Region};
+mod hdr;
+
+use hdr::Hdr;
+use heifer::{HeifFile, Image, ImageInfo, Options, PreviewOptions, Region};
+use heifer_hevc_dec::{nal::NalUnit, params::ParameterSets};
 
 /// Maximum encoded image size in bytes.
 pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -43,6 +47,9 @@ pub(crate) fn is_heic(encoded: &[u8]) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum Request {
     Full,
+    /// History may use an embedded thumbnail or show a placeholder.
+    Thumbnail(u32, u32),
+    /// The viewer must always use the primary image.
     Fit(u32, u32),
     Crop([u32; 4], [u32; 2]),
 }
@@ -62,7 +69,82 @@ const OPTIONS: Options = Options::new()
     .with_max_threads(1);
 
 pub(crate) const MAX_FULL_DECODE_PIXELS: u64 = 6_000_000;
-const REGION_OPTIONS: Options = OPTIONS.with_max_pixels(MAX_FULL_DECODE_PIXELS);
+// Keep history work separate from foreground paste/view requests. Bound
+// both the decoded tile (or frame) and the 16-bit intermediate. This cap
+// does not account for the application's own memory or codec scratch.
+pub(crate) const THUMBNAIL_PIXELS: u64 = 1024 * 1024;
+const THUMBNAIL_OPTIONS: Options = OPTIONS
+    .with_max_pixels(THUMBNAIL_PIXELS)
+    .with_max_memory_bytes(24 * THUMBNAIL_PIXELS);
+
+#[derive(Clone, Copy)]
+struct Grid {
+    tile_pixels: u64,
+    hdr: Option<Hdr>,
+}
+
+impl Grid {
+    fn options(self) -> Options {
+        OPTIONS.with_max_pixels(MAX_FULL_DECODE_PIXELS.max(self.tile_pixels))
+    }
+}
+
+/// A region can be smaller than one HEVC picture. Allow the decoder to
+/// reconstruct that picture (including SPS padding) without raising the
+/// output limit or relaxing the separate history budget.
+fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failure> {
+    let id = file.primary_id;
+    if info.item_type.0 != *b"grid" {
+        return Ok(None);
+    }
+    let grid = file.grid(id).map_err(|_| Failure::Invalid)?;
+    check_size(grid.output_width, grid.output_height)?;
+    if info.has_alpha {
+        return Ok(None);
+    }
+    let &tile = file
+        .referenced_items(id, b"dimg")
+        .first()
+        .ok_or(Failure::Invalid)?;
+    let (Some((w, h)), Some(config)) = (
+        file.image_size(tile).map_err(|_| Failure::Invalid)?,
+        file.hevc_config(tile).map_err(|_| Failure::Invalid)?,
+    ) else {
+        return Ok(None);
+    };
+    check_size(w, h)?;
+    let mut pixels = u64::from(w) * u64::from(h);
+    let mut sets = ParameterSets::default();
+    for unit in &config.nal_units {
+        let nal = NalUnit::parse(unit).map_err(|_| Failure::Invalid)?;
+        sets.add(&nal).map_err(|_| Failure::Invalid)?;
+    }
+    let mut vui = None;
+    for sps in sets.sps.iter().flatten() {
+        let (w, h) = (
+            sps.pic_width_in_luma_samples,
+            sps.pic_height_in_luma_samples,
+        );
+        check_size(w, h)?;
+        pixels = pixels.max(u64::from(w) * u64::from(h));
+        if let Some(v) = &sps.vui
+            && v.colour_primaries != 2
+            && v.transfer_characteristics != 2
+        {
+            vui.get_or_insert((
+                u16::from(v.colour_primaries),
+                u16::from(v.transfer_characteristics),
+            ));
+        }
+    }
+    let Ok(hdr) = Hdr::for_grid(file, tile, vui) else {
+        return Ok(None);
+    };
+    Ok(Some(Grid {
+        tile_pixels: pixels,
+        hdr,
+    }))
+}
 
 fn check_size(width: u32, height: u32) -> Result<(), Failure> {
     if width == 0 || height == 0 {
@@ -81,36 +163,67 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
     if !is_heic(bytes) {
         return Err(Failure::Invalid);
     }
-    let info = heifer::read_info(bytes).map_err(|_| Failure::Invalid)?;
-    if !info.has_primary_image {
-        return Err(Failure::Invalid);
-    }
+    let file = HeifFile::parse(bytes).map_err(|_| Failure::Invalid)?;
+    let info = heifer::item_info(&file, file.primary_id).map_err(|_| Failure::Invalid)?;
     let original = [info.width, info.height];
     check_size(info.width, info.height)?;
-    // Heifer can decode a grid tile at a time only without an auxiliary
-    // alpha plane. Single coded frames and alpha grids require a whole frame.
-    let tiled = info.item_type.0 == *b"grid" && !info.has_alpha;
+    // A clean aperture or a small embedded thumbnail cannot override the
+    // original image limit.
+    if let Some((w, h)) = file
+        .image_size(file.primary_id)
+        .map_err(|_| Failure::Invalid)?
+    {
+        check_size(w, h)?;
+    }
+    let grid = grid_plan(&file, info)?;
+    drop(file);
+    let pixels = u64::from(info.width) * u64::from(info.height);
     let image = match request {
         // Convert wide, opaque photo grids in strips so the 16-bit
         // intermediate never has to coexist with an entire 48 MP RGBA8 copy.
         Request::Full
-            if tiled
-                && info.bit_depth > 8
-                && u64::from(info.width) * u64::from(info.height) > MAX_FULL_DECODE_PIXELS =>
+            if grid.is_some_and(|g| {
+                g.hdr.is_some() || (info.bit_depth > 8 && pixels > MAX_FULL_DECODE_PIXELS)
+            }) =>
         {
-            region(bytes, [0, 0, info.width, info.height], original, tiled)?
+            region(bytes, [0, 0, info.width, info.height], original, grid)?
         }
         Request::Full => {
             heifer::decode_srgb_rgba8(bytes, &OPTIONS).map_err(|_| Failure::Invalid)?
         }
-        Request::Fit(w, h) => {
+        Request::Thumbnail(w, h) | Request::Fit(w, h) => {
             if w == 0 || h == 0 {
                 return Err(Failure::Invalid);
             }
-            let preview = PreviewOptions::new(w, h)
-                .with_decode_options(if tiled { REGION_OPTIONS } else { OPTIONS })
-                .with_max_canvas_pixels(MAX_IMAGE_PIXELS);
-            heifer::decode_preview_rgba8(bytes, &preview).map_err(|_| Failure::Invalid)?
+            let thumbnail = matches!(request, Request::Thumbnail(..));
+            let options = if thumbnail {
+                THUMBNAIL_OPTIONS
+            } else {
+                grid.map_or(OPTIONS, Grid::options)
+            };
+            let [tw, th] = fit_size(original, w, h);
+            if u64::from(tw) * u64::from(th) > MAX_FULL_DECODE_PIXELS {
+                return Err(Failure::TooLarge);
+            }
+            if thumbnail && grid.map_or(pixels, |g| g.tile_pixels) > THUMBNAIL_PIXELS {
+                embedded(bytes, w, h)?
+            } else if info.has_alpha {
+                let frame =
+                    heifer::decode_srgb_rgba8(bytes, &options).map_err(|_| Failure::Invalid)?;
+                fit_frame(frame, w, h)
+            } else {
+                let hdr = grid.and_then(|g| g.hdr);
+                let preview = PreviewOptions::new(w, h)
+                    .with_decode_options(options)
+                    .with_to_srgb(hdr.is_none())
+                    .with_max_canvas_pixels(MAX_IMAGE_PIXELS);
+                let image =
+                    heifer::decode_preview_rgba8(bytes, &preview).map_err(|_| Failure::Invalid)?;
+                match hdr {
+                    Some(hdr) => hdr.convert(image),
+                    None => image,
+                }
+            }
         }
         Request::Crop(rect @ [x, y, w, h], target @ [tw, th]) => {
             check_size(w, h)?;
@@ -125,19 +238,53 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
             if u64::from(tw) * u64::from(th) > MAX_FULL_DECODE_PIXELS {
                 return Err(Failure::TooLarge);
             }
-            region(bytes, rect, target, tiled)?
+            region(bytes, rect, target, grid)?
         }
     };
     check_size(image.width, image.height)?;
     let valid = match request {
         Request::Full => [image.width, image.height] == original,
-        Request::Fit(w, h) => image.width <= w && image.height <= h,
+        Request::Thumbnail(w, h) | Request::Fit(w, h) => image.width <= w && image.height <= h,
         Request::Crop(_, target) => [image.width, image.height] == target,
     };
     if !valid {
         return Err(Failure::Invalid);
     }
     Ok((image, original))
+}
+
+/// No bounded decode is possible without an embedded thumbnail. TooLarge
+/// keeps the history payload usable with the generic image icon.
+fn embedded(bytes: &[u8], w: u32, h: u32) -> Result<Image<u8>, Failure> {
+    let frame = heifer::decode_thumbnail_srgb_rgba8(bytes, &THUMBNAIL_OPTIONS)
+        .ok()
+        .flatten()
+        .ok_or(Failure::TooLarge)?;
+    Ok(fit_frame(frame, w, h))
+}
+
+fn fit_size([w, h]: [u32; 2], max_width: u32, max_height: u32) -> [u32; 2] {
+    let scale =
+        (f64::from(max_width.min(w)) / f64::from(w)).min(f64::from(max_height) / f64::from(h));
+    [w, h].map(|n| (f64::from(n) * scale).round().max(1.) as u32)
+}
+
+/// Scale straight RGBA only after weighting colours by their opacity.
+fn fit_frame(frame: Image<u8>, max_width: u32, max_height: u32) -> Image<u8> {
+    let (w, h) = (frame.width, frame.height);
+    let [tw, th] = fit_size([w, h], max_width, max_height);
+    if [w, h] == [tw, th] {
+        return frame;
+    }
+    let mut data = Vec::with_capacity((tw * th * 4) as usize);
+    let stride = w as usize * 4;
+    let mut start = 0;
+    for row in 1..=th {
+        let end = (u64::from(row) * u64::from(h) / u64::from(th)) as usize * stride;
+        shrink_row(&frame.data[start..end], stride, 0, w, tw, &mut data);
+        start = end;
+    }
+    Image::new(tw, th, 8, frame.has_alpha, data)
 }
 
 /// For opaque grids, hold only the output and one strip. For other images,
@@ -147,12 +294,12 @@ fn region(
     bytes: &[u8],
     [x, y, w, h]: [u32; 4],
     [tw, th]: [u32; 2],
-    tiled: bool,
+    grid: Option<Grid>,
 ) -> Result<Image<u8>, Failure> {
     let unscaled = [tw, th] == [w, h];
     let mut output = Image::new(tw, th, 8, false, Vec::new());
     let source_y = |row: u32| (u64::from(row) * u64::from(h) / u64::from(th)) as u32;
-    let rows = if !tiled || u64::from(w) * u64::from(h) <= MAX_FULL_DECODE_PIXELS {
+    let rows = if grid.is_none() || u64::from(w) * u64::from(h) <= MAX_FULL_DECODE_PIXELS {
         th
     } else {
         // Split on output boundaries, with about 18 MiB of HDR scratch.
@@ -162,10 +309,14 @@ fn region(
         let end = (start + rows).min(th);
         let top = source_y(start);
         let height = source_y(end) - top;
-        let (strip, left, first_row) = if tiled {
+        let (strip, left, first_row) = if let Some(grid) = grid {
             let rect = Region::new(x, y + top, w, height);
-            let strip = heifer::decode_region_srgb_rgba8(bytes, rect, &REGION_OPTIONS)
-                .map_err(|_| Failure::Invalid)?;
+            let strip = match grid.hdr {
+                Some(hdr) => heifer::decode_region_with_options(bytes, rect, &grid.options())
+                    .map(|strip| hdr.convert(strip)),
+                None => heifer::decode_region_srgb_rgba8(bytes, rect, &grid.options()),
+            }
+            .map_err(|_| Failure::Invalid)?;
             if strip.width != w || strip.height != height {
                 return Err(Failure::Invalid);
             }
@@ -243,7 +394,145 @@ fn shrink_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heifer_isobmff::{
+        boxes::{ColorInfo, HevcConfig},
+        writer::{HeifWriter, ImageSpec},
+    };
+
     const SAMPLE: &[u8] = include_bytes!("image/fixtures/two-colors.heic");
+
+    // 10-bit x265, two flat bands (limited-range Y = 940 and 715), HLG in the SPS.
+    fn gray_tile(writer: &mut HeifWriter, alpha: bool) -> u32 {
+        let stream = include_bytes!("image/fixtures/hlg-gray.hevc");
+        let mut units: Vec<_> = heifer_hevc_dec::split_annex_b(stream)
+            .map(<[u8]>::to_vec)
+            .collect();
+        let slices = units.split_off(3);
+        let config = HevcConfig::new(4, 30, 1, 10, units);
+        let mut spec = ImageSpec::new(64, 64, config, &slices);
+        spec.hidden = !alpha;
+        let id = writer.add_image(&spec);
+        if alpha {
+            writer.add_alpha(id, &spec);
+        }
+        id
+    }
+
+    #[test]
+    fn hdr_zoom_keeps_the_same_gray_when_the_highlight_leaves_the_view() {
+        for transfer in [18, 16] {
+            let mut writer = HeifWriter::new();
+            let tile = gray_tile(&mut writer, false);
+            // HLG via the tile's VUI, PQ via the primary item's nclx.
+            let color = (transfer == 16).then_some(ColorInfo::Nclx {
+                primaries: 9,
+                transfer,
+                matrix: 9,
+                full_range: false,
+            });
+            writer.add_grid(1, 1, 64, 64, &[tile], color.as_ref(), None);
+            let bytes = writer.finish();
+            let (full, _) = decode(&bytes, Request::Full).unwrap();
+            let (fit, _) = decode(&bytes, Request::Fit(32, 32)).unwrap();
+            let (dim, _) = decode(&bytes, Request::Crop([0, 32, 64, 32], [64, 32])).unwrap();
+            let gray = full.data[48 * 64 * 4];
+            // A white band reaches the nominal peak, so Heifer's whole-frame
+            // conversion serves as a reference for both transfer curves.
+            let reference = heifer::decode_srgb_rgba8(&bytes, &OPTIONS).unwrap();
+            assert!(gray < 255 && reference.data[48 * 64 * 4].abs_diff(gray) <= 1);
+            assert!(fit.data[24 * 32 * 4].abs_diff(gray) <= 1);
+            assert_eq!(dim.data[16 * 64 * 4], gray);
+        }
+    }
+
+    #[test]
+    fn explicit_hdr_peak_is_preserved_instead_of_using_the_nominal_peak() {
+        let mut writer = HeifWriter::new();
+        let tile = gray_tile(&mut writer, false);
+        let grid = writer.add_grid(1, 1, 64, 64, &[tile], None, None);
+        writer.add_content_light_level(grid, &heifer::ContentLightLevel::new(300, 100));
+        let bytes = writer.finish();
+        let reference = heifer::decode_srgb_rgba8(&bytes, &OPTIONS).unwrap();
+        let (dim, _) = decode(&bytes, Request::Crop([0, 32, 64, 32], [64, 32])).unwrap();
+        assert_eq!(dim.data[16 * 64 * 4], reference.data[48 * 64 * 4]);
+    }
+
+    #[test]
+    fn alpha_fit_matches_premultiplied_crop() {
+        let mut writer = HeifWriter::new();
+        gray_tile(&mut writer, true);
+        let bytes = writer.finish();
+        let (fit, _) = decode(&bytes, Request::Fit(1, 1)).unwrap();
+        let (crop, _) = decode(&bytes, Request::Crop([0, 0, 64, 64], [1, 1])).unwrap();
+        assert!(crop.has_alpha && crop.data[3] < 255);
+        assert_eq!(fit, crop);
+        assert_eq!(decode(&bytes, Request::Thumbnail(1, 1)).unwrap().0, crop);
+    }
+
+    fn large_tile(writer: &mut HeifWriter) -> u32 {
+        let bytes = include_bytes!("image/fixtures/single-12mp.heic");
+        let file = heifer::HeifFile::parse(bytes).unwrap();
+        let id = file.primary_id;
+        let config = file.hevc_config(id).unwrap().unwrap().clone();
+        let data = file.item_data(id).unwrap();
+        assert_eq!(config.nal_length_size, 4);
+        let slices = [data[4..].to_vec()];
+        assert_eq!(data[..4], (slices[0].len() as u32).to_be_bytes());
+        writer.add_image(&ImageSpec::new(4032, 3024, config, &slices))
+    }
+
+    #[test]
+    fn history_uses_a_bounded_embedded_thumbnail_or_keeps_the_generic_icon() {
+        let request = Request::Thumbnail(96, 96);
+        for bytes in [
+            include_bytes!("image/fixtures/single-12mp.heic").as_slice(),
+            include_bytes!("image/fixtures/alpha-grid.heic").as_slice(),
+        ] {
+            assert_eq!(decode(bytes, request), Err(Failure::TooLarge));
+        }
+        let mut writer = HeifWriter::new();
+        let primary = large_tile(&mut writer);
+        let thumb = gray_tile(&mut writer, false);
+        writer.add_reference(*b"thmb", thumb, &[primary]);
+        let bytes = writer.finish();
+        let (image, original) = decode(&bytes, request).unwrap();
+        assert_eq!(original, [4032, 3024]);
+        assert_eq!((image.width, image.height), (64, 64));
+
+        let mut writer = HeifWriter::new();
+        let tile = large_tile(&mut writer);
+        let grid = writer.add_grid(1, 1, 10000, 5001, &[tile], None, None);
+        let thumb = gray_tile(&mut writer, false);
+        writer.add_reference(*b"thmb", thumb, &[grid]);
+        assert_eq!(decode(&writer.finish(), request), Err(Failure::TooLarge));
+    }
+
+    #[test]
+    #[ignore = "decodes a single 12 MP HEVC tile, run in release mode"]
+    fn grid_with_a_large_tile_still_fits_and_zooms() {
+        let bytes = include_bytes!("image/fixtures/single-12mp.heic");
+        let mut writer = HeifWriter::new();
+        let tile = large_tile(&mut writer);
+        writer.add_grid(1, 1, 4032, 3024, &[tile], None, None);
+        let grid = writer.finish();
+        assert_eq!(
+            decode(&grid, Request::Fit(4032, 3024)),
+            Err(Failure::TooLarge)
+        );
+        assert_eq!(
+            decode(&grid, Request::Thumbnail(96, 96)),
+            Err(Failure::TooLarge)
+        );
+        for request in [
+            Request::Fit(1280, 960),
+            Request::Crop([32, 48, 8, 8], [8, 8]),
+        ] {
+            assert_eq!(
+                decode(&grid, request).unwrap(),
+                decode(bytes, request).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn primary_preview_and_zoom_agree_on_color_and_dimensions() {
@@ -313,6 +602,16 @@ mod tests {
         assert_eq!(check_size(10000, 5000), Ok(()));
         assert_eq!(check_size(10000, 5001), Err(Failure::TooLarge));
     }
+    #[test]
+    #[ignore = "streams 48 MP into a small history thumbnail, run in release mode"]
+    fn large_grid_history_thumbnail() {
+        let bytes = include_bytes!("image/fixtures/hlg-grid-48mp.heic");
+        let (image, original) = decode(bytes, Request::Thumbnail(96, 96)).unwrap();
+        assert_eq!(original, [8064, 6048]);
+        assert_eq!((image.width, image.height), (96, 72));
+        assert!(image.data[0] > image.data[1]);
+    }
+
     #[test]
     #[ignore = "decodes a full 48 MP Main 10 HLG grid, run in release mode"]
     fn large_hdr_grid_full_resolution() {

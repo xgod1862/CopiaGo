@@ -260,10 +260,36 @@ pub enum StatusTone {
     Warning,
 }
 
+/// Desktop-wide sync state, independent of the connection pill and transfers.
+#[derive(Clone, PartialEq)]
+pub enum SyncBanner {
+    Paused(Message),
+    Resuming,
+}
+
+impl SyncBanner {
+    /// Only online phones participate. A disconnect must not leave a permanent
+    /// wait, and one phone's acknowledgement cannot stand in for another's.
+    pub fn for_phones(
+        pause: Option<Message>,
+        mut online_ready: impl Iterator<Item = bool>,
+    ) -> Option<Self> {
+        pause
+            .map(Self::Paused)
+            .or_else(|| online_ready.any(|ready| !ready).then_some(Self::Resuming))
+    }
+
+    pub fn message(&self) -> Message {
+        match self {
+            Self::Paused(text) => text.clone(),
+            Self::Resuming => message!("自动同步恢复中，请等提示消失后再复制"),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct HistoryStatus {
-    /// Desktop-wide pause; independent of the connection pill and transfer cards.
-    pub pause: Option<Message>,
+    pub sync_banner: Option<SyncBanner>,
     pub connection: Status,
     pub device_name: String,
     pub detail: Option<Message>,
@@ -283,7 +309,7 @@ impl Default for HistoryStatus {
             upload_detail: None,
             awaiting_receipt: false,
             can_retry: false,
-            pause: None,
+            sync_banner: None,
         }
     }
 }
@@ -296,6 +322,8 @@ pub struct HistoryOffer {
     pub metadata: String,
     pub reason: Message,
     pub busy: bool,
+    /// Copy a completed local download instead of requesting another transfer.
+    pub downloaded: bool,
     /// A missing percentage on an active transfer means its total is unknown.
     pub percent: Option<u8>,
 }
@@ -579,9 +607,9 @@ impl HistoryPage {
 
     /// The blocking strip under the header, if any.
     pub fn banner(&self, now: Instant) -> Option<Banner> {
-        if let Some(text) = &self.status.pause {
+        if let Some(sync) = &self.status.sync_banner {
             return Some(Banner {
-                text: text.clone(),
+                text: sync.message(),
                 tone: Tone::Info,
             });
         }
@@ -617,7 +645,7 @@ impl HistoryPage {
 
     /// When the banner first appears or its minute count changes.
     pub fn banner_deadline(&self, now: Instant) -> Option<Instant> {
-        if self.status.pause.is_some() {
+        if self.status.sync_banner.is_some() {
             return None;
         }
         if let Some(since) = self.initial_wait {
@@ -1436,7 +1464,9 @@ impl HistoryPage {
                     card.action().is_some()
                 }),
             HistoryAction::Retry => self.status.can_retry,
-            HistoryAction::ResumeSync => self.status.pause.is_some(),
+            HistoryAction::ResumeSync => {
+                matches!(self.status.sync_banner, Some(SyncBanner::Paused(_)))
+            }
             HistoryAction::OpenSettings => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
             HistoryAction::Clear(_) => false,

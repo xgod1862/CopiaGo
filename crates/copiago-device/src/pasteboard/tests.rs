@@ -786,6 +786,144 @@ async fn pause_cancels_slow_read_and_rebases_before_draining_deferred_notificati
 }
 
 #[tokio::test(start_paused = true)]
+async fn late_file_verification_cannot_rewind_the_resume_baseline() {
+    let mut state = PasteboardState::default();
+    let sync = state.sync.clone();
+    sync.set_paused(true);
+    let write = copiago_core::clip::FileWrite::default();
+    let clip = Clip::OutboundFile {
+        write: write.clone(),
+        delivery: FileDelivery::Shortcut,
+        bytes: vec![1, 2],
+    };
+    let accepted = snapshot(2, &["public.zip-archive"], []).change;
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "initial"))
+        .push_back(Request::Set {
+            item: SetItem::File {
+                write,
+                delivery: FileDelivery::Shortcut,
+                bytes: vec![1, 2],
+                id: 11,
+                digest: clip.fingerprint(),
+            },
+            accepted: accepted.clone(),
+            delay: Duration::from_millis(200),
+            result: Err(PasteboardError::ShortcutUnconfirmed),
+        })
+        .answer(PullPolicy::AllPromised, text_at(3, "private"))
+        // A pending notification must not even resolve the private item.
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], []))
+        .answer(PullPolicy::AllPromised, snapshot(4, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(4, "next"));
+    let started = Instant::now();
+    let mut times = VecDeque::from([50, 300]);
+    let mut ready = false;
+    let mut finished = false;
+    watch(
+        &mut backend,
+        async || {
+            let Some(ms) = times.pop_front() else {
+                return pending().await;
+            };
+            sleep_until(started + Duration::from_millis(ms)).await;
+            if ms == 50 {
+                sync.set_paused(false);
+            }
+            Ok(NOTIFICATIONS[0].into())
+        },
+        false,
+        || Language::ZhCn,
+        &mut state,
+        timed_commands(started, vec![(10, DeviceCommand::Push(clip, Some(11)))]),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) | DeviceEvent::FileWriteStarted(11) => (),
+                DeviceEvent::SyncBoundary(epoch) => ready = sync.current().accepts(epoch),
+                DeviceEvent::PushResult(Some(11), Err(PasteboardError::ShortcutUnconfirmed)) => {
+                    assert!(ready);
+                    finished = true;
+                }
+                event => {
+                    assert!(finished);
+                    assert_clip(Some(event), Clip::Text("next".into()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(state.wrote_change(accepted.as_ref()));
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_image_crossing_resume_suppresses_echo_before_and_after_set_reply() {
+    let mut state = PasteboardState::default();
+    let sync = state.sync.clone();
+    sync.set_paused(true);
+    let clip = Clip::Image {
+        bytes: push_png(),
+        uti: PNG.into(),
+    };
+    let image = || snapshot(3, &[PNG], [(PNG, inline(&push_png()))]);
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "initial"))
+        .expect_set(
+            SetItem::Png(push_png()),
+            Duration::from_millis(200),
+            Ok(image().change),
+        )
+        .answer(PullPolicy::AllPromised, text_at(2, "private"))
+        .answer(PullPolicy::AllPromised, snapshot(2, &[TEXT], []))
+        .answer(PullPolicy::AllPromised, snapshot(3, &[PNG], []))
+        .answer(PullPolicy::PromiseSecondary, image())
+        .answer(PullPolicy::AllPromised, snapshot(4, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(4, "next"));
+    let started = Instant::now();
+    let mut times = VecDeque::from([50, 100, 300]);
+    let mut finished = false;
+    watch(
+        &mut backend,
+        async || {
+            let Some(ms) = times.pop_front() else {
+                return pending().await;
+            };
+            sleep_until(started + Duration::from_millis(ms)).await;
+            if ms == 50 {
+                sync.set_paused(false);
+            }
+            Ok(NOTIFICATIONS[0].into())
+        },
+        false,
+        || Language::ZhCn,
+        &mut state,
+        timed_commands(started, vec![(10, DeviceCommand::Push(clip, Some(11)))]),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) | DeviceEvent::SyncBoundary(_) => (),
+                DeviceEvent::PushResult(Some(11), Ok(())) => finished = true,
+                event => {
+                    assert!(
+                        finished,
+                        "in-flight image bounced back before SET completed"
+                    );
+                    assert_clip(Some(event), Clip::Text("next".into()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(state.wrote_change(image().change.as_ref()));
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
 async fn pause_while_offline_ignores_old_commands_and_reconnect_snapshot_but_allows_manual_io() {
     let mut state = PasteboardState {
         last_change: text_at(1, "before").change,
@@ -1259,7 +1397,7 @@ fn accepted_file_write_rearms_remote_clipboard_notice() {
     let mut state = PasteboardState::default();
     assert!(state.note_remote(true));
     assert!(!state.note_remote(true));
-    state.finish_push(snapshot(2, &[PNG], []).change, true);
+    state.finish_push(snapshot(2, &[PNG], []).change, true, state.baseline);
     assert!(state.note_remote(true));
     assert!(!state.note_remote(true));
 }
@@ -1595,9 +1733,9 @@ async fn multi_device_recent_writes_stay_on_their_phone_and_allow_later_recopies
     let value = Clip::Text("same".into());
     let first = snapshot(3, &[TEXT], []).change.unwrap();
     a.begin_push(value.clone(), None).unwrap();
-    a.finish_push(Some(first.clone()), false);
+    a.finish_push(Some(first.clone()), false, a.baseline);
     a.begin_push(value.clone(), None).unwrap();
-    a.finish_push(snapshot(4, &[TEXT], []).change, false);
+    a.finish_push(snapshot(4, &[TEXT], []).change, false, a.baseline);
     assert!(a.wrote_change(Some(&first)));
     assert!(!b.wrote_change(Some(&first)));
     assert!(a.is_echo(&value));
@@ -1606,7 +1744,7 @@ async fn multi_device_recent_writes_stay_on_their_phone_and_allow_later_recopies
     assert!(a.wrote_change(Some(&first)));
     assert!(!a.wrote_change(snapshot(5, &[TEXT], []).change.as_ref()));
     a.begin_push(value.clone(), None).unwrap();
-    a.finish_push(None, false);
+    a.finish_push(None, false, a.baseline);
     tokio::time::advance(POLL_INTERVAL + Duration::from_secs(1)).await;
     assert!(a.is_echo(&value));
 }

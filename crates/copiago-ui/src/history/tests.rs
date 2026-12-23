@@ -457,7 +457,7 @@ fn paused_banner_is_immediate_and_stale_resume_clicks_are_ignored() {
     let target = HistoryTarget::Action(HistoryAction::ResumeSync);
     let text = message!("自动同步已暂停，直到手动恢复");
     page.set_status(HistoryStatus {
-        pause: Some(text.clone()),
+        sync_banner: SyncBanner::for_phones(Some(text.clone()), [false].into_iter()),
         connection: Status::Reconnecting,
         can_retry: true,
         ..Default::default()
@@ -467,6 +467,31 @@ fn paused_banner_is_immediate_and_stale_resume_clicks_are_ignored() {
     assert_eq!(page.activate(target, now), Some(HistoryAction::ResumeSync));
     page.set_status(HistoryStatus::default());
     assert_eq!(page.activate(target, now), None);
+}
+
+#[test]
+fn resuming_waits_for_every_online_baseline_without_offering_resume_again() {
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let status = |online: &[bool]| HistoryStatus {
+        sync_banner: SyncBanner::for_phones(None, online.iter().copied()),
+        connection: Status::Connected,
+        ..Default::default()
+    };
+    page.set_status(status(&[true, false]));
+    assert_eq!(
+        page.banner(now).unwrap().text,
+        SyncBanner::Resuming.message()
+    );
+    assert_eq!(
+        page.activate(HistoryTarget::Action(HistoryAction::ResumeSync), now),
+        None
+    );
+    for online in [&[true, true][..], &[true], &[]] {
+        // The second phone acknowledged, disconnected, or all phones left.
+        page.set_status(status(online));
+        assert!(page.banner(now).is_none());
+    }
 }
 
 #[test]
@@ -662,6 +687,7 @@ fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
         metadata: String::new(),
         reason: Message::new(""),
         busy: false,
+        downloaded: false,
         percent: None,
     }));
     page.activate(HistoryTarget::Content(ContentFilter::Text), now);

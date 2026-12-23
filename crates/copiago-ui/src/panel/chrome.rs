@@ -22,7 +22,7 @@ use crate::{
     animation::{Animator, Tween},
     components::{Button, ButtonStyle, Interaction, Rect, Status, xy},
     composition::{Font, PopupScene, RoundedRectangle, TextMeasurer, TextStyle},
-    history::{ContentFilter, HistoryAction, HistoryPage, HistoryTarget},
+    history::{ContentFilter, HistoryAction, HistoryPage, HistoryTarget, SyncBanner},
     page_transition::crossfade,
     stream::{Filter, batch::CardAction, composer_hint},
 };
@@ -323,13 +323,13 @@ impl Chrome {
         // Banner.
         let banner = page.banner(now).map(|banner| BannerKey {
             text: banner.text.render(language).into_owned(),
-            action: if status.pause.is_some() {
-                Some((HistoryAction::ResumeSync, "立即恢复"))
-            } else {
-                status.can_retry.then_some((
+            action: match &status.sync_banner {
+                Some(SyncBanner::Paused(_)) => Some((HistoryAction::ResumeSync, "立即恢复")),
+                Some(SyncBanner::Resuming) => None,
+                None => status.can_retry.then_some((
                     HistoryAction::Retry,
                     crate::stream::retry_label(status.connection == Status::Reconnecting),
-                ))
+                )),
             },
         });
         if banner != self.banner_key {

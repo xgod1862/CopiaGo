@@ -220,6 +220,10 @@ fn native_clipboard_round_trip() {
         )],
     );
     assert_ne!(clipboard.sequence_number(), image_started);
+    assert!(matches!(
+        clipboard.write_text_if_current("history", image_started),
+        Err(ClipboardError::Win32(e)) if e.kind() == io::ErrorKind::Interrupted
+    ));
     // A slow phone image must not clobber a newer user copy.
     let staged = thread::spawn(|| PreparedImage::new(PNG))
         .join()

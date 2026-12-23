@@ -131,24 +131,17 @@ impl Host<'_> {
                 self.copy_hide_at = None;
                 self.hide_after_image = None;
                 let hide = hide_after_copy(action, self.popup.preview_row().is_some());
-                let copied = if let HistoryAction::CopySelection { start, end, .. } = action {
-                    self.history_page
-                        .selection_text(id, start, end, || {
-                            match self.history.get(id.id).ok()?? {
-                                copiago_core::history::StoredClip::Text(text) => Some(text),
-                                _ => None,
-                            }
-                        })
-                        .is_some_and(|text| self.write_local_text(text).is_ok())
-                } else {
-                    match self.copy_from_history(id) {
-                        Ok(HistoryCopy::Published) => true,
-                        Ok(HistoryCopy::Preparing) => {
-                            self.hide_after_image = hide.then_some(id);
-                            return;
-                        }
-                        Err(_) => false,
+                let selection = match action {
+                    HistoryAction::CopySelection { start, end, .. } => Some((start, end)),
+                    _ => None,
+                };
+                let copied = match self.copy_from_history(id, selection) {
+                    Ok(HistoryCopy::Published) => true,
+                    Ok(HistoryCopy::Preparing) => {
+                        self.hide_after_image = hide.then_some(id);
+                        return;
                     }
+                    Err(_) => false,
                 };
                 self.finish_history_copy(id, copied, hide, now);
             }

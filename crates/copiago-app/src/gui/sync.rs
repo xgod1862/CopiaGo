@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io, time::Instant};
+use std::{collections::HashMap, io, path::Path, time::Instant};
 
 use copiago_core::{
     clip::{Clip, FileDelivery, FileOffer, FileWrite, PasteboardChange},
@@ -11,7 +11,7 @@ use copiago_core::{
 use copiago_device::{DeviceCommand, FileProgress, FileTransferError, ImageTrace, PasteboardError};
 use copiago_ui::history::{FileHint, HistoryList, HistoryOffer, HistoryRowId, StatusTone};
 use copiago_win::{
-    clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedFiles},
+    clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedFiles, PreparedImage},
     image::{ImageError, decode_preview, decode_scaled, encode_png, png_for_device},
     tray::NotificationKind,
 };
@@ -35,6 +35,28 @@ enum ImageTarget {
 pub(super) enum HistoryCopy {
     Published,
     Preparing,
+}
+
+enum HistoryFiles {
+    Files(PreparedFiles, Option<ReceivedFile>),
+    Image(PreparedImage),
+}
+
+impl HistoryFiles {
+    /// A small received file has a full snapshot. If restoring its original
+    /// name fails, a decodable image can still supply pixels without a path.
+    fn restore(data_dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        match files::restore_received(data_dir, name, bytes) {
+            Ok(received) => Ok(Self::Files(
+                PreparedFiles::new(vec![received.path().to_owned()]),
+                Some(received),
+            )),
+            Err(error) if PreparedFiles::is_image_path(name.as_ref()) => PreparedImage::new(bytes)
+                .map(Self::Image)
+                .map_err(|_| error),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn image_for_phone(bytes: Vec<u8>) -> Result<Clip, Message> {
@@ -69,7 +91,21 @@ struct Offered {
     id: u64,
     offer: FileOffer,
     reason: Message,
-    auto: Option<PendingCopy>,
+    auto: Option<FileCopy>,
+}
+
+#[derive(Clone, Copy)]
+struct FileCopy {
+    pending: PendingCopy,
+    history: Option<(u64, u64)>,
+}
+
+impl FileCopy {
+    /// Clearing history while a file waits, downloads or decodes must not
+    /// resurrect the old entry or block publishing to the clipboard.
+    fn record(&self, current: Option<(u64, u64)>) -> bool {
+        current.is_some() && self.history == current
+    }
 }
 
 struct Transfer {
@@ -80,7 +116,7 @@ struct Transfer {
     progress: Option<TransferProgress>,
     /// Automatic downloads keep the copy order from the original offer,
     /// including time spent waiting for a previous transfer to finish.
-    copy: PendingCopy,
+    copy: FileCopy,
 }
 
 struct TransferProgress {
@@ -732,10 +768,11 @@ impl Host<'_> {
             }
             PhoneClip::Write(clip @ Clip::Image { .. }, _) => {
                 trace.queued();
-                self.queue_image(clip, sequence, ImageTarget::Phone { observed_at }, trace);
+                let pending = self.images.begin_copy(sequence);
+                self.queue_image(clip, pending, ImageTarget::Phone { observed_at }, trace);
             }
             PhoneClip::Write(clip, _) => {
-                let result = self.write_clip(&clip);
+                let result = self.write_clip(&clip, sequence);
                 self.finish_pull(&clip, observed_at, result, Some(Ok(Vec::new())), trace);
             }
         }
@@ -775,7 +812,7 @@ impl Host<'_> {
     fn queue_image(
         &mut self,
         clip: Clip,
-        sequence: u32,
+        pending: PendingCopy,
         target: ImageTarget,
         mut trace: ImageTrace,
     ) {
@@ -803,7 +840,7 @@ impl Host<'_> {
         };
         targets.retain(|other| *other != key);
         let relay_image = !targets.is_empty();
-        let pending = self.images.begin_copy(sequence);
+        let sequence = pending.sequence;
         self.images.submit(
             op,
             move || {
@@ -987,16 +1024,14 @@ impl Host<'_> {
         let Some(clip) = self.clipboard_sync.take_pending() else {
             return;
         };
+        let pending = self
+            .images
+            .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number());
         if matches!(&clip, Clip::Image { .. }) {
-            self.queue_image(
-                clip,
-                self.clipboard.sequence_number(),
-                ImageTarget::Latest,
-                ImageTrace::default(),
-            );
+            self.queue_image(clip, pending, ImageTarget::Latest, ImageTrace::default());
             return;
         }
-        let result = self.write_clip(&clip);
+        let result = self.write_clip(&clip, pending.sequence);
         self.finish_latest(&clip, result, Some(Ok(Vec::new())));
     }
 
@@ -1049,24 +1084,45 @@ impl Host<'_> {
         }
     }
 
-    pub(super) fn copy_from_history(&mut self, id: HistoryRowId) -> io::Result<HistoryCopy> {
-        self.images.cancel(Operation::CopyHistory);
-        let clip = self.history.get(id.id)?.ok_or(io::ErrorKind::NotFound)?;
+    pub(super) fn copy_from_history(
+        &mut self,
+        id: HistoryRowId,
+        selection: Option<(u32, u32)>,
+    ) -> io::Result<HistoryCopy> {
+        // Both a full row and a selection can require a slow DPAPI read.
+        let pending = self
+            .images
+            .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number());
+        let clip = if let Some((start, end)) = selection {
+            self.history_page
+                .selection_text(id, start, end, || {
+                    match self.history.get(id.id).ok()?? {
+                        StoredClip::Text(text) => Some(text),
+                        _ => None,
+                    }
+                })
+                .map(StoredClip::Text)
+        } else {
+            self.history.get(id.id)?
+        }
+        .ok_or(io::ErrorKind::NotFound)?;
         match clip {
-            StoredClip::Text(text) => self.write_clip(&Clip::Text(text)).map_err(io::Error::other),
+            StoredClip::Text(text) => self
+                .write_clip(&Clip::Text(text), pending.sequence)
+                .map_err(io::Error::other),
             StoredClip::Image(bytes) => {
                 self.queue_image(
                     Clip::Image {
                         bytes,
                         uti: String::new(),
                     },
-                    self.clipboard.sequence_number(),
+                    pending,
                     ImageTarget::History(id),
                     ImageTrace::default(),
                 );
                 return Ok(HistoryCopy::Preparing);
             }
-            files => return self.copy_history_files(id, files),
+            files => return self.copy_history_files(id, files, pending),
         }?;
         Ok(HistoryCopy::Published)
     }
@@ -1075,8 +1131,8 @@ impl Host<'_> {
         &mut self,
         id: HistoryRowId,
         clip: StoredClip,
+        pending: PendingCopy,
     ) -> io::Result<HistoryCopy> {
-        let sequence = self.clipboard.sequence_number();
         let local = self.history_page.single_local_file(id);
         let data_dir = self.data_dir.clone();
         let image = match &clip {
@@ -1088,12 +1144,12 @@ impl Host<'_> {
             _ => unreachable!(),
         };
         let prepare = move || -> io::Result<_> {
-            let received = match clip {
+            match clip {
                 StoredClip::PcFiles(paths) => {
                     let prepared = local
                         .and_then(|file| PreparedFiles::from_local(file, None))
                         .unwrap_or_else(|| PreparedFiles::plain(paths));
-                    return Ok((prepared, None));
+                    Ok(HistoryFiles::Files(prepared, None))
                 }
                 StoredClip::File { name, bytes } => {
                     if image
@@ -1102,48 +1158,35 @@ impl Host<'_> {
                             PreparedFiles::from_local(file.clone(), Some(&bytes))
                         && files::refresh_received(&data_dir, &file).is_ok()
                     {
-                        return Ok((prepared, None));
+                        return Ok(HistoryFiles::Files(prepared, None));
                     }
-                    files::restore_received(&data_dir, &name, &bytes)?
+                    HistoryFiles::restore(&data_dir, &name, &bytes)
                 }
                 StoredClip::Received { location } => {
                     let received = files::open_received(&data_dir, &location)?;
                     let prepared = local
                         .and_then(|file| PreparedFiles::from_local(file, None))
                         .unwrap_or_else(|| PreparedFiles::plain(vec![received.path().to_owned()]));
-                    return Ok((prepared, Some(received)));
+                    Ok(HistoryFiles::Files(prepared, Some(received)))
                 }
                 _ => unreachable!(),
-            };
-            Ok((
-                PreparedFiles::new(vec![received.path().to_owned()]),
-                Some(received),
-            ))
+            }
         };
         if !image {
-            let (files, received) = prepare()?;
-            self.publish_files(files, sequence)
+            self.publish_history_files(prepare()?, pending.sequence)
                 .map_err(io::Error::other)?;
-            if let Some(received) = received {
-                received.keep();
-            }
             return Ok(HistoryCopy::Published);
         }
         self.images
             .cancel_matching(|op| matches!(op, Operation::Phone(_)));
-        self.images.begin_copy(sequence);
         self.images.submit(
             Operation::CopyHistory,
             prepare,
             move |host, prepared, now| {
-                let copied = prepared.is_ok_and(|(files, received)| {
-                    if host.publish_files(files, sequence).is_err() {
-                        return false;
-                    }
-                    if let Some(received) = received {
-                        received.keep();
-                    }
-                    true
+                let copied = prepared.is_ok_and(|files| {
+                    host.images
+                        .current_copy(pending, host.clipboard.sequence_number())
+                        && host.publish_history_files(files, pending.sequence).is_ok()
                 });
                 let hide = host.hide_after_image.take() == Some(id);
                 host.finish_history_copy(id, copied, hide, now);
@@ -1179,12 +1222,12 @@ impl Host<'_> {
     /// Writes text such as a diagnostic report. Marked as our own write, so it is
     /// neither synced to the iPhone nor recorded in the PC history.
     pub(super) fn write_local_text(&mut self, text: String) -> Result<(), ClipboardError> {
-        self.write_clip(&Clip::Text(text))
+        self.write_clip(&Clip::Text(text), 0)
     }
 
-    fn write_clip(&mut self, clip: &Clip) -> Result<(), ClipboardError> {
+    fn write_clip(&mut self, clip: &Clip, sequence: u32) -> Result<(), ClipboardError> {
         match clip {
-            Clip::Text(text) => self.clipboard.write_text(text),
+            Clip::Text(text) => self.clipboard.write_text_if_current(text, sequence),
             Clip::Image { .. } => unreachable!("images are prepared on the image worker"),
             Clip::File(_) | Clip::OutboundFile { .. } => unreachable!("files use publish_files"),
         }?;
@@ -1194,11 +1237,28 @@ impl Host<'_> {
     }
 
     fn publish_files(&mut self, files: PreparedFiles, sequence: u32) -> Result<(), ClipboardError> {
-        if !self.clipboard.publish_files(files, sequence)? {
+        self.publish_history_files(HistoryFiles::Files(files, None), sequence)
+    }
+
+    fn publish_history_files(
+        &mut self,
+        prepared: HistoryFiles,
+        sequence: u32,
+    ) -> Result<(), ClipboardError> {
+        let (published, received) = match prepared {
+            HistoryFiles::Files(files, received) => {
+                (self.clipboard.publish_files(files, sequence)?, received)
+            }
+            HistoryFiles::Image(image) => (self.clipboard.publish_image(image, sequence)?, None),
+        };
+        if !published {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
         self.clipboard_sync
             .mark_written(self.clipboard.sequence_number());
+        if let Some(file) = received {
+            file.keep();
+        }
         Ok(())
     }
 
@@ -1210,7 +1270,24 @@ impl Host<'_> {
         self.consider_offer(offer, None);
     }
 
-    fn consider_offer(&mut self, offer: FileOffer, mut auto: Option<PendingCopy>) {
+    fn file_history(&self) -> Option<(u64, u64)> {
+        let settings = self.phone.settings.settings();
+        (settings.history && settings.pull_types.contains(&SyncKind::File)).then(|| {
+            (
+                self.images.history_revision(Source::Phone),
+                self.phone.history_epoch,
+            )
+        })
+    }
+
+    fn begin_file_copy(&mut self) -> FileCopy {
+        FileCopy {
+            pending: self.images.begin_copy(self.clipboard.sequence_number()),
+            history: self.file_history(),
+        }
+    }
+
+    fn consider_offer(&mut self, offer: FileOffer, mut auto: Option<FileCopy>) {
         let bytes = offer.size;
         let decision = self.clipboard_sync.decide_offer(bytes);
         let reason = match decision {
@@ -1235,11 +1312,9 @@ impl Host<'_> {
                 return;
             }
             OfferDecision::Receive => {
-                let copy = *auto.get_or_insert_with(|| {
-                    self.images.begin_copy(self.clipboard.sequence_number())
-                });
+                let copy = auto.get_or_insert_with(|| self.begin_file_copy());
                 if self.phone.offer.active.is_none() {
-                    self.fetch_file(offer, None, copy);
+                    self.fetch_file(offer, None, *copy);
                     return;
                 }
                 message!("同步中…")
@@ -1303,7 +1378,7 @@ impl Host<'_> {
         }
         let waiting = self.phone.offer.waiting.take().unwrap();
         if accept {
-            let copy = self.images.begin_copy(self.clipboard.sequence_number());
+            let copy = self.begin_file_copy();
             self.fetch_file(waiting.offer, Some(waiting.id), copy);
         } else {
             self.set_status(
@@ -1318,7 +1393,7 @@ impl Host<'_> {
         self.phone.offer.waiting = None;
     }
 
-    fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>, copy: PendingCopy) {
+    fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>, copy: FileCopy) {
         let id = id.unwrap_or_else(|| self.phone.offer.allocate_id());
         let name = offer.name.clone();
         let short = short_name(&name);
@@ -1394,7 +1469,7 @@ impl Host<'_> {
         if !active.replaced
             && self
                 .images
-                .current_copy(active.copy, self.clipboard.sequence_number())
+                .current_copy(active.copy.pending, self.clipboard.sequence_number())
             && result
                 .as_ref()
                 .is_ok_and(|file| PreparedFiles::is_image_path(file.path()))
@@ -1434,20 +1509,19 @@ impl Host<'_> {
             return;
         }
         let name = short_name(&active.name);
+        let record = active.copy.record(self.file_history());
         let result = match result {
             Ok((files, received))
                 if !self
                     .images
-                    .current_copy(active.copy, self.clipboard.sequence_number()) =>
+                    .current_copy(active.copy.pending, self.clipboard.sequence_number()) =>
             {
                 drop(files);
                 diagnostic::event(format_args!(
                     "event=file_superseded bytes={}",
                     received.bytes()
                 ));
-                let settings = self.phone.settings.settings();
-                let notice = if settings.history
-                    && settings.pull_types.contains(&SyncKind::File)
+                let notice = if record
                     && matches!(
                         self.history
                             .for_phone(self.phone.key)
@@ -1476,10 +1550,11 @@ impl Host<'_> {
             }
             Ok((files, received)) => {
                 let bytes = received.bytes();
-                if self.publish_files(files, active.copy.sequence).is_ok() {
-                    let settings = self.phone.settings.settings();
-                    let note = if settings.history && settings.pull_types.contains(&SyncKind::File)
-                    {
+                if self
+                    .publish_files(files, active.copy.pending.sequence)
+                    .is_ok()
+                {
+                    let note = if record {
                         history_note(
                             self.history
                                 .for_phone(self.phone.key)
@@ -1504,9 +1579,7 @@ impl Host<'_> {
                     diagnostic::event(format_args!("event=file_complete bytes={bytes} id={id}"));
                     Ok(())
                 } else {
-                    let settings = self.phone.settings.settings();
-                    if settings.history
-                        && settings.pull_types.contains(&SyncKind::File)
+                    if record
                         && matches!(
                             self.history
                                 .for_phone(self.phone.key)
@@ -1741,6 +1814,52 @@ fn history_preview(bytes: &[u8], width: u32, height: u32) -> io::Result<Vec<u8>>
         Err(ImageError::ImageTooLarge) => Ok(Vec::new()),
         Err(other) => Err(io::Error::other(other)),
     }
+}
+
+#[test]
+fn clearing_history_during_a_file_image_copy_does_not_cancel_publication() {
+    let mut images = super::images::Images::new(crate::window::WindowWaker::default());
+    let copy = FileCopy {
+        pending: images.begin_copy(7),
+        history: Some((images.history_revision(Source::Phone), 4)),
+    };
+    images.invalidate_history(Source::Pc);
+    let revision = images.history_revision(Source::Phone);
+    assert!(copy.record(Some((revision, 4))));
+    assert!(!copy.record(Some((revision, 5))));
+    assert!(!copy.record(None));
+    images.invalidate_history(Source::Phone);
+    let current = Some((images.history_revision(Source::Phone), 4));
+    assert!(!copy.record(current));
+    assert!(images.current_copy(copy.pending, 7));
+    assert!(!images.current_copy(copy.pending, 8));
+}
+
+#[test]
+fn failed_history_restore_only_falls_back_to_a_decodable_image_snapshot() {
+    // Deny both file stores without cleaning a real user's paste directory
+    // or changing the environment shared by the other tests.
+    let blocked = std::env::current_exe().unwrap();
+    if std::env::var_os("LOCALAPPDATA").is_some() {
+        let result = std::process::Command::new(&blocked)
+            .env_remove("LOCALAPPDATA")
+            .arg("failed_history_restore_only_falls_back_to_a_decodable_image_snapshot")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let jpeg = include_bytes!("../../../copiago-win/src/image/fixtures/two-colors.jpg");
+    let HistoryFiles::Image(mut image) =
+        HistoryFiles::restore(&blocked, "photo.jpg", jpeg).unwrap()
+    else {
+        panic!("missing snapshot image")
+    };
+    image
+        .with_png(|png| assert!(png.starts_with(b"\x89PNG\r\n\x1a\n")))
+        .unwrap();
+    assert!(HistoryFiles::restore(&blocked, "photo.jpg", b"invalid").is_err());
+    assert!(HistoryFiles::restore(&blocked, "plain.bin", jpeg).is_err());
 }
 
 #[test]

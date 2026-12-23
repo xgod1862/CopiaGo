@@ -24,6 +24,7 @@ use super::{
 };
 
 mod broadcast;
+mod saved;
 pub(super) use broadcast::Broadcasts;
 
 enum ImageTarget {
@@ -77,6 +78,10 @@ struct Transfer {
     name: String,
     change: Option<PasteboardChange>,
     replaced: bool,
+    save_requested: bool,
+    /// Published before optional clipboard preparation. A worker failure is
+    /// not a failed save, and a newer copy can supersede only the clipboard.
+    saved: Option<ReceivedFile>,
     progress: Option<TransferProgress>,
     /// Automatic downloads keep the copy order from the original offer,
     /// including time spent waiting for a previous transfer to finish.
@@ -1083,6 +1088,7 @@ impl Host<'_> {
             StoredClip::PcFiles(paths) => {
                 matches!(paths.as_slice(), [path] if PreparedFiles::is_image_path(path))
             }
+            StoredClip::Saved(_) => true, // Revalidate removable storage off the UI thread.
             StoredClip::File { name, .. } => PreparedFiles::is_image_path(name.as_ref()),
             StoredClip::Received { location } => PreparedFiles::is_image_path(location.as_ref()),
             _ => unreachable!(),
@@ -1095,6 +1101,7 @@ impl Host<'_> {
                         .unwrap_or_else(|| PreparedFiles::plain(paths));
                     return Ok((prepared, None));
                 }
+                StoredClip::Saved(file) => return Ok((PreparedFiles::saved(file)?, None)),
                 StoredClip::File { name, bytes } => {
                     if image
                         && let Some(file) = local
@@ -1319,6 +1326,18 @@ impl Host<'_> {
     }
 
     fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>, copy: PendingCopy) {
+        if !self
+            .phone
+            .settings
+            .settings()
+            .pull_types
+            .contains(&SyncKind::File)
+        {
+            self.explain(filtered_to_pc(SyncKind::File));
+            return;
+        }
+        let folder = self.phone.settings.settings().receive_folder.clone();
+        let save_requested = folder.is_some();
         let id = id.unwrap_or_else(|| self.phone.offer.allocate_id());
         let name = offer.name.clone();
         let short = short_name(&name);
@@ -1337,6 +1356,7 @@ impl Host<'_> {
                 offer,
                 id,
                 self.phone.sender.target_epoch,
+                folder,
             ))
             .is_err()
         {
@@ -1362,6 +1382,8 @@ impl Host<'_> {
             name,
             change,
             replaced: false,
+            save_requested,
+            saved: None,
             progress,
             copy,
         });
@@ -1390,6 +1412,18 @@ impl Host<'_> {
             .filter(|active| active.id == id)
         else {
             return;
+        };
+        if active.saved.is_some() {
+            // The preparation worker failed after the durable rename.
+            self.finish_saved(id, None);
+            return;
+        }
+        let result = match result {
+            Ok(file) if file.is_saved() => {
+                self.prepare_saved(id, file);
+                return;
+            }
+            other => other,
         };
         if !active.replaced
             && self
@@ -1425,7 +1459,7 @@ impl Host<'_> {
         let Some(active) = self.phone.offer.active.take_if(|active| active.id == id) else {
             return;
         };
-        if active.replaced {
+        if active.replaced && !active.save_requested {
             // The new file is still waiting and has not written to the Windows
             // clipboard. Its sequence number cannot detect this replacement.
             drop(result);
@@ -1434,6 +1468,8 @@ impl Host<'_> {
             return;
         }
         let name = short_name(&active.name);
+        let folder_failed =
+            active.save_requested && matches!(result, Err(FileTransferError::Destination));
         let result = match result {
             Ok((files, received))
                 if !self
@@ -1551,6 +1587,10 @@ impl Host<'_> {
                     FileTransferError::Busy => {
                         message!("还有一个文件正在同步，请等它完成后再试")
                     }
+                    FileTransferError::Destination if active.save_requested => message!(
+                        "「{name}」未保存。请检查磁盘连接、空间和权限，或在设置 → 接收文件夹中重新选择，再从手机复制",
+                        name = &name
+                    ),
                     FileTransferError::Destination => message!(
                         "无法把「{name}」保存到电脑，请检查磁盘空间和临时文件夹权限",
                         name = &name
@@ -1574,7 +1614,16 @@ impl Host<'_> {
         };
         if let Err(notice) = result {
             self.notify(&notice, true, NotificationKind::Standard);
-            self.set_status(notice, StatusTone::Warning);
+            if folder_failed {
+                self.history_page.actionable_notice(
+                    notice.clone(),
+                    copiago_ui::stream::Tone::Warning,
+                    Some(copiago_ui::stream::TipAction::ChangeReceiveFolder),
+                );
+                self.history_notice = Some((notice, StatusTone::Warning));
+            } else {
+                self.set_status(notice, StatusTone::Warning);
+            }
         }
         self.resume_auto_offer();
     }

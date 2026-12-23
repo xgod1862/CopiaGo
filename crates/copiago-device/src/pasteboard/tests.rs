@@ -233,6 +233,7 @@ impl PasteboardBackend for FakeBackend {
     async fn fetch_file(
         &mut self,
         offer: FileOffer,
+        _folder: Option<&std::path::Path>,
         _progress: &mut dyn FnMut(FileProgress),
     ) -> Result<ReceivedFile, FileTransferError> {
         let Some(Request::Fetch {
@@ -1005,7 +1006,7 @@ async fn a_download_does_not_hold_up_polls_or_pushes() {
         timed_commands(
             started,
             vec![
-                (0, DeviceCommand::FetchOffer(offer, 3, 0)),
+                (0, DeviceCommand::FetchOffer(offer, 3, 0, None)),
                 (
                     1_000,
                     DeviceCommand::Push(Clip::Text(PUSH_TEXT.to_owned()), None),

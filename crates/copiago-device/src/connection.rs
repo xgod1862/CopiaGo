@@ -1019,7 +1019,13 @@ impl ActiveSession<'_> {
         Ok(())
     }
 
-    fn queue_file(&self, offer: FileOffer, id: u64, epoch: u64) -> Result<(), FileTransferError> {
+    fn queue_file(
+        &self,
+        offer: FileOffer,
+        id: u64,
+        epoch: u64,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<(), FileTransferError> {
         if !self.ready.get() || epoch != self.target_epoch {
             return Err(FileTransferError::Disconnected);
         }
@@ -1027,7 +1033,7 @@ impl ActiveSession<'_> {
             return Err(FileTransferError::Busy);
         }
         self.outstanding_file.set(Some(id));
-        self.commands.send_offer(offer, id, epoch);
+        self.commands.send_offer(offer, id, epoch, folder);
         Ok(())
     }
 }
@@ -1191,9 +1197,9 @@ impl Phase<'_> {
                 };
                 emit_event(emit, DeviceEvent::UploadResult(id, Err(error)))?;
             }
-            Input::Command(DeviceCommand::FetchOffer(offer, id, epoch)) => {
+            Input::Command(DeviceCommand::FetchOffer(offer, id, epoch, folder)) => {
                 let result = match self {
-                    Self::Session(active) => active.queue_file(offer, id, epoch),
+                    Self::Session(active) => active.queue_file(offer, id, epoch, folder),
                     _ => Err(FileTransferError::Disconnected),
                 };
                 if let Err(error) = result {

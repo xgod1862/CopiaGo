@@ -333,11 +333,15 @@ impl Host<'_> {
         self.pending_send = Some(PendingSend::Received(row));
     }
 
-    fn received_for_send(&self, row: HistoryRowId) -> io::Result<PathBuf> {
+    fn received_for_send(
+        &self,
+        row: HistoryRowId,
+    ) -> io::Result<(PathBuf, Option<crate::file_task::SourceStamp>)> {
         let file = match self.history.get(row.id)? {
             Some(StoredClip::File { name, bytes }) => {
                 files::restore_received(&self.data_dir, &name, &bytes)?
             }
+            Some(StoredClip::Saved(file)) => return file_send::saved_source(&file),
             Some(StoredClip::Received { location }) => {
                 let local = self
                     .history_page
@@ -355,7 +359,7 @@ impl Host<'_> {
         };
         let path = file.path().to_owned();
         file.keep();
-        Ok(path)
+        Ok((path, None))
     }
 
     pub(super) fn confirm_recipients(&mut self) {
@@ -366,32 +370,33 @@ impl Host<'_> {
         if recipients.is_empty() {
             return;
         }
-        let paths = match send {
+        let (paths, stamp) = match send {
             PendingSend::Local { paths, row } => {
                 if row.is_some_and(|row| self.history_page.entry(row).is_none()) {
                     return;
                 }
-                paths
+                (paths, None)
             }
             PendingSend::Received(row) => {
                 if self.history_page.entry(row).is_none() {
                     return;
                 }
-                let Ok(path) = self.received_for_send(row) else {
+                let Ok((path, stamp)) = self.received_for_send(row) else {
                     self.report_send(message!("文件不可用或无法访问"));
                     return;
                 };
-                vec![path]
+                (vec![path], stamp)
             }
         };
         // The confirmed keys are immutable. Never reassign a lost target.
         for key in recipients {
-            self.with_phone(key, |host| host.send_to_phone(None, paths.clone()));
+            self.with_phone(key, |host| host.send_checked(None, paths.clone(), stamp));
         }
     }
 
     pub(super) fn poll_files(&mut self, now: Instant) {
         self.poll_picker(now);
+        self.poll_receive_folder(now);
         let keys: Vec<_> = self
             .phones()
             .filter(|p| p.sender.preparing())

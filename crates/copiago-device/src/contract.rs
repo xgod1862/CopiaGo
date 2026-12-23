@@ -88,8 +88,9 @@ pub enum DeviceCommand {
     /// The optional host-supplied id is echoed on success, rejection and disconnect.
     Push(Clip, Option<u64>),
     /// The host-supplied id is echoed by progress and the terminal result.
-    /// Offer, request ID and target generation when the offer was received.
-    FetchOffer(FileOffer, u64, u64),
+    /// Offer, request ID, target generation and destination at acceptance.
+    /// Never resolve a later folder choice for an already queued download.
+    FetchOffer(FileOffer, u64, u64, Option<std::path::PathBuf>),
     Upload(Upload, u64),
     /// Pair one USB iPhone when no record exists, or retry a paused connection.
     RequestPair,

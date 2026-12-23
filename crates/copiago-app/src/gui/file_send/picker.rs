@@ -29,7 +29,7 @@ impl Host<'_> {
     }
 
     pub(in crate::gui) fn choose_files(&mut self) {
-        if self.picker.is_some() {
+        if self.picker.is_some() || self.folder_task.is_some() {
             self.report_send(message!("请先完成文件选择"));
             return;
         }

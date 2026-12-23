@@ -210,6 +210,10 @@ impl Host<'_> {
             HistoryAction::CancelUpload(id) => self.with_task(id, |h| h.cancel_upload(id)),
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
+            HistoryAction::ChangeReceiveFolder => {
+                self.phone.settings.set_notice(None);
+                self.receive_folder(true);
+            }
             // The footer link leads to the update card at the top of Settings.
             HistoryAction::OpenUpdate => self.navigate(Screen::Settings, now),
         }
@@ -238,6 +242,10 @@ impl Host<'_> {
     }
 
     fn settings_action(&mut self, action: SettingsAction, now: Instant) {
+        if self.folder_task.is_some() && action == SettingsAction::TemporaryReceipts {
+            self.show_feedback(&message!("请先完成文件选择"));
+            return;
+        }
         if matches!(
             action,
             SettingsAction::ShowFileShortcut
@@ -252,6 +260,8 @@ impl Host<'_> {
         if let Some(effect) = self.phone.settings.activate(action, now) {
             match effect {
                 SettingsEffect::SettingChanged(change) => self.setting_changed(change, now),
+                SettingsEffect::ChooseReceiveFolder => self.receive_folder(true),
+                SettingsEffect::OpenReceiveFolder => self.receive_folder(false),
                 SettingsEffect::SetStartupEnabled(enabled) => {
                     let result =
                         startup::set_startup_enabled(enabled).and_then(|()| super::read_startup());
@@ -345,7 +355,10 @@ impl Host<'_> {
         self.redraw(now);
     }
 
-    fn setting_changed(&mut self, change: SettingsChange, now: Instant) {
+    pub(super) fn setting_changed(&mut self, change: SettingsChange, now: Instant) {
+        if matches!(change, SettingsChange::ReceiveFolder(_)) {
+            self.last_saved = None;
+        }
         for peer in self.peers.values_mut() {
             peer.settings.reload();
         }

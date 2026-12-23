@@ -8,6 +8,7 @@ mod network;
 mod open_file;
 mod phones;
 mod popup;
+mod receive_folder;
 mod report;
 mod reveal_file;
 mod status;
@@ -148,6 +149,8 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         waker,
         broadcasts: Default::default(),
         picker: None,
+        folder_task: None,
+        last_saved: None,
         pending_send: None,
         pending_source: None,
         retire: None,
@@ -209,6 +212,8 @@ struct Host<'a> {
     pending_send: Option<phones::PendingSend>,
     broadcasts: sync::Broadcasts,
     picker: Option<file_send::Picker>,
+    folder_task: Option<receive_folder::FolderTask>,
+    last_saved: Option<files::local::LocalFile>,
     pending_source: Option<i64>,
     retire: Option<i64>,
     route_depth: usize,
@@ -515,6 +520,7 @@ impl Host<'_> {
         [
             self.popup.deadline(),
             (self.picker.is_some()
+                || self.folder_task.is_some()
                 || self.phones().any(|p| p.sender.preparing())
                 || self.reveal_file.pending()
                 || self.images.pending())
@@ -539,7 +545,10 @@ impl Host<'_> {
 
     fn tick(&mut self, now: Instant) {
         // Also drain after a lost wakeup or a disconnected preparation thread.
-        if self.picker.is_some() || self.phones().any(|p| p.sender.preparing()) {
+        if self.picker.is_some()
+            || self.folder_task.is_some()
+            || self.phones().any(|p| p.sender.preparing())
+        {
             self.poll_files(now);
         }
         let mut changed = self.poll_images(now)

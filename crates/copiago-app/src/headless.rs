@@ -379,7 +379,14 @@ impl Host<'_> {
             ),
             OfferDecision::Receive => {
                 let id = peer.pending_offer.allocate_id();
-                Self::fetch_offer(&self.clipboard, self.log, peer, offer, id);
+                Self::fetch_offer(
+                    &self.clipboard,
+                    self.log,
+                    peer,
+                    offer,
+                    id,
+                    self.sync.receive_folder(),
+                );
             }
             OfferDecision::Confirm(reason) => {
                 let id = peer.pending_offer.set(offer);
@@ -418,20 +425,35 @@ impl Host<'_> {
             return;
         };
         if answer.accept {
-            Self::fetch_offer(&self.clipboard, self.log, peer, offer, answer.id);
+            Self::fetch_offer(
+                &self.clipboard,
+                self.log,
+                peer,
+                offer,
+                answer.id,
+                self.sync.receive_folder(),
+            );
         } else {
             self.log
                 .event("file_ignored", format_args!("id={}", answer.id));
         }
     }
 
-    fn fetch_offer(clipboard: &Clipboard, log: &Log, peer: &mut Peer, offer: FileOffer, id: u64) {
+    fn fetch_offer(
+        clipboard: &Clipboard,
+        log: &Log,
+        peer: &mut Peer,
+        offer: FileOffer,
+        id: u64,
+        folder: Option<std::path::PathBuf>,
+    ) {
         let bytes = offer.size;
-        match peer
-            .worker
-            .commands
-            .try_send(DeviceCommand::FetchOffer(offer, id, peer.target_epoch))
-        {
+        match peer.worker.commands.try_send(DeviceCommand::FetchOffer(
+            offer,
+            id,
+            peer.target_epoch,
+            folder,
+        )) {
             Ok(()) => {
                 peer.downloads.insert(id, clipboard.sequence_number());
                 log.event("file_requested", format_args!("id={id} bytes={bytes}"));
@@ -454,30 +476,46 @@ impl Host<'_> {
         let Some(started) = peer.downloads.remove(&id) else {
             return;
         };
+        if result.as_ref().is_ok_and(ReceivedFile::is_saved) {
+            self.log.event("file_saved", format_args!("id={id}"));
+        }
         match result {
-            // Headless keeps no history, so the superseded file is discarded.
+            // Supersession discards only managed temporary copies.
             Ok(file) if superseded(started, self.clipboard.sequence_number()) => self
                 .log
                 .event("file_superseded", format_args!("bytes={}", file.bytes())),
-            Ok(file) => match self
-                .clipboard
-                .publish_files(PreparedFiles::new(vec![file.path().to_owned()]), started)
-            {
-                Ok(false) => self
-                    .log
-                    .event("file_superseded", format_args!("bytes={}", file.bytes())),
-                Ok(true) => {
-                    self.sync.mark_written(self.clipboard.sequence_number());
-                    let bytes = file.bytes();
-                    file.keep();
-                    self.log
-                        .event("file_complete", format_args!("bytes={bytes}"));
+            Ok(file) => {
+                let prepared = if file.is_saved() {
+                    let Some(prepared) = file
+                        .saved_file()
+                        .cloned()
+                        .and_then(|local| PreparedFiles::saved(local).ok())
+                    else {
+                        self.log
+                            .event("file_failed", format_args!("reason=saved_file_unavailable"));
+                        return;
+                    };
+                    prepared
+                } else {
+                    PreparedFiles::new(vec![file.path().to_owned()])
+                };
+                match self.clipboard.publish_files(prepared, started) {
+                    Ok(false) => self
+                        .log
+                        .event("file_superseded", format_args!("bytes={}", file.bytes())),
+                    Ok(true) => {
+                        self.sync.mark_written(self.clipboard.sequence_number());
+                        let bytes = file.bytes();
+                        file.keep();
+                        self.log
+                            .event("file_complete", format_args!("bytes={bytes}"));
+                    }
+                    Err(error) => self.log.event(
+                        "file_failed",
+                        format_args!("reason=clipboard error={error}"),
+                    ),
                 }
-                Err(error) => self.log.event(
-                    "file_failed",
-                    format_args!("reason=clipboard error={error}"),
-                ),
-            },
+            }
             Err(error) => {
                 let reason = match error {
                     FileTransferError::OfferExpired => "offer_expired",

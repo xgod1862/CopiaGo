@@ -131,6 +131,7 @@ trait PasteboardBackend {
     async fn fetch_file(
         &mut self,
         offer: FileOffer,
+        folder: Option<&std::path::Path>,
         progress: &mut dyn FnMut(FileProgress),
     ) -> Result<ReceivedFile, FileTransferError>;
 }
@@ -665,9 +666,10 @@ async fn watch_updates(
                     }
                 }
             }
-            Some(DeviceCommand::FetchOffer(offer, id, _)) if downloader.is_some() => {
+            Some(DeviceCommand::FetchOffer(offer, id, _, folder)) if downloader.is_some() => {
                 let lane = downloader.take().unwrap();
-                fetching.set(Some(fetch_lane(lane, offer, id, progress_sender.clone())).into());
+                fetching
+                    .set(Some(fetch_lane(lane, offer, id, folder, progress_sender.clone())).into());
             }
             other => deferred = other,
         }
@@ -761,10 +763,11 @@ async fn fetch_lane<B: PasteboardBackend>(
     mut lane: B,
     offer: FileOffer,
     id: u64,
+    folder: Option<std::path::PathBuf>,
     progress: mpsc::UnboundedSender<(u64, FileProgress)>,
 ) -> (B, u64, Result<ReceivedFile, FileTransferError>) {
     let result = lane
-        .fetch_file(offer, &mut |report| {
+        .fetch_file(offer, folder.as_deref(), &mut |report| {
             let _ = progress.send((id, report));
         })
         .await;

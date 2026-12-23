@@ -55,11 +55,17 @@ impl ClipboardQueue {
     }
 
     // ActiveSession limits file commands to one outstanding request separately.
-    pub(super) fn send_offer(&self, offer: FileOffer, id: u64, epoch: u64) {
+    pub(super) fn send_offer(
+        &self,
+        offer: FileOffer,
+        id: u64,
+        epoch: u64,
+        folder: Option<std::path::PathBuf>,
+    ) {
         self.pending
             .borrow_mut()
             .commands
-            .push_back(DeviceCommand::FetchOffer(offer, id, epoch));
+            .push_back(DeviceCommand::FetchOffer(offer, id, epoch, folder));
         self.incoming.notify_one();
     }
 

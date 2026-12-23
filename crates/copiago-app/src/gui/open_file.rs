@@ -32,7 +32,7 @@ impl Host<'_> {
     }
 }
 
-fn shell_open(path: &Path) -> io::Result<()> {
+pub(super) fn shell_open(path: &Path) -> io::Result<()> {
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: all optional parameters are null and no handle is requested.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };

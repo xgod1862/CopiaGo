@@ -351,6 +351,7 @@ enum ContentKey {
         pull_types: Vec<SyncKind>,
         push_types: Vec<SyncKind>,
         file_ask_mb: u8,
+        receive_folder: Option<std::path::PathBuf>,
         shortcut_setup: bool,
         shortcut_version: Option<bool>,
         update: Option<Box<UpdateState>>,
@@ -382,6 +383,7 @@ impl LayoutKey {
                 pull_types: settings.pull_types.clone(),
                 push_types: settings.push_types.clone(),
                 file_ask_mb: settings.file_ask_mb,
+                receive_folder: settings.receive_folder.clone(),
                 shortcut_setup: state.shortcut_setup,
                 shortcut_version: settings
                     .file_shortcut

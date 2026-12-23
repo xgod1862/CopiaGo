@@ -43,6 +43,26 @@ fn card(task: u64, per_item: bool, finished: bool, rows: Vec<Row>) -> Card {
 }
 
 #[test]
+fn failed_receipt_offers_a_folder_picker_even_with_history_off() {
+    let mut page = HistoryPage::new(Language::En);
+    page.set_entries(history(&[], false), history(&[], false));
+    page.actionable_notice(
+        Message::new("failed"),
+        Tone::Warning,
+        Some(TipAction::ChangeReceiveFolder),
+    );
+    let target = HistoryTarget::Tip(page.tips.last().unwrap().tip.id);
+    assert_eq!(
+        page.activate(target, Instant::now()),
+        Some(HistoryAction::ChangeReceiveFolder)
+    );
+    assert_eq!(
+        TipAction::ChangeReceiveFolder.label().render(Language::En),
+        "Change folder"
+    );
+}
+
+#[test]
 fn clearing_is_offered_only_for_the_filtered_source_and_needs_a_second_click() {
     let start = Instant::now();
     let mut page = HistoryPage::new(Language::ZhCn);

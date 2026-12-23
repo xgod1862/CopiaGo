@@ -359,13 +359,29 @@ impl Host<'_> {
     }
 
     pub(super) fn send_to_phone(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
+        self.send_checked(row, paths, None);
+    }
+
+    pub(super) fn send_checked(
+        &mut self,
+        row: Option<HistoryRowId>,
+        paths: Vec<PathBuf>,
+        saved: Option<SourceStamp>,
+    ) {
         let settings = self.phone.settings.settings();
         let mode = if settings.file_shortcut && settings.unified_file_shortcut {
             Mode::Unified
         } else {
             Mode::new(settings.file_shortcut, settings.zip_single_file)
         };
-        self.start_file(Request::new(row, paths, mode), None, None);
+        let request = Request::new(row, paths, mode);
+        if let Some(stamp) = saved
+            && !request.verify_sources(vec![stamp])
+        {
+            self.report_send(message!("文件不可用或无法访问"));
+            return;
+        }
+        self.start_file(request, None, None);
     }
 
     fn plan_batch(request: &Request<HistoryRowId>) -> Option<Batch> {
@@ -948,6 +964,17 @@ fn check_local_drive(path: &Path) -> Result<(), PrepareError> {
         return Err(PrepareError::NonLocalDrive);
     }
     Ok(())
+}
+
+/// Capture the send worker's expected version while history still holds
+/// the original identity pinned. Replacements before preparation must fail.
+pub(super) fn saved_source(
+    file: &copiago_core::files::local::LocalFile,
+) -> io::Result<(PathBuf, Option<SourceStamp>)> {
+    file.with_path(|path| {
+        let (_, stamp) = open_local(path, u64::MAX, false).map_err(|_| io::ErrorKind::NotFound)?;
+        Ok((path.to_owned(), Some(stamp)))
+    })?
 }
 
 /// Decide sharing before opening. A forced download must hold the same

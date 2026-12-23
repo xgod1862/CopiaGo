@@ -81,6 +81,10 @@ pub enum SettingsAction {
     ChooseTheme(ThemePreference),
     ToggleType(SyncDirection, SyncKind),
     ChooseFileAskMb(u8),
+    TemporaryReceipts,
+    ChooseReceiveFolder,
+    ChangeReceiveFolder,
+    OpenReceiveFolder,
     RequestPair,
     Retry,
     ForgetDevice,
@@ -125,6 +129,8 @@ pub enum SettingsEffect {
     /// The new setting is already on disk. Apply any live effects to the tray,
     /// clipboard watcher, history, or update checker using the updated Settings.
     SettingChanged(SettingsChange),
+    ChooseReceiveFolder,
+    OpenReceiveFolder,
     /// Use the host's Run registry adapter, then call complete_startup.
     SetStartupEnabled(bool),
     RequestPair,
@@ -623,6 +629,10 @@ impl SettingsState {
             SettingsAction::Toggle(SettingSwitch::Startup) => {
                 matches!(self.startup, StartupState::Available { .. })
             }
+            SettingsAction::TemporaryReceipts
+            | SettingsAction::ChangeReceiveFolder
+            | SettingsAction::OpenReceiveFolder => self.settings.receive_folder.is_some(),
+            SettingsAction::ChooseReceiveFolder => self.settings.receive_folder.is_none(),
             SettingsAction::ChooseLanguage(preference) => preference != self.settings.language,
             SettingsAction::ChooseFileAskMb(value) => {
                 FILE_ASK_MB_CHOICES.contains(&value) && value != self.settings.file_ask_mb
@@ -762,6 +772,13 @@ impl SettingsState {
             SettingsAction::ChooseLanguage(value) => {
                 return self.save(SettingsChange::Language(value));
             }
+            SettingsAction::TemporaryReceipts => {
+                return self.save(SettingsChange::ReceiveFolder(None));
+            }
+            SettingsAction::ChooseReceiveFolder | SettingsAction::ChangeReceiveFolder => {
+                SettingsEffect::ChooseReceiveFolder
+            }
+            SettingsAction::OpenReceiveFolder => SettingsEffect::OpenReceiveFolder,
             SettingsAction::ChooseFileAskMb(value) => {
                 return self.save(SettingsChange::FileAskMb(value));
             }
@@ -861,6 +878,11 @@ impl SettingsState {
         self.connection.progress = None;
     }
 
+    /// Called only after the picker worker has checked the selected directory.
+    pub fn complete_receive_folder(&mut self, folder: PathBuf) -> Option<SettingsEffect> {
+        self.save(SettingsChange::ReceiveFolder(Some(folder)))
+    }
+
     fn save(&mut self, change: SettingsChange) -> Option<SettingsEffect> {
         let per_phone = matches!(
             change,
@@ -887,6 +909,7 @@ impl SettingsState {
             }
             Err(_) => {
                 self.notice = Some(Message::new(match change {
+                    SettingsChange::ReceiveFolder(_) => "无法保存接收文件夹设置，仍使用原设置",
                     SettingsChange::Theme(_) => "无法保存主题设置",
                     SettingsChange::Language(_) => "无法保存语言设置",
                     SettingsChange::History(_)

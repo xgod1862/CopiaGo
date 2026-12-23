@@ -163,12 +163,22 @@ impl PreparedImage {
         self.png.with_bytes(|bytes| read(bytes))
     }
 
+    /// Prepare the bitmap and PNG without creating or cleaning Explorer paste files.
+    pub fn in_memory(encoded: &[u8]) -> Result<Self> {
+        let (dib, png) = prepare_image_write(encoded)?;
+        Ok(Self {
+            dib,
+            png,
+            file: None,
+        })
+    }
+
     pub fn new(encoded: &[u8]) -> Result<Self> {
-        let (dib, mut png) = prepare_image_write(encoded)?;
+        let mut image = Self::in_memory(encoded)?;
         // The encoded PNG already has the same orientation and alpha as the
         // bitmap. Do all disk work here, before opening the system clipboard.
-        let file = PasteFile::prepare(&mut png).ok();
-        Ok(Self { dib, png, file })
+        image.file = PasteFile::prepare(&mut image.png).ok();
+        Ok(image)
     }
 }
 

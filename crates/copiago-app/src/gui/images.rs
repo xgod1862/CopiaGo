@@ -2,7 +2,10 @@
 //! destination is retained. The UI owns all decisions to publish or send.
 use std::{collections::VecDeque, io, sync::mpsc, thread, time::Instant};
 
-use copiago_core::history::Source;
+use copiago_core::{
+    history::Source,
+    settings::{SettingsChange, SyncKind},
+};
 
 use super::Host;
 use crate::window::WindowWaker;
@@ -34,6 +37,7 @@ pub(super) struct Queue<T> {
     running: Option<(Option<Operation>, mpsc::Receiver<T>)>,
     waiting: VecDeque<(Operation, Work<T>)>,
     copy_revision: u64,
+    pull_revision: u64,
     phone_history: u64,
     pc_history: u64,
 }
@@ -45,6 +49,7 @@ impl<T: Send + 'static> Queue<T> {
             running: None,
             waiting: VecDeque::new(),
             copy_revision: 0,
+            pull_revision: 0,
             phone_history: 0,
             pc_history: 0,
         }
@@ -89,6 +94,32 @@ impl<T: Send + 'static> Queue<T> {
     pub(super) fn current_copy(&self, copy: PendingCopy, sequence: u32) -> bool {
         self.copy_revision == copy.revision
             && !crate::clipboard::superseded(copy.sequence, sequence)
+    }
+
+    /// A shared conversion may still have phone recipients after Windows pull
+    /// is disabled. Re-enabling pull must not revive its old Windows write.
+    pub(super) fn pull_revision(&self) -> u64 {
+        self.pull_revision
+    }
+
+    pub(super) fn settings_changed(&mut self, change: &SettingsChange) {
+        match change {
+            SettingsChange::AllHistory(false) => {
+                self.invalidate_history(Source::Phone);
+                self.invalidate_history(Source::Pc);
+            }
+            SettingsChange::History(false) => self.invalidate_history(Source::Phone),
+            SettingsChange::PcHistory(false) => self.invalidate_history(Source::Pc),
+            SettingsChange::Pull(false) => self.pull_revision = self.pull_revision.wrapping_add(1),
+            // Both Windows and relay require permission to receive images.
+            SettingsChange::PullTypes(types) if !types.contains(&SyncKind::Image) => {
+                self.cancel_matching(|op| matches!(op, Operation::Phone(_) | Operation::Relay(_)));
+            }
+            SettingsChange::Push(_)
+            | SettingsChange::PushTypes(_)
+            | SettingsChange::PushMarked(_) => self.cancel(Operation::ReadWindows),
+            _ => {}
+        }
     }
 
     pub(super) fn history_revision(&self, source: Source) -> u64 {
@@ -381,6 +412,47 @@ mod tests {
     }
 
     #[test]
+    fn multi_device_shared_image_survives_pull_changes_while_images_remain_allowed() {
+        for (change, publish) in [
+            (SettingsChange::Pull(false), false),
+            (SettingsChange::PullTypes(vec![SyncKind::Image]), true),
+        ] {
+            let mut queue = Queue::new(WindowWaker::default());
+            let pending = queue.begin_copy(10);
+            let pull = queue.pull_revision();
+            let (release, wait) = mpsc::channel();
+            queue.push(
+                Operation::Phone(1),
+                Box::new(move || {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    pending
+                }),
+            );
+            assert!(queue.poll().unwrap().is_none());
+            queue.settings_changed(&change);
+            release.send(()).unwrap();
+            let converted = next(&mut queue);
+            // The original recipients still get one current result. Only the
+            // Windows write can be withdrawn, even across an off/on cycle.
+            assert!(queue.current_copy(converted, 10));
+            assert_eq!(pull == queue.pull_revision(), publish);
+            queue.settings_changed(&SettingsChange::Pull(true));
+            assert_eq!(pull == queue.pull_revision(), publish);
+            assert!(!queue.current_copy(converted, 11));
+            assert!(!queue.pending());
+        }
+    }
+
+    #[test]
+    fn multi_device_removing_image_permission_cancels_shared_and_relay_only_jobs() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::Phone(1), Box::new(|| ()));
+        queue.push(Operation::Relay(2), Box::new(|| ()));
+        queue.settings_changed(&SettingsChange::PullTypes(vec![SyncKind::Text]));
+        assert!(!queue.pending());
+    }
+
+    #[test]
     fn clearing_one_history_keeps_sync_and_invalidates_only_earlier_records_for_that_source() {
         for source in [Source::Phone, Source::Pc] {
             let mut queue = Queue::new(WindowWaker::default());
@@ -509,7 +581,7 @@ mod tests {
         queue.push(
             Operation::Phone(1),
             Box::new(move || {
-                let staged = PreparedImage::new(&bytes);
+                let staged = PreparedImage::in_memory(&bytes);
                 let preview = super::super::sync::prepare_thumbnail(&bytes, true).unwrap();
                 assert!(!preview.is_empty());
                 staged

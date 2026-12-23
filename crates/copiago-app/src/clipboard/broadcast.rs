@@ -44,6 +44,10 @@ fn distribute(phones: &mut [Phone], from: Option<usize>, relay: bool, clip: Clip
     } else {
         clip
     };
+    enqueue(phones, from, outgoing)
+}
+
+fn enqueue(phones: &mut [Phone], from: Option<usize>, outgoing: Clip) -> Vec<usize> {
     let keys: Vec<_> = phones
         .iter()
         .enumerate()
@@ -150,20 +154,29 @@ fn relay_reuses_the_windows_png_only_for_automatic_pull() {
     sync.settings.pull = true;
     let bytes = include_bytes!("../../../copiago-win/src/image/fixtures/two-colors.heic");
     assert!(sync.share_image_write());
-    let (staged, copy) = prepare_phone_image(bytes, true);
-    let mut staged = staged.unwrap();
-    let Some(Clip::Image { bytes: sent, uti }) = copy else {
-        panic!("missing relay")
-    };
-    assert_eq!(uti, "public.png");
-    staged.with_png(|png| assert_eq!(png, sent)).unwrap();
+    // Exercise the same relay extraction without touching the user's paste directory.
+    let mut staged = PreparedImage::in_memory(bytes);
+    let copy = image_relay(&mut staged, bytes, sync.share_image_write()).unwrap();
     sync.settings.pull = false;
     assert!(!sync.share_image_write());
     assert!(sync.may_relay(SyncKind::Image));
+    let mut targets = phones();
+    assert_eq!(enqueue(&mut targets[..2], Some(0), copy), [1]);
+    assert!(targets[0].rx.is_empty());
+    let Clip::Image { bytes: sent, uti } = take(&mut targets[1]) else {
+        panic!("missing relay")
+    };
+    assert_eq!(uti, "public.png");
+    staged
+        .as_mut()
+        .unwrap()
+        .with_png(|png| assert_eq!(png, sent))
+        .unwrap();
     sync.settings.pull = true;
     sync.settings.relay = false;
     assert!(!sync.share_image_write());
-    assert!(prepare_phone_image(bytes, false).1.is_none());
+    assert!(!sync.may_relay(SyncKind::Image));
+    assert!(image_relay(&mut staged, bytes, sync.share_image_write()).is_none());
 }
 
 #[test]

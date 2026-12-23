@@ -346,21 +346,7 @@ impl Host<'_> {
             // The normal redraw applies appearance changes without touching clipboard sync.
             return;
         }
-        match &change {
-            SettingsChange::AllHistory(false) => {
-                self.images.invalidate_history(Source::Phone);
-                self.images.invalidate_history(Source::Pc);
-            }
-            SettingsChange::History(false) => self.images.invalidate_history(Source::Phone),
-            SettingsChange::PcHistory(false) => self.images.invalidate_history(Source::Pc),
-            SettingsChange::Pull(_) | SettingsChange::PullTypes(_) => self
-                .images
-                .cancel_matching(|op| matches!(op, Operation::Phone(_))),
-            SettingsChange::Push(_)
-            | SettingsChange::PushTypes(_)
-            | SettingsChange::PushMarked(_) => self.images.cancel(Operation::ReadWindows),
-            _ => {}
-        }
+        self.images.settings_changed(&change);
         self.clipboard_sync.update_settings(
             self.phone.settings.settings().clone(),
             self.clipboard.sequence_number(),

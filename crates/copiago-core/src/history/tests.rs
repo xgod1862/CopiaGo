@@ -50,6 +50,26 @@ fn file(name: &str, data: Option<Vec<u8>>) -> Clip {
 }
 
 #[test]
+fn tray_image_retry_requires_an_existing_image_from_the_same_phone() -> io::Result<()> {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let phone = history.for_phone(1);
+    assert!(!phone.latest_is_image(b"data"));
+    let clip = Clip::Image {
+        bytes: b"data".to_vec(),
+        uti: "public.png".into(),
+    };
+    assert!(phone.add(Source::Phone, &clip, |_, _, _| Ok(Vec::new()))?);
+    assert!(phone.latest_is_image(b"data"));
+    assert!(!phone.latest_is_image(b"other"));
+    assert!(!history.for_phone(2).latest_is_image(b"data"));
+    history.clear(Some(Source::Phone))?;
+    assert!(!phone.latest_is_image(b"data"));
+    assert!(history.entries(Source::Phone)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn disabling_recording_preserves_history_and_explicit_deletes_are_scoped() {
     let dir = TestDir::new();
     let history = history(&dir);

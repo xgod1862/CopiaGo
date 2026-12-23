@@ -1169,8 +1169,16 @@ impl Host<'_> {
                 );
             }
             Err(error) => {
-                let saved_to_history =
-                    self.save_failed_copy(clip, &error, thumbnail, Instant::now());
+                let saved_to_history = match clip {
+                    Clip::Image { bytes, .. } => {
+                        matches!(error, ClipboardError::Win32(_))
+                            && self
+                                .history
+                                .for_phone(self.phone.key)
+                                .latest_is_image(bytes)
+                    }
+                    _ => self.save_failed_copy(clip, &error, thumbnail, Instant::now()),
+                };
                 self.set_status(
                     clipboard_error(error, saved_to_history),
                     StatusTone::Warning,

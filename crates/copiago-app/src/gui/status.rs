@@ -96,7 +96,11 @@ impl Host<'_> {
             return;
         }
         if self.phone.outgoing.observe_device_event(&event) {
-            self.images.cancel_phone(self.phone.key);
+            if matches!(event, DeviceEvent::FileTargetChanged(_)) {
+                self.images.cancel_phone(self.phone.key);
+            } else {
+                self.images.cancel_observation(self.phone.key);
+            }
         }
         if self.pending_source == Some(self.phone.key) {
             self.clipboard_sync.observe_device_event(&event);

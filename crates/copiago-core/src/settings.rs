@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::value::{RawValue, to_raw_value};
@@ -82,6 +82,8 @@ pub struct Settings {
     pub push_marked: bool,
     /// Zero disables the size confirmation.
     pub file_ask_mb: u8,
+    /// Shared across phones. None keeps the managed temporary storage policy.
+    pub receive_folder: Option<PathBuf>,
     pub notifications: bool,
     pub update_check: bool,
 }
@@ -110,6 +112,7 @@ pub enum SettingsChange {
     PushTypes(Vec<SyncKind>),
     PushMarked(bool),
     FileAskMb(u8),
+    ReceiveFolder(Option<PathBuf>),
     Notifications(bool),
     UpdateCheck(bool),
 }
@@ -193,6 +196,12 @@ impl Settings {
             push_types: read_types(raw_setting(document, "push_types"), &PUSH_TYPES),
             push_marked: read_bool(document, "push_marked", true),
             file_ask_mb: read_file_ask_mb(raw_setting(document, "file_ask_mb")),
+            receive_folder: serde_json::from_str::<PathBuf>(raw_setting(
+                document,
+                "receive_folder",
+            ))
+            .ok()
+            .filter(|path| path.is_absolute()),
             notifications: read_bool(document, "notifications", true),
             update_check: read_bool(document, "update_check", true),
         }
@@ -230,6 +239,7 @@ impl SettingsChange {
                     "unsupported file confirmation threshold",
                 ));
             }
+            Self::ReceiveFolder(folder) => ("receive_folder", to_raw_value(&folder)),
             Self::Notifications(value) => ("notifications", to_raw_value(&value)),
             Self::UpdateCheck(value) => ("update_check", to_raw_value(&value)),
         };

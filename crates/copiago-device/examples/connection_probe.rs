@@ -160,7 +160,13 @@ mod windows {
                         if first.as_ref().is_some_and(|old| old.change != offer.change) {
                             let old = first.take().unwrap();
                             if send
-                                .try_send(DeviceCommand::FetchOffer(old, 1, target_epoch.get()))
+                                .try_send(DeviceCommand::FetchOffer {
+                                    offer: old,
+                                    id: 1,
+                                    target: target_epoch.get(),
+                                    folder: None,
+                                    auto: None,
+                                })
                                 .is_ok()
                             {
                                 expiry_requested.set(true);

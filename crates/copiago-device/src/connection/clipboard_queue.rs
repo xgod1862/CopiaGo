@@ -68,12 +68,19 @@ impl ClipboardQueue {
         offer: FileOffer,
         id: u64,
         epoch: u64,
+        folder: Option<std::path::PathBuf>,
         auto: Option<crate::SyncEpoch>,
     ) {
-        self.pending.borrow_mut().commands.push_back(match auto {
-            Some(sync) => DeviceCommand::AutoFetchOffer(offer, id, epoch, sync),
-            None => DeviceCommand::FetchOffer(offer, id, epoch),
-        });
+        self.pending
+            .borrow_mut()
+            .commands
+            .push_back(DeviceCommand::FetchOffer {
+                offer,
+                id,
+                target: epoch,
+                folder,
+                auto,
+            });
         self.incoming.notify_one();
     }
 

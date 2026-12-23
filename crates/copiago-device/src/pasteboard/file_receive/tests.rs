@@ -65,7 +65,7 @@ async fn check_streamed_file(size: u64) {
     let root = TestRoot::new();
     let mut digest = None;
     let started = Instant::now();
-    let received = receive(&root.0, offer(size), async |offer, dest| {
+    let received = receive(&root.0, None, offer(size), async |offer, dest| {
         let (bytes, sha) =
             simulation::run(Method::Threshold, offer.size, dest, &mut |_| {}).await?;
         digest = Some(sha);
@@ -94,9 +94,55 @@ async fn check_streamed_file(size: u64) {
 }
 
 #[tokio::test]
+async fn selected_folder_streams_without_a_cache_copy_and_cleans_up_failures() {
+    let root = TestRoot::new();
+    let destination = TestRoot::new();
+    let folder = Some(destination.0.as_path());
+    let result = receive(&root.0, folder, offer(10), async |_, dest| {
+        dest.write_all(b"partial").await.unwrap();
+        Err(FileTransferError::OfferExpired)
+    })
+    .await;
+    assert!(matches!(result, Err(FileTransferError::OfferExpired)));
+    assert_eq!(destination.0.read_dir().unwrap().count(), 0);
+    let started = Notify::new();
+    tokio::select! {
+        _ = receive(&root.0, folder, offer(10), async |_, dest| {
+            dest.write_all(b"partial").await.unwrap();
+            started.notify_one();
+            pending().await
+        }) => panic!("unexpected completion"),
+        () = started.notified() => {}
+    };
+    assert_eq!(destination.0.read_dir().unwrap().count(), 0);
+    let size = 32 * 1024 * 1024 + 1;
+    let path = destination.0.join("test.zip");
+    let mut digest = None;
+    let saved = receive(&root.0, folder, offer(size), async |offer, dest| {
+        let (bytes, sha) =
+            simulation::run(Method::Threshold, offer.size, dest, &mut |_| {}).await?;
+        digest = Some(sha);
+        assert!(!path.exists());
+        Ok(bytes)
+    })
+    .await
+    .unwrap();
+    assert!(saved.is_saved());
+    assert_eq!(saved.path(), path);
+    drop(saved);
+    let mut sha = Sha256::new();
+    assert_eq!(
+        std::io::copy(&mut File::open(path).unwrap(), &mut sha).unwrap(),
+        size
+    );
+    assert_eq!(<[u8; 32]>::from(sha.finalize()), digest.unwrap());
+    assert!(root.is_empty());
+}
+
+#[tokio::test]
 async fn failed_or_cancelled_transfer_never_leaves_a_partial_file() {
     let root = TestRoot::new();
-    let result = receive(&root.0, offer(10), async |_, dest| {
+    let result = receive(&root.0, None, offer(10), async |_, dest| {
         dest.write_all(b"partial").await.unwrap();
         Err(FileTransferError::OfferExpired)
     })
@@ -106,7 +152,7 @@ async fn failed_or_cancelled_transfer_never_leaves_a_partial_file() {
 
     let started = Notify::new();
     tokio::select! {
-        result = receive(&root.0, offer(10), async |_, dest| {
+        result = receive(&root.0, None, offer(10), async |_, dest| {
             dest.write_all(b"partial").await.unwrap();
             started.notify_one();
             pending().await

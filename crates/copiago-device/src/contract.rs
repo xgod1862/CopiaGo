@@ -109,10 +109,15 @@ pub enum DeviceCommand {
     /// Like Push, but revoked by any subsequent pause, including a short one.
     AutoPush(Clip, Option<u64>, crate::SyncEpoch),
     /// The host-supplied id is echoed by progress and the terminal result.
-    /// Offer, request ID and target generation when the offer was received.
-    FetchOffer(FileOffer, u64, u64),
-    /// An automatic download, unlike a user-confirmed FetchOffer.
-    AutoFetchOffer(FileOffer, u64, u64, crate::SyncEpoch),
+    FetchOffer {
+        offer: FileOffer,
+        id: u64,
+        target: u64,
+        /// Never resolve a later folder choice for a queued download.
+        folder: Option<std::path::PathBuf>,
+        /// Automatic downloads can be revoked by pause; confirmed ones cannot.
+        auto: Option<crate::SyncEpoch>,
+    },
     Upload(Upload, u64),
     /// Pair one USB iPhone when no record exists, or retry a paused connection.
     RequestPair,
@@ -128,14 +133,6 @@ impl DeviceCommand {
             Self::Push(clip, id) => (clip, id, None),
             Self::AutoPush(clip, id, epoch) => (clip, id, Some(epoch)),
             _ => unreachable!("not a push"),
-        }
-    }
-
-    pub(crate) fn into_offer(self) -> (FileOffer, u64, u64, Option<crate::SyncEpoch>) {
-        match self {
-            Self::FetchOffer(offer, id, target) => (offer, id, target, None),
-            Self::AutoFetchOffer(offer, id, target, epoch) => (offer, id, target, Some(epoch)),
-            _ => unreachable!("not a file request"),
         }
     }
 }

@@ -75,6 +75,8 @@ pub struct Entry {
 pub enum StoredClip {
     /// Windows history keeps encrypted references, not a snapshot of the files.
     PcFiles(Vec<PathBuf>),
+    /// User-owned receipt, never reopened through the managed cache.
+    Saved(files::local::LocalFile),
     Text(String),
     Image(Vec<u8>),
     File {
@@ -220,9 +222,18 @@ impl History {
         })
     }
 
-    /// Record a published file. One over 32 MiB is recorded by its location in the received
-    /// directory, so the caller must keep the transfer when this returns true.
+    /// Durable receipts reference the final file at any size; never duplicate
+    /// their contents on the system disk. Temporary receipts retain their
+    /// existing snapshot/managed-location split at 32 MiB.
     pub fn add_received(&self, name: String, received: &ReceivedFile) -> io::Result<bool> {
+        if received.is_saved() {
+            let name = received
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(ErrorKind::InvalidInput)?;
+            return self.add_location(name, received);
+        }
         if received.bytes() > MAX_ITEM_BYTES as u64 {
             return self.add_location(&name, received);
         }
@@ -241,7 +252,11 @@ impl History {
 
     /// Older versions read the empty payload of such a row as an empty file.
     fn add_location(&self, name: &str, received: &ReceivedFile) -> io::Result<bool> {
-        let location = received.location().ok_or(ErrorKind::InvalidInput)?;
+        let location = if received.is_saved() {
+            local_files::SAVED.to_owned()
+        } else {
+            received.location().ok_or(ErrorKind::InvalidInput)?
+        };
         let origins = local_files::received_origins(received)?;
         let preview = Zeroizing::new(format!("{name}\n{}", received.bytes()).into_bytes());
         let db = self.connect(true)?;
@@ -293,12 +308,16 @@ impl History {
             };
             let mut stored = u64::try_from(row.integer(4)?).unwrap_or_default();
             let location = row.blob(6)?;
+            let mut saved = false;
             if !location.is_empty() {
                 let Ok(location) = unprotect_history(location) else {
                     continue;
                 };
-                let present = std::str::from_utf8(&location)
-                    .is_ok_and(|location| files::received_exists(&self.data_dir, location));
+                // A disconnected removable drive is not a cache eviction.
+                saved = location == local_files::SAVED.as_bytes();
+                let present = saved
+                    || std::str::from_utf8(&location)
+                        .is_ok_and(|location| files::received_exists(&self.data_dir, location));
                 if !present {
                     missing.push(row.integer(0)?);
                     continue;
@@ -318,6 +337,9 @@ impl History {
             let origins = row.blob(7)?.to_vec();
             let files = match (source, kind.as_str()) {
                 (Source::Pc, "pc_files") => local_files::pc(row.blob(8)?, &origins),
+                (Source::Phone, "file") if saved => {
+                    local_files::saved(&origins).into_iter().collect()
+                }
                 (Source::Phone, "file") => {
                     local_files::phone(&self.data_dir, row.blob(6)?, &origins)
                 }
@@ -348,7 +370,7 @@ impl History {
             return Ok(None);
         };
         let mut statement = db.prepare(
-            c"SELECT kind, payload, preview, location FROM items WHERE id = ?",
+            c"SELECT kind, payload, preview, location, origins FROM items WHERE id = ?",
             &[Param::Integer(item_id)],
         )?;
         let Some(mut row) = statement.next()? else {
@@ -358,6 +380,12 @@ impl History {
         if !location.is_empty() {
             let location =
                 String::from_utf8(unprotect_history(location)?).map_err(|_| invalid_utf8())?;
+            if location == local_files::SAVED {
+                let file = local_files::saved(row.blob(4)?)
+                    .and_then(|item| item.local)
+                    .ok_or(ErrorKind::NotFound)?;
+                return Ok(Some(StoredClip::Saved(file)));
+            }
             return Ok(Some(StoredClip::Received { location }));
         }
         let raw = unprotect_history(row.blob(1)?)?;

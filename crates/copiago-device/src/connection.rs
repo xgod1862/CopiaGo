@@ -1032,6 +1032,7 @@ impl ActiveSession<'_> {
         offer: FileOffer,
         id: u64,
         epoch: u64,
+        folder: Option<std::path::PathBuf>,
         auto: Option<crate::SyncEpoch>,
     ) -> Result<(), FileTransferError> {
         if !self.ready.get() || epoch != self.target_epoch {
@@ -1041,7 +1042,7 @@ impl ActiveSession<'_> {
             return Err(FileTransferError::Busy);
         }
         self.outstanding_file.set(Some(id));
-        self.commands.send_offer(offer, id, epoch, auto);
+        self.commands.send_offer(offer, id, epoch, folder, auto);
         Ok(())
     }
 }
@@ -1206,12 +1207,15 @@ impl Phase<'_> {
                 };
                 emit_event(emit, DeviceEvent::UploadResult(id, Err(error)))?;
             }
-            Input::Command(
-                command @ (DeviceCommand::FetchOffer(..) | DeviceCommand::AutoFetchOffer(..)),
-            ) => {
-                let (offer, id, epoch, auto) = command.into_offer();
+            Input::Command(DeviceCommand::FetchOffer {
+                offer,
+                id,
+                target,
+                folder,
+                auto,
+            }) => {
                 let result = match self {
-                    Self::Session(active) => active.queue_file(offer, id, epoch, auto),
+                    Self::Session(active) => active.queue_file(offer, id, target, folder, auto),
                     _ => Err(FileTransferError::Disconnected),
                 };
                 if let Err(error) = result {

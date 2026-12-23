@@ -213,6 +213,7 @@ pub enum TipAction {
     /// Retry the connection now instead of waiting for the next attempt.
     Reconnect,
     ViewUpdate,
+    ChangeReceiveFolder,
 }
 
 /// Only a background reconnect can be retried immediately. A paused
@@ -230,6 +231,7 @@ impl TipAction {
         match self {
             Self::Reconnect => message!(retry_label(true)),
             Self::ViewUpdate => message!("查看"),
+            Self::ChangeReceiveFolder => message!("更改文件夹"),
         }
     }
 }

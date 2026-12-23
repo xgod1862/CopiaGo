@@ -21,7 +21,7 @@
 | | 要求 |
 | --- | --- |
 | iPhone | **iOS 17.4 或更高版本**（iPhone XS / XR 及之后的机型）。需开启开发者模式，CopiaGo 会引导开启；「设置」里还没有这个开关时，用数据线连接后 CopiaGo 会让它出现，开启和重启仍需在手机上操作。**低于 iOS 17.4 的版本不支持**，连接时会提示先更新系统。 |
-| Windows | **Windows 10 21H2（版本 19044）或更高版本，含 Windows 11**，x64。需要 Apple 的设备连接组件（Apple Mobile Device Support）。缺少时可在 CopiaGo 中点「安装连接组件」，通过 Windows 包管理器（winget）安装；没有 winget 或 Microsoft Store 的电脑（如 LTSC、精简版系统）可点「手动下载安装」，从 Microsoft Store 获取 [Apple Devices](https://support.apple.com/zh-cn/118290)，或从 apple.com 下载 iTunes。 |
+| Windows | **Windows 10 21H2（版本 19044）或更高版本，含 Windows 11**，x64。连接 iPhone 需要 Apple 的设备连接组件（Apple Mobile Device Support），仅用电脑历史不需要。缺少时可在 CopiaGo 中点「安装连接组件」，通过 Windows 包管理器（winget）安装；没有 winget 或 Microsoft Store 的电脑（如 LTSC、精简版系统）可点「手动下载安装」，从 Microsoft Store 获取 [Apple Devices](https://support.apple.com/zh-cn/118290)，或从 apple.com 下载 iTunes。 |
 | 网络 | 首次配对需要数据线。之后无线同步要求电脑和 iPhone 在可互相发现的同一局域网内；电脑上的 VPN 或代理「TUN 模式」可能拦截局域网连接。首次准备开发者服务时需联网下载约 18 MB 的组件并请求 Apple 签名。 |
 
 ## 体积与内存
@@ -38,6 +38,10 @@
 在 Windows 11 x64 独立测试桌面上通过 Wi-Fi 连接 iPhone。该桌面没有资源管理器托盘，测试时已关闭双向自动同步和历史采集，未传输文件。每个状态稳定后，每 250 毫秒读取一次进程私有提交量，取 41 次采样的中位数。1 MB 按 1,000,000 字节计算。实际占用会随历史条数、图片和传输任务变化。
 
 ## 快速开始
+
+**只用电脑历史**：在首次引导中点「使用电脑历史」。进入页面不会开始记录；点「开启电脑剪贴板历史」后才会记录新复制的内容。需要连接手机时，在「设置 → 这台电脑」中点「查看连接步骤」。关闭记录不会清空已有历史。
+
+**连接 iPhone**：
 
 1. 在 Windows 运行安装包。
 2. 用数据线连接并解锁 iPhone。按手机提示点「信任」，按 CopiaGo 提示开启 [开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)。
@@ -73,6 +77,8 @@
 Wi-Fi 中断时，面板会显示「正在重连」。CopiaGo 会自动重试，也可以点「立即重试」。部分公司或校园 Wi-Fi 会限制设备发现或互访，可以换一个网络或用数据线连接。
 
 ## 同步范围
+
+右键单击托盘图标，可暂停自动同步 15 分钟、1 小时或直到手动恢复。所有手机都暂停自动收发、互传和手机历史记录，仍可主动发送文件。暂停状态在重启后保留，恢复时不补传暂停期间的内容。**电脑历史仍按原设置记录**；如需停止记录，请另行关闭「保留电脑剪贴板历史」。
 
 | 方向 | 内容 | 默认行为 |
 | --- | --- | --- |

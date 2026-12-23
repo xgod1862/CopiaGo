@@ -21,7 +21,7 @@ Select a screenshot to see the full-size Windows interface in 1.4.1. The first t
 | | Requirement |
 | --- | --- |
 | iPhone | **iOS 17.4 or later** (iPhone XS / XR and newer). Developer Mode must be on; CopiaGo walks you through it. If the switch is not in Settings yet, CopiaGo makes it appear once the phone is connected by USB; turning it on and restarting still happen on the phone. **Versions before iOS 17.4 are not supported**, and connecting tells you to update iOS first. |
-| Windows | **Windows 10 21H2 (build 19044) or later, including Windows 11**, x64. Apple's device connection components (Apple Mobile Device Support) are required. If they are missing, select **Install Apple support** in CopiaGo to install them with the Windows Package Manager (winget). On PCs without winget or Microsoft Store (such as LTSC or trimmed editions), select **Download manually** to get [Apple Devices](https://support.apple.com/en-us/118290) from Microsoft Store, or iTunes from apple.com. |
+| Windows | **Windows 10 21H2 (build 19044) or later, including Windows 11**, x64. Apple Mobile Device Support is required to connect an iPhone, but not to use PC history alone. If they are missing, select **Install Apple support** in CopiaGo to install them with the Windows Package Manager (winget). On PCs without winget or Microsoft Store (such as LTSC or trimmed editions), select **Download manually** to get [Apple Devices](https://support.apple.com/en-us/118290) from Microsoft Store, or iTunes from apple.com. |
 | Network | First-time pairing needs a USB cable. Wireless sync then needs the PC and iPhone on the same local network, able to discover each other; a VPN or a proxy "TUN mode" on the PC can block local connections. The first developer-service setup downloads about 18 MB and requests a signature from Apple. |
 
 ## Size and memory use
@@ -38,6 +38,10 @@ The [1.4.1 Windows x64 build](https://github.com/xgod1862/CopiaGo/actions/runs/5
 Measured with a real iPhone connected over Wi-Fi on an isolated Windows 11 x64 desktop without the Explorer tray. Automatic sync in both directions and history recording were off. No file transfer was in progress. Each value is the median of 41 private commit samples taken 250 ms apart after the view settled. One MB is 1,000,000 bytes. Usage varies with history, images and active transfers.
 
 ## Quick start
+
+**PC history only:** Select **Use PC history** on the setup screen. CopiaGo starts recording new copies only after you select **Enable PC clipboard history**. Turning recording off keeps existing entries. To connect an iPhone later, go to **Settings → This PC → View setup steps**.
+
+**Connect an iPhone:**
 
 1. Run the installer on Windows.
 2. Connect your iPhone with a USB cable and unlock it. Tap **Trust** if your iPhone prompts you, and enable [Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device) when CopiaGo asks.
@@ -73,6 +77,8 @@ If it still does not connect, select **Copy diagnostics** in the guide or Settin
 If Wi-Fi drops, the panel shows **Reconnecting**. CopiaGo retries automatically. You can also select **Retry now**. Some workplace or campus networks restrict device discovery or communication. Try another network or connect via USB.
 
 ## What syncs
+
+Right-click the tray icon to pause auto-sync for 15 minutes, an hour, or until you resume it. This pauses automatic transfers in both directions, relay between phones and recording of iPhone history. You can still send files manually. Restarting CopiaGo keeps the pause, and resuming skips copies made during the pause. **PC history still records copies if enabled.** Turn off **Keep PC clipboard history** separately to stop recording.
 
 | Direction | Content | Default behavior |
 | --- | --- | --- |

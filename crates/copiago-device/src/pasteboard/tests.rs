@@ -452,7 +452,7 @@ async fn files_use_threshold_and_keep_offer_identity() {
                 ),
         )
         .await;
-        let Some(DeviceEvent::FileOffer(offer)) = update.event else {
+        let Some(DeviceEvent::FileOffer(offer, _)) = update.event else {
             panic!("expected a file offer");
         };
         assert_eq!(offer.uti, PDF);
@@ -515,7 +515,7 @@ async fn file_description_races_leave_newer_changes_visible_to_the_next_poll() {
             Language::ZhCn,
             |event| match event {
                 DeviceEvent::Status(..) => ControlFlow::Continue(()),
-                DeviceEvent::FileOffer(offer) => {
+                DeviceEvent::FileOffer(offer, _) => {
                     assert!(offer.change == expected_change);
                     assert_eq!(offer.data.as_deref(), Some(b"matching".as_slice()));
                     ControlFlow::Break(())

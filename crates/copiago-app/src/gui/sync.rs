@@ -1262,12 +1262,19 @@ impl Host<'_> {
         Ok(())
     }
 
-    pub(super) fn on_file_offer(&mut self, offer: FileOffer) {
+    pub(super) fn on_file_offer(&mut self, offer: FileOffer, observed_at: Instant) {
         if !self.phone.offer.observe_offer(offer.change.as_ref()) {
             return;
         }
         self.clear_waiting_offer();
-        self.consider_offer(offer, None);
+        self.consider_offer(offer, |host| FileCopy {
+            pending: host.images.begin_auto_file(
+                &mut host.clipboard_sync,
+                host.clipboard.sequence_number(),
+                observed_at,
+            ),
+            history: host.file_history(),
+        });
     }
 
     fn file_history(&self) -> Option<(u64, u64)> {
@@ -1280,14 +1287,8 @@ impl Host<'_> {
         })
     }
 
-    fn begin_file_copy(&mut self) -> FileCopy {
-        FileCopy {
-            pending: self.images.begin_copy(self.clipboard.sequence_number()),
-            history: self.file_history(),
-        }
-    }
-
-    fn consider_offer(&mut self, offer: FileOffer, mut auto: Option<FileCopy>) {
+    fn consider_offer(&mut self, offer: FileOffer, reserve: impl FnOnce(&mut Self) -> FileCopy) {
+        let mut auto = None;
         let bytes = offer.size;
         let decision = self.clipboard_sync.decide_offer(bytes);
         let reason = match decision {
@@ -1312,11 +1313,12 @@ impl Host<'_> {
                 return;
             }
             OfferDecision::Receive => {
-                let copy = auto.get_or_insert_with(|| self.begin_file_copy());
+                let copy = reserve(self);
                 if self.phone.offer.active.is_none() {
-                    self.fetch_file(offer, None, *copy);
+                    self.fetch_file(offer, None, copy);
                     return;
                 }
+                auto = Some(copy);
                 message!("同步中…")
             }
             OfferDecision::Confirm(Confirmation::AutoSyncOff) => {
@@ -1358,7 +1360,7 @@ impl Host<'_> {
             id: self.phone.offer.allocate_id(),
             offer,
             reason,
-            auto: auto.filter(|_| decision == OfferDecision::Receive),
+            auto,
         });
     }
 
@@ -1378,7 +1380,12 @@ impl Host<'_> {
         }
         let waiting = self.phone.offer.waiting.take().unwrap();
         if accept {
-            let copy = self.begin_file_copy();
+            let copy = FileCopy {
+                pending: self
+                    .images
+                    .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number()),
+                history: self.file_history(),
+            };
             self.fetch_file(waiting.offer, Some(waiting.id), copy);
         } else {
             self.set_status(
@@ -1661,7 +1668,7 @@ impl Host<'_> {
         {
             // Re-evaluate live settings without treating the delayed file as
             // a new copy. Only manual acceptance starts a fresh sequence.
-            self.consider_offer(waiting.offer, waiting.auto);
+            self.consider_offer(waiting.offer, |_| waiting.auto.unwrap());
         }
     }
 }

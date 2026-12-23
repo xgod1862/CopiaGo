@@ -41,7 +41,8 @@ pub enum DeviceEvent {
     UploadProgress(u64, UploadProgress),
     /// Transport result. A requested save has its own per-upload SaveReceipt.
     UploadResult(u64, Result<(), UploadError>),
-    FileOffer(FileOffer),
+    /// The read start time orders automatic downloads against later local copies.
+    FileOffer(FileOffer, std::time::Instant),
     FileProgress(u64, FileProgress),
     FileResult(u64, Result<ReceivedFile, FileTransferError>),
     /// A new phone change has no types. Retire paste hints without clearing Windows.

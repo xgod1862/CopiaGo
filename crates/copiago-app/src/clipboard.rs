@@ -48,6 +48,9 @@ pub(super) struct ClipboardSync {
     await_sequence: bool,
     observed_sequence: u32,
     latest: Option<std::time::Instant>,
+    // Taking a held copy orders future reads, but does not replace the
+    // observation that is still being converted for the other phones.
+    taken_at: Option<std::time::Instant>,
     written_sequence: Option<u32>,
     last_sent: Option<[u8; 32]>,
     // Retain an eligible phone copy until it is superseded or used manually.
@@ -83,6 +86,7 @@ impl ClipboardSync {
             await_sequence: false,
             observed_sequence: sequence,
             latest: None,
+            taken_at: None,
             written_sequence: None,
             last_sent: None,
             pending_clip: None,
@@ -107,6 +111,7 @@ impl ClipboardSync {
         self.pending_clip = None;
         self.last_sent = None;
         self.latest = None;
+        self.taken_at = None;
         if !epoch.paused() {
             self.observed_sequence = sequence;
             self.await_sequence = sequence == 0;
@@ -136,9 +141,10 @@ impl ClipboardSync {
     }
 
     pub(super) fn admit_copy(&mut self, at: std::time::Instant) -> bool {
-        if self.latest.is_some_and(|last| last > at) {
+        if self.latest.max(self.taken_at).is_some_and(|last| last > at) {
             return false;
         }
+        self.taken_at = None;
         self.latest = Some(at);
         true
     }
@@ -314,7 +320,9 @@ impl ClipboardSync {
     }
 
     pub(super) fn take_pending(&mut self) -> Option<Clip> {
-        self.pending_clip.take()
+        let clip = self.pending_clip.take()?;
+        self.taken_at = Some(std::time::Instant::now());
+        Some(clip)
     }
 
     pub(super) fn forget(&mut self) {

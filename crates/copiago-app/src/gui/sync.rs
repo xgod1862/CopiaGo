@@ -899,10 +899,12 @@ impl Host<'_> {
     ) {
         let key = self.phone.key;
         let epoch = self.phone.history_epoch;
-        let op = if matches!(target, ImageTarget::History(_)) {
-            Operation::CopyHistory
-        } else {
-            Operation::Phone(key)
+        // HeldHistory already owns recording a tray copy. Its manual Windows
+        // publication must survive a pause without re-recording the image.
+        let op = match target {
+            ImageTarget::History(_) => Operation::CopyHistory,
+            ImageTarget::Latest => Operation::UseLatest(key),
+            ImageTarget::Phone { .. } => Operation::Phone(key),
         };
         let record = op == Operation::Phone(key) && self.phone.settings.settings().history;
         let revision = self.images.history_revision(Source::Phone);
@@ -1117,9 +1119,9 @@ impl Host<'_> {
         let Some(clip) = self.clipboard_sync.take_pending() else {
             return;
         };
-        let pending = self
-            .images
-            .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number());
+        // take_pending reserves the click time without invalidating a relay
+        // of this same image, queued before the manual conversion.
+        let pending = self.images.begin_copy(self.clipboard.sequence_number());
         if matches!(&clip, Clip::Image { .. }) {
             self.queue_image(clip, pending, ImageTarget::Latest, ImageTrace::default());
             return;

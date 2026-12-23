@@ -583,7 +583,7 @@ iPhone 已断开，正在自动重连	iPhone disconnected. Reconnecting.
 发到 iPhone	Send to iPhone
 在文件资源管理器中显示	Show in File Explorer
 找不到原文件或无法访问，请检查文件位置和权限	The original file is missing or inaccessible. Check its location and permissions.
-正在处理上一个文件操作，请稍后重试	The previous file operation is still in progress. Try again shortly.
+正在处理上一个文件操作，请稍后重试	File operation in progress. Try again soon.
 无法在文件资源管理器中显示文件，请重试	Could not show the file in File Explorer. Try again.
 仅显示首个可用文件夹中的本机文件，其他文件已跳过	Showing local files in the first available folder. Other files were skipped.
 只在电脑上	Only on this PC

@@ -37,6 +37,14 @@ impl RevealFile {
         self.pending.iter().any(Option::is_some)
     }
 
+    /// Repeated clicks need feedback in the current viewport. A history tip
+    /// can be offscreen and would leave a stale busy status in the tray.
+    fn busy_feedback(&self, action: ShellAction) -> Option<Message> {
+        self.pending[action as usize]
+            .as_ref()
+            .map(|_| message!("正在处理上一个文件操作，请稍后重试"))
+    }
+
     /// Drain on each UI tick, including the fallback timer for a lost wakeup.
     pub(super) fn poll(&mut self) -> Option<ShellNotice> {
         for slot in &mut self.pending {
@@ -61,8 +69,8 @@ impl Host<'_> {
         action: ShellAction,
         work: impl FnOnce() -> Option<ShellNotice> + Send + 'static,
     ) {
-        if self.reveal_file.pending[action as usize].is_some() {
-            self.explain(message!("正在处理上一个文件操作，请稍后重试"));
+        if let Some(notice) = self.reveal_file.busy_feedback(action) {
+            self.show_feedback(&notice);
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -149,6 +157,25 @@ mod tests {
         fs,
         path::{Path, PathBuf},
     };
+
+    #[test]
+    fn repeated_clicks_only_show_feedback_until_the_same_action_finishes() {
+        for (busy, available) in [
+            (ShellAction::Reveal, ShellAction::Open),
+            (ShellAction::Open, ShellAction::Reveal),
+        ] {
+            let mut task = RevealFile::new(WindowWaker::default());
+            let (tx, rx) = mpsc::channel();
+            task.pending[busy as usize] = Some(rx);
+            for _ in 0..2 {
+                assert!(task.busy_feedback(busy).is_some());
+                assert!(task.busy_feedback(available).is_none());
+            }
+            tx.send(None).unwrap();
+            assert_eq!(task.poll(), None);
+            assert!(task.busy_feedback(busy).is_none());
+        }
+    }
 
     #[test]
     fn reveal_file_poll_releases_the_slot_even_without_a_wakeup() {

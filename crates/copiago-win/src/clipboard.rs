@@ -374,8 +374,19 @@ impl ClipboardReader {
 
 impl Clipboard {
     pub fn write_text(&self, text: &str) -> Result<()> {
+        self.write_text_if_current(text, 0)
+    }
+
+    /// Check the sequence under the clipboard lock, after loading and encoding
+    /// the text. Zero preserves the unconditional write used by `write_text`.
+    pub fn write_text_if_current(&self, text: &str, sequence: u32) -> Result<()> {
         let data = encode_text(text)?;
-        self.write([(CF_UNICODETEXT.into(), OwnedMemory::from_bytes(&data)?)])
+        require_published(self.write_if_current(
+            [(CF_UNICODETEXT.into(), OwnedMemory::from_bytes(&data)?)],
+            sequence,
+            None,
+            None,
+        )?)
     }
 
     /// Publish DIBV5 and PNG together, with a temporary file when available.
@@ -412,10 +423,6 @@ impl Clipboard {
         ];
         let (image, _pin) = files.image.unzip();
         self.write_if_current(drop_formats, sequence, None, image)
-    }
-
-    fn write(&self, contents: impl IntoIterator<Item = (u32, OwnedMemory)>) -> Result<()> {
-        self.write_if_current(contents, 0, None, None).map(|_| ())
     }
 
     fn write_if_current(

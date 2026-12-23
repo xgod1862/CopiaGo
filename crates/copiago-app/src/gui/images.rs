@@ -75,6 +75,17 @@ impl<T: Send + 'static> Queue<T> {
         }
     }
 
+    /// A phone read may have started before the click but not yet reached the
+    /// UI. Reserve both the observation order and the Windows sequence now.
+    pub(super) fn begin_manual_copy(
+        &mut self,
+        sync: &mut crate::clipboard::ClipboardSync,
+        sequence: u32,
+    ) -> PendingCopy {
+        sync.admit_copy(Instant::now());
+        self.begin_copy(sequence)
+    }
+
     pub(super) fn current_copy(&self, copy: PendingCopy, sequence: u32) -> bool {
         self.copy_revision == copy.revision
             && !crate::clipboard::superseded(copy.sequence, sequence)
@@ -262,6 +273,43 @@ mod tests {
             assert!(queue.current_copy(second, 10));
             assert!(!queue.current_copy(second, 11));
         }
+    }
+
+    #[test]
+    fn late_phone_read_cannot_cancel_or_replace_a_history_copy() {
+        use crate::clipboard::{ClipboardSync, PhoneClip};
+        use copiago_core::{clip::Clip, settings::Settings};
+
+        let mut sync = ClipboardSync::new(Settings::default(), 10);
+        let mut queue = Queue::new(WindowWaker::default());
+        let phone_read = Instant::now() - Duration::from_millis(1);
+        let pending = queue.begin_manual_copy(&mut sync, 10);
+        queue.push(Operation::CopyHistory, Box::new(move || pending));
+        let image = Clip::Image {
+            bytes: vec![1],
+            uti: "public.png".into(),
+        };
+        for sequence in [10, 11] {
+            let (stale, relay) = sync.plan_phone_copy(&image, false, phone_read, true, || sequence);
+            assert!(stale && relay.is_none());
+            assert!(matches!(
+                sync.receive_phone(image.clone(), stale),
+                PhoneClip::Hold(_)
+            ));
+            if sequence == 10 {
+                let copy = next(&mut queue);
+                assert!(queue.current_copy(copy, 10));
+                // An external copy during history decryption would instead win.
+                assert!(!queue.current_copy(copy, 11));
+                sync.mark_written(11);
+                assert!(!sync.should_read_windows(11, true));
+            }
+        }
+        assert!(
+            !sync
+                .plan_phone_copy(&image, false, Instant::now(), false, || 11)
+                .0
+        );
     }
 
     #[test]

@@ -378,9 +378,12 @@ impl Host<'_> {
     }
 
     pub(super) fn on_windows_copy(&mut self, now: Instant) {
+        self.observe_windows_copy(self.clipboard.sequence_number(), now);
+    }
+
+    pub(super) fn observe_windows_copy(&mut self, sequence: u32, now: Instant) {
         self.clipboard.clipboard_changed();
         let record = self.phone.settings.settings().pc_history;
-        let sequence = self.clipboard.sequence_number();
         if !self.clipboard_sync.should_read_windows(sequence, record) {
             return;
         }

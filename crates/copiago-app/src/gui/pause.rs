@@ -15,6 +15,12 @@ impl Host<'_> {
             return;
         }
         let sequence = self.clipboard.sequence_number();
+        // A menu may have delayed WM_CLIPBOARDUPDATE until the timer fired.
+        // Process that exact sequence under the old, paused epoch before it
+        // becomes the no-replay baseline. An image may finish after resume.
+        if policy == Pause::Off && self.phone.settings.settings().pc_history {
+            self.observe_windows_copy(sequence, now);
+        }
         self.pause.set(policy);
         let epoch = self.pause.control.current();
         self.clipboard_sync.set_epoch(epoch, sequence);

@@ -17,23 +17,28 @@ pub(super) fn prepare_phone_image(
     relay: bool,
 ) -> (Result<PreparedImage, ClipboardError>, Option<Clip>) {
     let mut staged = PreparedImage::new(bytes);
-    let copy = if relay {
-        let png = match &mut staged {
-            Ok(image) => image.with_png(<[u8]>::to_vec).ok(),
-            // Preserve phone-to-phone delivery if only Windows staging failed.
-            Err(ClipboardError::Win32(_)) => {
-                copiago_win::image::png_for_device(bytes.to_vec()).ok()
-            }
-            Err(_) => None,
-        };
-        png.map(|bytes| Clip::Image {
-            bytes,
-            uti: "public.png".into(),
-        })
-    } else {
-        None
-    };
+    let copy = image_relay(&mut staged, bytes, relay);
     (staged, copy)
+}
+
+fn image_relay(
+    staged: &mut Result<PreparedImage, ClipboardError>,
+    bytes: &[u8],
+    relay: bool,
+) -> Option<Clip> {
+    if !relay {
+        return None;
+    }
+    let png = match staged {
+        Ok(image) => image.with_png(<[u8]>::to_vec).ok(),
+        // Preserve phone-to-phone delivery if only Windows staging failed.
+        Err(ClipboardError::Win32(_)) => copiago_win::image::png_for_device(bytes.to_vec()).ok(),
+        Err(_) => None,
+    };
+    png.map(|bytes| Clip::Image {
+        bytes,
+        uti: "public.png".into(),
+    })
 }
 
 pub(super) struct ClipboardSync {

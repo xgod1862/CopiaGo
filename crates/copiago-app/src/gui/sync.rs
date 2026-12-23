@@ -803,6 +803,7 @@ impl Host<'_> {
         };
         targets.retain(|other| *other != key);
         let relay_image = !targets.is_empty();
+        let pull_revision = self.images.pull_revision();
         let pending = self.images.begin_copy(sequence);
         self.images.submit(
             op,
@@ -837,12 +838,23 @@ impl Host<'_> {
                 let outdated = matches!(target, ImageTarget::Phone { observed_at } if !host.clipboard_sync.is_latest(observed_at));
                 let thumbnail = (record && host.images.history_revision(Source::Phone) == revision)
                     .then_some(thumbnail);
-                let result = if outdated || !host.images.current_copy(pending, host.clipboard.sequence_number()) {
+                let current = !outdated
+                    && host.images.current_copy(pending, host.clipboard.sequence_number());
+                if current && let Some(copy) = relay
+                    && host.clipboard_sync.may_relay(SyncKind::Image)
+                {
+                    host.broadcast_to(copy, SyncKind::Image, None, Some(key), targets);
+                }
+                // Disabling automatic pull withdraws only the Windows write, not
+                // the relay above or a manual copy from the tray or history.
+                if matches!(target, ImageTarget::Phone { .. })
+                    && pull_revision != host.images.pull_revision()
+                {
+                    return;
+                }
+                let result = if !current {
                     Ok(false)
                 } else {
-                    if let Some(copy) = relay && host.clipboard_sync.may_relay(SyncKind::Image) {
-                        host.broadcast_to(copy, SyncKind::Image, None, Some(key), targets);
-                    }
                     staged.and_then(|image| {
                         let start = Instant::now();
                         diagnostic::context::mark(diagnostic::context::Step::Publish);

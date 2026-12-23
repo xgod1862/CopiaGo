@@ -283,7 +283,9 @@ fn native_clipboard_round_trip() {
     clipboard.clipboard_changed();
     assert!(!paths[0].exists());
     let reader = clipboard.image_reader().expect("DIB-only clipboard");
-    let ClipboardRead::Png(png) = thread::spawn(move || reader.read())
+    let sequence = ReadSequence::new(clipboard.sequence_number());
+    let worker = sequence.clone();
+    let ClipboardRead::Png(png) = thread::spawn(move || reader.read_if_current(&worker))
         .join()
         .unwrap()
         .expect("read native DIBV5-only bitmap")
@@ -291,6 +293,7 @@ fn native_clipboard_round_trip() {
     else {
         panic!("DIBV5 clipboard did not return PNG");
     };
+    assert!(sequence.matches(clipboard.sequence_number()));
     assert_png_pixels(&png, PIXELS);
 
     // Simulate a failed optional file allocation. Both image formats survive.

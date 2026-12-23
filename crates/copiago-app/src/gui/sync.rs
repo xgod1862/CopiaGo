@@ -381,22 +381,24 @@ impl Host<'_> {
         self.observe_windows_copy(self.clipboard.sequence_number(), now);
     }
 
-    pub(super) fn observe_windows_copy(&mut self, sequence: u32, now: Instant) {
+    /// Return the post-read baseline before history I/O can hide a newer copy.
+    pub(super) fn observe_windows_copy(&mut self, sequence: u32, now: Instant) -> u32 {
         self.clipboard.clipboard_changed();
         let record = self.phone.settings.settings().pc_history;
         if !self.clipboard_sync.should_read_windows(sequence, record) {
-            return;
+            return sequence;
         }
         self.images.cancel(Operation::ReadWindows);
         let targets = self.online_keys();
         let observed_at = now;
         if let Some(reader) = self.clipboard.image_reader() {
+            let reading = self.clipboard_sync.begin_image_read();
             let epoch = self.pause.control.current();
             let revision = self.images.history_revision(Source::Pc);
             self.images.submit(
                 Operation::ReadWindows,
                 move || {
-                    let read = reader.read();
+                    let read = reader.read_if_current(&reading);
                     let thumbnail = match &read {
                         Ok(ClipboardCopy {
                             content: ClipboardRead::Png(bytes),
@@ -404,10 +406,10 @@ impl Host<'_> {
                         }) => prepare_thumbnail(bytes, record),
                         _ => Ok(Vec::new()),
                     };
-                    (read, thumbnail)
+                    (read, thumbnail, reading)
                 },
-                move |host, (read, thumbnail), now| {
-                    if !superseded(sequence, host.clipboard.sequence_number()) {
+                move |host, (read, thumbnail, reading), now| {
+                    if reading.matches(host.clipboard.sequence_number()) {
                         let record = record && host.images.history_revision(Source::Pc) == revision;
                         let targets = if host.pause.control.current().accepts(epoch) {
                             targets
@@ -425,16 +427,12 @@ impl Host<'_> {
                     }
                 },
             );
-            return;
+            return sequence;
         }
-        self.finish_windows_copy(
-            self.clipboard.read(),
-            record,
-            Ok(Vec::new()),
-            now,
-            targets,
-            observed_at,
-        );
+        let read = self.clipboard.read();
+        let sequence = self.clipboard.sequence_number();
+        self.finish_windows_copy(read, record, Ok(Vec::new()), now, targets, observed_at);
+        sequence
     }
 
     fn finish_windows_copy(

@@ -12,6 +12,8 @@ pub mod http;
 pub mod image;
 #[cfg(windows)]
 pub mod instance;
+#[cfg(any(windows, test))]
+mod read_sequence;
 #[cfg(windows)]
 mod registry;
 #[cfg(windows)]

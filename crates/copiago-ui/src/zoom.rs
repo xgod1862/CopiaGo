@@ -1,5 +1,9 @@
 //! Position is relative to the clipped viewport, in DIPs. Scale is DIPs per
 //! original pixel, so actual size is independent of the fitted bitmap.
+
+/// Minimum preview card size excluding the toolbar and padding, in DIPs.
+pub(crate) const MIN_CANVAS: [f32; 2] = [328., 108.];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Zoom {
     pub origin: [f32; 2],
@@ -27,13 +31,20 @@ impl Zoom {
     /// Limit the physical viewport, not the resolution of a 1:1 crop.
     /// Leave room for rounding the card to DIPs and both partial edge pixels.
     pub fn fit_scale(pixels: [u32; 2], area: [f32; 2], dpi: f32) -> f32 {
+        const PIXEL_BUDGET: f32 = 5_900_000.;
         let [w, h] = pixels.map(|n| n as f32);
         let side = w.max(h);
+        // The minimum canvas can enlarge either axis beyond the fitted image.
+        // At 1:1 the crop fills that space only as far as the original allows.
+        let min_width = (MIN_CANVAS[0].min(area[0]) * dpi).min(w);
+        let min_height = (MIN_CANVAS[1].min(area[1]) * dpi).min(h);
         (area[0] / w)
             .min(area[1] / h)
             .min((480. / side).max(1.))
             .min(4088. / (side * dpi))
-            .min((5_900_000. / (w * h)).sqrt() / dpi)
+            .min((PIXEL_BUDGET / (w * h)).sqrt() / dpi)
+            .min(PIXEL_BUDGET / (min_width * h * dpi))
+            .min(PIXEL_BUDGET / (min_height * w * dpi))
     }
 
     pub fn extent(&self, axis: usize) -> f32 {
@@ -153,13 +164,47 @@ mod tests {
         assert_eq!(z.detail(size), None);
     }
 
+    fn fitted(pixels: [u32; 2], available: [f32; 2], dpi: f32) -> Zoom {
+        let fit = Zoom::fit_scale(pixels, available, dpi);
+        let [w, h] = pixels.map(|n| (n as f32 * fit).ceil());
+        let area = [
+            w.max(MIN_CANVAS[0]).min(available[0]),
+            h.max(MIN_CANVAS[1]).min(available[1]),
+        ];
+        Zoom::new(pixels, area, fit, dpi)
+    }
+
+    #[test]
+    fn tall_image_on_a_500_percent_portrait_display_keeps_full_detail() {
+        let dpi = 5.;
+        let mut z = fitted([2000, 20000], [520., 880.], dpi);
+        assert_eq!(z.area[0], 328.);
+        z.zoom([164., z.area[1] / 2.], None);
+        assert_eq!(z.scale * dpi, 1.);
+        let ([_, _, width, height], limit) = z.detail([160, 1600]).unwrap();
+        assert_eq!([width, height], [1640, 3600]);
+        assert_eq!(limit, height);
+    }
+
+    #[test]
+    fn narrow_source_or_screen_keeps_the_original_fitted_height() {
+        for (width, available) in [(1200, 520.), (2000, 280.)] {
+            let z = fitted([width, 20000], [available, 880.], 5.);
+            assert_eq!(z.area[1], 818.);
+        }
+    }
+
     #[test]
     fn actual_size_never_downsamples_a_large_viewport() {
-        for dpi in [1.25, 2., 2.5, 3., 4., 5.] {
-            for pixels in [[8064, 6048], [20000, 1200], [1200, 20000], [7000, 7000]] {
-                let fit = Zoom::fit_scale(pixels, [1440., 1080.], dpi);
-                let [w, h] = pixels.map(|n| (n as f32 * fit).ceil());
-                let mut z = Zoom::new(pixels, [w.max(328.), h.max(108.)], fit, dpi);
+        for dpi in [1.25, 2., 2.5, 3., 4., 4.5, 4.75, 5.] {
+            for pixels in [
+                [8064, 6048],
+                [20000, 1200],
+                [1200, 20000],
+                [2000, 20000],
+                [7000, 7000],
+            ] {
+                let mut z = fitted(pixels, [1440., 1080.], dpi);
                 z.zoom([231.5, 147.3], None);
                 let ([_, _, width, height], limit) = z.detail([1600, 1600]).unwrap();
                 assert_eq!(limit, width.max(height));

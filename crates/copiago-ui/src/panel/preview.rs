@@ -1,5 +1,5 @@
 //! A modal layer on the existing history popup. All geometry is in DIPs.
-use crate::zoom::Zoom;
+use crate::zoom::{MIN_CANVAS, Zoom};
 use copiago_core::{history::Source, i18n::Language, tr};
 use windows::{
     UI::Composition::{CompositionStretch, CompositionSurfaceBrush, ContainerVisual, SpriteVisual},
@@ -105,8 +105,10 @@ fn layout(available: Vector2, width: u32, height: u32, dpi: f32) -> (PopupBounds
     let scale = Zoom::fit_scale([width, height], [area.X, area.Y], dpi);
     let (w, h) = (w * scale, h * scale);
     let bounds = PopupBounds::new(
-        (w + 2.0 * PAD).ceil().max(360.0).min(available.X),
-        (h + HEADER + PAD).ceil().max(180.0).min(available.Y),
+        (w.max(MIN_CANVAS[0]) + 2.0 * PAD).ceil().min(available.X),
+        (h.max(MIN_CANVAS[1]) + HEADER + PAD)
+            .ceil()
+            .min(available.Y),
         24.0,
     );
     let left = (bounds.width - w) / 2.0;
@@ -439,6 +441,16 @@ mod tests {
                 assert!(image.y >= HEADER - 0.01 && image.bottom() <= card.height - PAD + 0.01);
                 assert!((image.width / image.height - w as f32 / h as f32).abs() < 0.001);
             }
+        }
+    }
+
+    #[test]
+    fn portrait_card_keeps_its_minimum_width_and_only_shortens_oversized_crops() {
+        let available = Vector2::new(552., 952.);
+        for (width, dpi, height) in [(2000, 5., 720.), (1200, 5., 818.), (2000, 4., 880.)] {
+            let (card, _) = layout(available, width, 20000, dpi);
+            assert_eq!(card.width, 360.);
+            assert_eq!(card.height - HEADER - PAD, height);
         }
     }
 

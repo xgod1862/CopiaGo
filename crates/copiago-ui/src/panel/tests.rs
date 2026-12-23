@@ -430,6 +430,8 @@ fn open_file_hits_only_the_icon_or_title_and_keeps_actions_separate() -> Result<
         per_item: true,
         can_act: true,
         retry_zip: false,
+        update_shortcut: false,
+        origin: None,
         finished: true,
         cancelled: false,
         note: None,

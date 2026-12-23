@@ -112,7 +112,10 @@ impl Host<'_> {
         };
         let mut saved = 0;
         let mut failed = 0;
+        let final_download = batch.final_download_result();
+        let mut save_failed = final_download == Some(SaveResult::Failed);
         let mut unknown = 0;
+        let mut delivery_unknown = false;
         let mut pending = 0;
         let paths = std::sync::Arc::make_mut(&mut request.paths);
         for (i, (_, result)) in batch.results().enumerate() {
@@ -121,12 +124,28 @@ impl Host<'_> {
                     saved += 1;
                     paths[i] = PathBuf::new();
                 }
-                ItemResult::Failed => failed += 1,
-                ItemResult::Unconfirmed => unknown += 1,
+                ItemResult::Failed | ItemResult::SaveFailed => {
+                    failed += 1;
+                    save_failed |= result == ItemResult::SaveFailed;
+                }
+                ItemResult::Unconfirmed | ItemResult::SaveUnconfirmed => {
+                    unknown += 1;
+                    delivery_unknown |= result == ItemResult::Unconfirmed;
+                }
                 ItemResult::Pending => pending += 1,
             }
         }
         let retry = batch.retry_selection().map(Retry::Item);
+        if retry.is_some()
+            && matches!(phase, Phase::Upload(_))
+            && !self.phone.sender.track.follows(id)
+            && !matches!(cause, "history_removed" | "target_or_mode_changed")
+        {
+            self.phone
+                .sender
+                .track
+                .recover(id, request, Some(batch), &self.history_page, false);
+        }
         let mut notice = message!(
             "已保存 {saved} · 失败 {failed} · 未确认 {unknown} · 未开始 {pending}",
             saved = saved,
@@ -138,10 +157,25 @@ impl Host<'_> {
         // failure. Only a rejected local source has a known failing index.
         if unknown > 0 {
             notice = message!(
-                "请先在 iPhone 上核对未确认项，仅重试缺失文件 · {summary}",
-                summary = notice
+                "{a} · {b}",
+                a = upload::unconfirmed(!delivery_unknown),
+                b = notice
             );
         }
+        // A dropped receipt exchange does not mean the file transfer failed.
+        // Other items may still have an explicit negative save report.
+        let reason = reason.filter(|_| {
+            !(cause == "disconnected"
+                && (final_download.is_some() || batch.current().is_some_and(|(_, _, sent)| sent)))
+        });
+        let reason = if save_failed {
+            Some(match reason {
+                Some(reason) => message!("{a} · {b}", a = reason, b = upload::save_failed()),
+                None => upload::save_failed(),
+            })
+        } else {
+            reason
+        };
         let rejected = matches!(phase, Phase::Preparing(_))
             .then(|| batch.rejected_source())
             .flatten();
@@ -152,7 +186,7 @@ impl Host<'_> {
         );
         if let Some(reason) = reason
             && retry.is_some()
-            && (unknown == 0 || stage == "prepare" || cause == "no_request" || cause == "failed")
+            && (unknown == 0 || cause != "cancelled")
         {
             notice = if let Some(i) = rejected {
                 message!(
@@ -181,12 +215,16 @@ impl Host<'_> {
                 SendMark::Saved
             } else if saved > 0 {
                 SendMark::PartiallySaved
-            } else if unknown > 0 {
+            } else if delivery_unknown {
                 SendMark::DeliveryUnconfirmed
+            } else if unknown > 0 {
+                SendMark::SaveUnconfirmed
+            } else if save_failed {
+                SendMark::SaveFailed
             } else {
                 SendMark::Failed
             };
-            if retry.is_some() && cause != "cancelled" {
+            if retry.is_some() && cause != "cancelled" && !self.phone.sender.track.follows(id) {
                 self.history_page.file_warning(row, mark, notice.clone());
             } else {
                 self.history_page.mark_send(row, mark);

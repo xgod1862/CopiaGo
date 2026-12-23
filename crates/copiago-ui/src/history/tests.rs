@@ -36,6 +36,8 @@ fn card(task: u64, per_item: bool, finished: bool, rows: Vec<Row>) -> Card {
         note: None,
         per_item,
         retry_zip: false,
+        update_shortcut: false,
+        origin: None,
         finished,
         cancelled: false,
         can_act: true,
@@ -280,6 +282,38 @@ fn pinned_cancel_belongs_to_the_running_task_only() {
     active.finished = true;
     page.upsert_card(active);
     assert_eq!(page.activate(cancel, Instant::now()), None);
+}
+
+#[test]
+fn shortcut_update_is_not_cancel_and_expires_with_the_original_file_revision() {
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut pc = history(&[21], true);
+    pc.entries[0].kind = "pc_files".into();
+    page.set_entries(HistoryList::default(), pc);
+    let source = HistoryRowId {
+        source: Source::Pc,
+        id: 21,
+    };
+    let mut failed = card(44, true, true, vec![row(RowState::NotStarted); 2]);
+    failed.origin = Some((source, page.file_revision(source).unwrap()));
+    failed.can_act = false; // An offline phone need not reconnect to show the QR.
+    let update = HistoryAction::UpdateShortcut(44);
+    let target = HistoryTarget::Action(update);
+    page.upsert_card(failed.clone());
+    assert_eq!(page.activate(target, now), None);
+    failed.update_shortcut = true;
+    page.upsert_card(failed.clone());
+    assert_eq!(page.activate(target, now), Some(update));
+    assert_eq!(page.activate(HistoryTarget::CancelBatch(44), now), None);
+
+    let mut replacement = history(&[21], true);
+    replacement.entries[0].kind = "pc_files".into();
+    replacement.entries[0].preview = b"different files".to_vec();
+    page.set_entries(HistoryList::default(), replacement);
+    page.upsert_card(failed); // A delayed refresh must not revive a retired card.
+    assert!(page.card(1).is_none());
+    assert_eq!(page.activate(target, now), None);
 }
 
 #[test]

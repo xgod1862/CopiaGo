@@ -817,15 +817,33 @@ fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
         ..Default::default()
     });
     page.upsert_card(card(7, false, false, vec![row(RowState::Failed)]));
-    page.set_offer(Some(HistoryOffer {
-        id: 9,
-        name: "sample.txt".into(),
-        metadata: String::new(),
-        reason: Message::new(""),
-        busy: false,
-        downloaded: false,
-        percent: None,
-    }));
+    page.set_offers(vec![
+        HistoryOffer {
+            id: 8,
+            name: "already-downloaded.txt".into(),
+            metadata: String::new(),
+            reason: Message::new(""),
+            busy: false,
+            downloaded: true,
+            percent: None,
+        },
+        HistoryOffer {
+            id: 9,
+            name: "sample.txt".into(),
+            metadata: String::new(),
+            reason: Message::new(""),
+            busy: false,
+            downloaded: false,
+            percent: None,
+        },
+    ]);
+    for id in [8, 9] {
+        let action = HistoryAction::RespondToOffer { id, accept: true };
+        assert_eq!(
+            page.activate(HistoryTarget::Action(action), now),
+            Some(action)
+        );
+    }
     page.activate(HistoryTarget::Content(ContentFilter::Text), now);
     assert!(page.stream().is_empty());
     assert_eq!(page.upload_without_card(), Some(7));
@@ -839,6 +857,7 @@ fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
         page.activate(HistoryTarget::Filter(source), now);
         let items = page.stream();
         assert_eq!(items.iter().any(|item| item.key == Key::Batch(1)), batch);
+        assert_eq!(items.iter().any(|item| item.key == Key::Offer(8)), incoming);
         assert_eq!(items.iter().any(|item| item.key == Key::Offer(9)), incoming);
     }
 }

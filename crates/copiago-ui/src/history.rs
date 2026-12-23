@@ -443,8 +443,7 @@ pub struct HistoryPage {
     file_hint: Option<(HistoryRowId, u64, FileHint)>,
     pub(crate) shortcut_id: copiago_core::shortcut::ShortcutId,
     shortcut_revision: u64,
-    offer: Option<HistoryOffer>,
-    offer_at: Option<NaiveDateTime>,
+    offers: Vec<(HistoryOffer, NaiveDateTime)>,
     update: Option<UpdateState>,
     update_tip: Option<u64>,
     last_banner: Option<Banner>,
@@ -480,8 +479,7 @@ impl HistoryPage {
             file_hint: None,
             shortcut_id: copiago_core::shortcut::ShortcutId::BUILTIN,
             shortcut_revision: 0,
-            offer: None,
-            offer_at: None,
+            offers: Vec::new(),
             update: None,
             update_tip: None,
             last_banner: None,
@@ -692,15 +690,27 @@ impl HistoryPage {
         Some(since + Duration::from_secs(next))
     }
 
-    pub fn set_offer(&mut self, offer: Option<HistoryOffer>) {
-        if offer.as_ref().map(|o| o.id) != self.offer.as_ref().map(|o| o.id) {
-            self.offer_at = offer.as_ref().map(|_| local_now());
-        }
-        self.offer = offer;
+    /// Keep in-progress transfers and local retries on their own stream rows.
+    /// Refreshing a progress label must not move the row under the pointer.
+    pub fn set_offers(&mut self, offers: Vec<HistoryOffer>) {
+        self.offers = offers
+            .into_iter()
+            .map(|offer| {
+                let at = self
+                    .offers
+                    .iter()
+                    .find(|(old, _)| old.id == offer.id)
+                    .map_or_else(local_now, |(_, at)| *at);
+                (offer, at)
+            })
+            .collect();
     }
 
-    pub fn offer(&self) -> Option<&HistoryOffer> {
-        self.offer.as_ref()
+    pub fn offer(&self, id: u64) -> Option<&HistoryOffer> {
+        self.offers
+            .iter()
+            .find(|(offer, _)| offer.id == id)
+            .map(|(offer, _)| offer)
     }
 
     /// The footer names the update step; clicking it opens the update card in Settings.
@@ -1026,14 +1036,12 @@ impl HistoryPage {
                 revision: entry.revision,
             }))
             .collect();
-        if self.accepts_kind("file")
-            && let (Some(offer), Some(at)) = (&self.offer, self.offer_at)
-        {
-            events.push(EventRef {
+        if self.accepts_kind("file") {
+            events.extend(self.offers.iter().map(|(offer, at)| EventRef {
                 key: Key::Offer(offer.id),
-                at,
+                at: *at,
                 revision: offer_revision(offer),
-            });
+            }));
         }
         stream::build(entries, &events, self.filter)
     }
@@ -1500,10 +1508,9 @@ impl HistoryPage {
                     && self.send_mark_for(id) != Some(SendMark::Sending)
             }
             HistoryAction::Enable(source) => !self.list(source).enabled,
-            HistoryAction::RespondToOffer { id, .. } => self
-                .offer
-                .as_ref()
-                .is_some_and(|offer| offer.id == id && !offer.busy),
+            HistoryAction::RespondToOffer { id, .. } => {
+                self.offer(id).is_some_and(|offer| !offer.busy)
+            }
             HistoryAction::FileHint(a) => self.current_file_hint().is_some_and(|hint| {
                 hint.action() == a
                     || a == FileHintAction::Dismiss

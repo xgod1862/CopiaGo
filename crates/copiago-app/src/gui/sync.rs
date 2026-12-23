@@ -88,7 +88,7 @@ pub(super) struct FileUi {
     active: Option<Transfer>,
     /// A confirmed download is local now. New phone copies and disconnects
     /// invalidate the remote offer, not this explicit clipboard retry.
-    downloaded: Option<Downloaded>,
+    downloaded: Vec<Downloaded>,
 }
 
 struct Downloaded {
@@ -205,7 +205,22 @@ impl FileUi {
         true
     }
 
-    pub fn presentation(&self, language: Language) -> Option<HistoryOffer> {
+    /// A retained file is independent of later remote offers, even from the same phone.
+    pub fn presentations(&self, language: Language) -> impl Iterator<Item = HistoryOffer> + '_ {
+        self.remote_offer(language)
+            .into_iter()
+            .chain(self.downloaded.iter().map(|file| HistoryOffer {
+                id: file.id,
+                name: file.name.clone(),
+                metadata: human_size(file.bytes),
+                reason: message!("文件已下载，未放入剪贴板。点「复制」即可使用"),
+                busy: false,
+                downloaded: true,
+                percent: None,
+            }))
+    }
+
+    fn remote_offer(&self, language: Language) -> Option<HistoryOffer> {
         if let Some(active) = &self.active
             && !active.replaced
             && let Some(progress) = &active.progress
@@ -224,17 +239,6 @@ impl FileUi {
             });
         }
 
-        if let Some(file) = &self.downloaded {
-            return Some(HistoryOffer {
-                id: file.id,
-                name: file.name.clone(),
-                metadata: human_size(file.bytes),
-                reason: message!("文件已下载，未放入剪贴板。点「复制」即可使用"),
-                busy: false,
-                downloaded: true,
-                percent: None,
-            });
-        }
         let waiting = self.waiting.as_ref()?;
         let size = size_message(waiting.offer.size).render(language);
         let extension = waiting
@@ -265,8 +269,9 @@ impl FileUi {
             "「{name}」已下载，未放入剪贴板。需要时可在面板中点「复制」",
             name = short_name(&name)
         );
-        self.downloaded = Some(Downloaded {
-            id: self.allocate_id(),
+        let id = self.allocate_id();
+        self.downloaded.push(Downloaded {
+            id,
             name,
             location: file
                 .location()
@@ -1461,11 +1466,11 @@ impl Host<'_> {
             .phone
             .offer
             .downloaded
-            .as_ref()
-            .filter(|file| file.id == id)
+            .iter()
+            .find(|file| file.id == id)
         {
             if !accept {
-                self.phone.offer.downloaded = None;
+                self.phone.offer.downloaded.retain(|file| file.id != id);
                 return;
             }
             // Keep the retry available until publication succeeds. It is a
@@ -1494,23 +1499,36 @@ impl Host<'_> {
                         {
                             return;
                         }
-                        let Some(local) =
-                            owner.phone.offer.downloaded.take_if(|file| file.id == id)
+                        let Some(index) = owner
+                            .phone
+                            .offer
+                            .downloaded
+                            .iter()
+                            .position(|file| file.id == id)
                         else {
                             return;
                         };
-                        let Ok(prepared) = result else {
-                            owner.set_status(message!("文件不可用或无法访问"), StatusTone::Warning);
-                            return;
+                        let prepared = match result {
+                            Ok(prepared) => prepared,
+                            Err(err) => {
+                                if err.kind() == io::ErrorKind::NotFound {
+                                    owner.phone.offer.downloaded.remove(index);
+                                }
+                                owner.set_status(
+                                    message!("文件不可用或无法访问"),
+                                    StatusTone::Warning,
+                                );
+                                return;
+                            }
                         };
                         if owner.publish_history_files(prepared, copy.sequence).is_ok() {
+                            owner.phone.offer.downloaded.remove(index);
                             owner.set_status(message!("已复制"), StatusTone::Success);
                         } else {
                             let notice = message!(
                                 "无法把「{name}」放进电脑剪贴板",
-                                name = short_name(&local.name)
+                                name = short_name(&owner.phone.offer.downloaded[index].name)
                             );
-                            owner.phone.offer.downloaded = Some(local);
                             owner.set_status(notice, StatusTone::Warning);
                         }
                     })
@@ -2117,10 +2135,17 @@ fn confirmed_download_keeps_a_local_copy_action_across_pause_and_resume() {
     control.set_paused(false);
     assert!(transfer.needs_local_retry(control.current()));
     assert_eq!(ui.stop_automatic(), None);
-    let action = ui.presentation(Language::ZhCn).unwrap();
+    let action = ui.presentations(Language::ZhCn).next().unwrap();
     assert!(action.downloaded && !action.busy);
     assert_ne!(action.id, id);
-    let local = ui.downloaded.take_if(|file| file.id == action.id).unwrap();
+    let other = files::restore_received(&root, "second.pdf", b"more").unwrap();
+    ui.retain_download("second.pdf".into(), other);
+    assert_eq!(ui.presentations(Language::ZhCn).count(), 2);
+    let local = ui
+        .downloaded
+        .iter()
+        .find(|file| file.id == action.id)
+        .unwrap();
     let reopened = files::open_received(&root, &local.location).unwrap();
     assert_eq!(std::fs::read(reopened.path()).unwrap(), b"downloaded");
     drop(reopened);

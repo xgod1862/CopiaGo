@@ -70,6 +70,8 @@ pub enum HistoryAction {
     OpenFile(FileTarget),
     LoadText(HistoryRowId),
     ChooseFiles,
+    /// Pick new sources for the original task's phone, never a new recipient.
+    ReselectFiles(u64, usize),
     RetryFile(u64),
     RetryItem(u64, usize),
     FileHint(FileHintAction),
@@ -351,6 +353,7 @@ pub enum SendMark {
     Sent,
     Saved,
     PartiallySaved,
+    CheckBatch,
     SaveFailed,
     SaveUnconfirmed,
     DeliveryUnconfirmed,
@@ -1401,7 +1404,7 @@ impl HistoryPage {
             HistoryTarget::CardRow(card, index) => {
                 let card = self.card(card)?;
                 let action = match card.row_action(index)? {
-                    RowAction::Reselect => HistoryAction::ChooseFiles,
+                    RowAction::Reselect => HistoryAction::ReselectFiles(card.task, index),
                     _ if card.per_item => HistoryAction::RetryItem(card.task, index),
                     _ => HistoryAction::RetryFile(card.task),
                 };
@@ -1484,8 +1487,15 @@ impl HistoryPage {
                 .as_ref()
                 .is_some_and(|r| !r.checked.is_empty()),
             HistoryAction::ChooseFiles => true,
+            HistoryAction::ReselectFiles(id, i) => card(id).is_some_and(|card| {
+                card.row_action(i) == Some(RowAction::Reselect)
+                    && card.action_enabled(RowAction::Reselect)
+            }),
             HistoryAction::RetryFile(id) => card(id).is_some_and(|card| {
-                !card.per_item && card.row_action(0).is_some_and(|a| card.action_enabled(a))
+                !card.per_item
+                    && card
+                        .row_action(0)
+                        .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
             HistoryAction::RetryItem(id, i) => card(id).is_some_and(|card| {
                 card.per_item

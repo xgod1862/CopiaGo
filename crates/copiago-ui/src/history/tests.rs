@@ -514,8 +514,31 @@ fn rows_wait_for_the_batch_to_finish_and_rejected_names_reselect() {
     ));
     assert_eq!(
         page.activate(HistoryTarget::CardRow(1, 0), now),
-        Some(HistoryAction::ChooseFiles)
+        Some(HistoryAction::ReselectFiles(7, 0))
     );
+}
+
+#[test]
+fn reselect_keeps_the_original_task_even_when_only_another_phone_can_send() {
+    let now = Instant::now();
+    for state in [RowState::SaveUnconfirmed, RowState::Unconfirmed] {
+        let mut page = HistoryPage::new(Language::ZhCn);
+        let mut offline = card(7, false, true, vec![row(state)]);
+        offline.can_act = false;
+        page.upsert_phone_card(10, offline);
+        let mut online = card(8, false, true, vec![row(RowState::Failed)]);
+        online.id = 2;
+        page.upsert_phone_card(20, online);
+        let target = HistoryTarget::CardRow(1, 0);
+        assert_eq!(
+            page.activate(target, now),
+            Some(HistoryAction::ReselectFiles(7, 0))
+        );
+        assert!(!page.can_activate(HistoryAction::RetryFile(7)));
+        page.retire_phone(10);
+        assert_eq!(page.activate(target, now), None);
+        assert!(!page.can_activate(HistoryAction::ReselectFiles(7, 0)));
+    }
 }
 
 #[test]

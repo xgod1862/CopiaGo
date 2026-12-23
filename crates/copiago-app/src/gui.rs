@@ -134,6 +134,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
     );
     let composition = OnceCell::new();
     let mut host = Host {
+        window: &window,
         history: History::new(&data_dir),
         data_dir,
         pause,
@@ -191,7 +192,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         host.show(Screen::History, Instant::now(), "startup");
     }
 
-    let result = host.message_loop(&window, launch.instance.activation_handle(), &monitor);
+    let result = host.message_loop(launch.instance.activation_handle(), &monitor);
     // Release desktop resources before stopping the workers.
     drop(host.clipboard);
     host.images.shutdown();
@@ -208,6 +209,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
 }
 
 struct Host<'a> {
+    window: &'a Window,
     data_dir: PathBuf,
     pause: SyncPause,
     clipboard: Clipboard,
@@ -249,10 +251,10 @@ struct Host<'a> {
 impl Host<'_> {
     fn message_loop(
         &mut self,
-        window: &Window,
         activation: windows_sys::Win32::Foundation::HANDLE,
         monitor: &watchdog::Watchdog,
     ) -> io::Result<()> {
+        let window = self.window;
         loop {
             if self.quit {
                 // The installer is replacing this executable, or the user is about to

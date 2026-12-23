@@ -18,6 +18,9 @@ pub(super) enum Operation {
     Relay(i64),
     CopyHistory,
     ReadWindows,
+    /// A paused copy has no automatic recipients. A new send after resume
+    /// must not cancel its already captured local history during decoding.
+    PausedHistory,
     SendHistory,
     Preview,
 }
@@ -299,6 +302,27 @@ mod tests {
             }
             assert!(queue.pending() && start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn resumed_copy_keeps_captured_paused_history_but_clear_invalidates_it() {
+        for clear in [false, true] {
+            let mut queue = Queue::new(WindowWaker::default());
+            let revision = queue.history_revision(Source::Pc);
+            queue.push(Operation::PausedHistory, Box::new(move || revision));
+            assert_eq!(queue.poll().unwrap(), None);
+            queue.cancel_automatic();
+            queue.cancel(Operation::ReadWindows);
+            queue.push(Operation::ReadWindows, Box::new(|| 99));
+            if clear {
+                queue.invalidate_history(Source::Pc);
+            }
+            assert_eq!(
+                next(&mut queue) == queue.history_revision(Source::Pc),
+                !clear
+            );
+            assert_eq!(next(&mut queue), 99);
         }
     }
 

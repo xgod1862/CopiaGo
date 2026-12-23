@@ -318,6 +318,33 @@ mod tests {
     }
 
     #[test]
+    fn open_shortcut_row_replaces_its_qr_after_refresh() -> Result<()> {
+        let _thread = CompositionThread::new()?;
+        let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;
+        let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
+        let fixture = crate::settings_page::tests::Fixture::new();
+        let mut state = SettingsState::load(fixture.path(), "test");
+        let now = Instant::now();
+        state.activate(SettingsAction::ShowFileShortcut, now);
+        let mut view = SettingsView::new(&scene, &animator, &state, SettingsScreen::Settings, now)?;
+        let first = |view: &SettingsView| {
+            let row = view
+                .body
+                .blocks
+                .iter()
+                .find(|b| b.key == "file:None:detail:true")
+                .unwrap();
+            row.layer.Children()?.First()?.Current()
+        };
+        let original = first(&view)?;
+        state.shortcut_id = crate::shortcut::test_id();
+        view.update(&scene, &animator, &state, now)?;
+        assert_ne!(original, first(&view)?);
+        assert!(state.shortcut_setup && !state.settings().file_shortcut);
+        Ok(())
+    }
+
+    #[test]
     fn retained_phone_rows_do_not_cross_on_reversal_switch_or_shortcut_setup() -> Result<()> {
         let _thread = CompositionThread::new()?;
         let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;

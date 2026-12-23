@@ -410,6 +410,8 @@ pub struct HistoryPage {
     // A saved pairing may fail before the first connection. It has no disconnect tip.
     initial_wait: Option<Instant>,
     file_hint: Option<(HistoryRowId, u64, FileHint)>,
+    pub(crate) shortcut_id: copiago_core::shortcut::ShortcutId,
+    shortcut_revision: u64,
     offer: Option<HistoryOffer>,
     offer_at: Option<NaiveDateTime>,
     update: Option<UpdateState>,
@@ -445,6 +447,8 @@ impl HistoryPage {
             disconnected_at: None,
             initial_wait: None,
             file_hint: None,
+            shortcut_id: copiago_core::shortcut::ShortcutId::BUILTIN,
+            shortcut_revision: 0,
             offer: None,
             offer_at: None,
             update: None,
@@ -980,6 +984,15 @@ impl HistoryPage {
         stream::build(entries, &events, self.filter)
     }
 
+    /// Invalidate only a visible installation QR, never the underlying record
+    /// revision that binds file actions and pending send results to this row.
+    pub fn set_shortcut_id(&mut self, id: copiago_core::shortcut::ShortcutId) {
+        if self.shortcut_id != id {
+            self.shortcut_id = id;
+            self.shortcut_revision += 1;
+        }
+    }
+
     /// Repaint a row when its content or any per-row mark changes.
     fn row_revision(&self, id: HistoryRowId) -> u64 {
         let Some(record) = self.record(id) else {
@@ -1007,6 +1020,9 @@ impl HistoryPage {
         }
         if let Some((_, _, hint)) = self.file_hint.filter(|(row, _, _)| *row == id) {
             hash ^= 1024 + hint as u64 * 2048;
+            if hint.shows_qr() {
+                hash ^= self.shortcut_revision.rotate_left(48);
+            }
         }
         hash
     }

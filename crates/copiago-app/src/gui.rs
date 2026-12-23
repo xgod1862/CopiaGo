@@ -177,6 +177,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         host.clipboard.sequence_number(),
     );
     host.report_pause_error();
+    host.publish_update();
     host.publish();
     diagnostic::event(format_args!(
         "event=ready paired={paired} pc_history={} file_shortcut={} notifications={}",
@@ -694,7 +695,7 @@ impl Host<'_> {
             .notify(&message.render(self.phone.settings.language()), kind);
     }
 
-    /// A release check, the Save As dialog or a download made progress.
+    /// An app or shortcut check, the Save As dialog or a download made progress.
     fn update_event(&mut self, now: Instant) {
         let event = self.updater.poll();
         self.publish_update();
@@ -713,6 +714,9 @@ impl Host<'_> {
     }
 
     fn publish_update(&mut self) {
+        let id = self.updater.shortcut.id();
+        self.history_page.set_shortcut_id(id);
+        self.phone.settings.shortcut_id = id;
         let update = self.updater.state();
         self.history_page.set_update(update.as_ref());
         self.phone.settings.set_update(update);

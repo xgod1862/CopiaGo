@@ -193,8 +193,8 @@ impl Host<'_> {
                     .phones()
                     .find(|p| {
                         p.offer
-                            .presentation(p.settings.language())
-                            .is_some_and(|o| o.id == id)
+                            .presentations(p.settings.language())
+                            .any(|o| o.id == id)
                     })
                     .map(|p| p.key);
                 if let Some(key) = owner {

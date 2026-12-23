@@ -581,21 +581,27 @@ impl Host<'_> {
             can_retry: self.phone.settings.can_activate(SettingsAction::Retry),
         });
         let filter = self.history_page.device_filter();
-        let mut offers = self
+        let mut offers = Vec::new();
+        for phone in self
             .phones()
             .filter(|p| filter.is_none_or(|key| p.key == key))
-            .filter_map(|p| {
-                let mut offer = p.offer.presentation(language)?;
+        {
+            for mut offer in phone.offer.presentations(language) {
                 if multi
-                    && let Some(view) = self.phone.settings.phones.iter().find(|v| v.key == p.key)
+                    && let Some(view) = self
+                        .phone
+                        .settings
+                        .phones
+                        .iter()
+                        .find(|v| v.key == phone.key)
                 {
                     offer.metadata = format!("{} · {}", view.title, offer.metadata);
                 }
-                Some(offer)
-            })
-            .collect::<Vec<_>>();
-        offers.sort_by_key(|o| (o.busy, o.id));
-        self.history_page.set_offer(offers.into_iter().next());
+                offers.push(offer);
+            }
+        }
+        offers.sort_by_key(|o| o.id);
+        self.history_page.set_offers(offers);
         self.publish_card();
         for key in self.peers.keys().copied().collect::<Vec<_>>() {
             self.with_phone(key, |h| h.publish_card());

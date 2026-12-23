@@ -511,6 +511,7 @@ ZIP 已保存，请在 iPhone 上轻点解压	ZIP saved. Tap it on your iPhone t
 已保存「{name}」· 可直接粘贴{note}	Saved {name} · Ready to paste{note}
 已保存到接收时的文件夹：{path}{note}	Saved to the original receive folder: {path}{note}
 已保存「{name}」，未写入剪贴板。可在设置 → 接收文件夹中查看{note}	Saved {name}, but not copied to the clipboard. See Settings → Receive folder{note}
+「{name}」未保存。出于安全考虑，不支持保存此文件名或类型	{name} was not saved. For security reasons, this file name or type is not supported.
 「{name}」未保存。请检查磁盘连接、空间和权限，或在设置 → 接收文件夹中重新选择，再从手机复制	{name} was not saved. Check the drive, free space and permissions, or choose another folder in Settings → Receive folder, then copy again on iPhone.
 请先完成文件选择	Finish selecting files first.
 无法打开文件选择窗口，请重试	Could not open the file picker. Try again.

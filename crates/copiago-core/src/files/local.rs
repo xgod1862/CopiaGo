@@ -44,6 +44,20 @@ impl LocalFile {
         })
     }
 
+    /// Restore the recorded identity without probing a possibly sleeping drive.
+    /// Only `pin` and `with_path` may expose the path, after checking it again.
+    pub(crate) fn from_history(path: &Path, identity: Identity) -> Option<Self> {
+        local_syntax(path).then(|| Self {
+            path: path.to_owned(),
+            identity,
+        })
+    }
+
+    /// Display name only; does not imply the file is currently available.
+    pub fn file_name(&self) -> &std::ffi::OsStr {
+        self.path.file_name().expect("literal local file path")
+    }
+
     /// Bind a published copy to the still-exclusive writer, not a fresh path lookup.
     pub(super) fn published(path: &Path, file: &File) -> io::Result<Self> {
         Ok(Self {

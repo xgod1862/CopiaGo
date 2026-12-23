@@ -90,7 +90,11 @@ pub(super) fn saved(blob: &[u8]) -> Option<FileItem> {
         return None;
     };
     let path = Path::new(location.as_deref()?.strip_prefix(SAVED)?);
-    Some(item(path, Some(Some(*id))))
+    let file = LocalFile::from_history(path, *id)?;
+    Some(FileItem {
+        name: file.file_name().to_string_lossy().into_owned(),
+        local: Some(file),
+    })
 }
 
 pub(super) fn phone(data_dir: &Path, location: &[u8], blob: &[u8]) -> Vec<FileItem> {

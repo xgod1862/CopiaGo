@@ -762,8 +762,7 @@ impl HistoryPage {
         )))
     }
 
-    /// A copy can reuse a single original only if its recorded identity
-    /// was still valid when the history row was loaded.
+    /// The copy worker must revalidate the recorded identity before reuse.
     pub fn single_local_file(
         &self,
         row: HistoryRowId,

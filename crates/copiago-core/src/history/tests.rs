@@ -257,9 +257,16 @@ fn saved_receipts_remain_bound_to_the_published_file_at_any_size() -> io::Result
         let unavailable = || -> io::Result<()> {
             let entries = history.entries(Source::Phone)?;
             let item = entries.iter().find(|e| e.id == row.id).unwrap();
-            assert!(item.files[0].local.is_none());
-            assert!(history.get(row.id).is_err());
-            assert!(original.with_path(|_| panic!("wrong file")).is_err());
+            // Reading history restores only the recorded identity. Neither a
+            // missing drive nor a replacement can change what the worker pins.
+            let listed = item.files[0].local.as_ref().unwrap();
+            assert_eq!(listed, &original);
+            assert!(listed.with_path(|_| panic!("wrong file")).is_err());
+            let Some(StoredClip::Saved(copy)) = history.get(row.id)? else {
+                panic!("missing saved identity");
+            };
+            assert_eq!(copy, original);
+            assert!(copy.pin().is_err());
             Ok(())
         };
         unavailable()?;

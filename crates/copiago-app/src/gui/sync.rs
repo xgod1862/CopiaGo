@@ -1587,6 +1587,10 @@ impl Host<'_> {
                     FileTransferError::Busy => {
                         message!("还有一个文件正在同步，请等它完成后再试")
                     }
+                    FileTransferError::UnsupportedFileType => message!(
+                        "「{name}」未保存。出于安全考虑，不支持保存此文件名或类型",
+                        name = &name
+                    ),
                     FileTransferError::Destination if active.save_requested => message!(
                         "「{name}」未保存。请检查磁盘连接、空间和权限，或在设置 → 接收文件夹中重新选择，再从手机复制",
                         name = &name

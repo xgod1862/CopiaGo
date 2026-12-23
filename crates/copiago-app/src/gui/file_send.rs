@@ -359,28 +359,16 @@ impl Host<'_> {
     }
 
     pub(super) fn send_to_phone(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
-        self.send_checked(row, paths, None);
+        self.send_request(Request::new(row, paths, Mode::Manual));
     }
 
-    pub(super) fn send_checked(
-        &mut self,
-        row: Option<HistoryRowId>,
-        paths: Vec<PathBuf>,
-        saved: Option<SourceStamp>,
-    ) {
+    pub(super) fn send_request(&mut self, mut request: Request<HistoryRowId>) {
         let settings = self.phone.settings.settings();
-        let mode = if settings.file_shortcut && settings.unified_file_shortcut {
+        request.mode = if settings.file_shortcut && settings.unified_file_shortcut {
             Mode::Unified
         } else {
             Mode::new(settings.file_shortcut, settings.zip_single_file)
         };
-        let request = Request::new(row, paths, mode);
-        if let Some(stamp) = saved
-            && !request.verify_sources(vec![stamp])
-        {
-            self.report_send(message!("文件不可用或无法访问"));
-            return;
-        }
         self.start_file(request, None, None);
     }
 
@@ -476,7 +464,10 @@ impl Host<'_> {
             .name("file-send".into())
             .spawn(move || {
                 let mut last = None;
-                let result = if let Some(batch) = batch {
+                let mut request = request;
+                let result = if let Err(error) = resolve_saved(&mut request) {
+                    Err(error)
+                } else if let Some(batch) = batch {
                     batch::prepare(&request, &batch, || tx.is_closed())
                 } else if request.mode == Mode::Unified {
                     Err(PrepareError::Unsupported)
@@ -966,15 +957,19 @@ fn check_local_drive(path: &Path) -> Result<(), PrepareError> {
     Ok(())
 }
 
-/// Capture the send worker's expected version while history still holds
-/// the original identity pinned. Replacements before preparation must fail.
-pub(super) fn saved_source(
-    file: &copiago_core::files::local::LocalFile,
-) -> io::Result<(PathBuf, Option<SourceStamp>)> {
-    file.with_path(|path| {
-        let (_, stamp) = open_local(path, u64::MAX, false).map_err(|_| io::ErrorKind::NotFound)?;
-        Ok((path.to_owned(), Some(stamp)))
-    })?
+/// Resolve only the worker's copy. Capture the version under the original
+/// identity pin; all recipients, preparation modes and retries recheck it.
+fn resolve_saved(request: &mut Request<HistoryRowId>) -> Result<(), PrepareError> {
+    let Some(file) = &request.saved else {
+        return Ok(());
+    };
+    let pin = file.clone().pin()?;
+    let (_, stamp) = open_local(pin.path(), u64::MAX, false)?;
+    if !request.verify_sources(vec![stamp]) {
+        return Err(PrepareError::Changed);
+    }
+    request.paths = [pin.path().to_owned()].into();
+    Ok(())
 }
 
 /// Decide sharing before opening. A forced download must hold the same

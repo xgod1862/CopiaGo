@@ -262,12 +262,7 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
                     // require evidence of an oversized tile or alpha plane.
                     Err(heifer::Error::Hevc(heifer_hevc_dec::Error::Unimplemented(
                         "picture larger than the configured size limit",
-                    ))) if thumbnail
-                        && (grid.is_some_and(|g| g.tile_pixels > THUMBNAIL_PIXELS)
-                            || (info.has_alpha && oversized_alpha(bytes)?)) =>
-                    {
-                        embedded(bytes, w, h)?
-                    }
+                    ))) if thumbnail && exceeds_thumbnail_budget(bytes)? => embedded(bytes, w, h)?,
                     Err(_) => return Err(Failure::Invalid),
                 }
             }
@@ -300,28 +295,78 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
     Ok((image, original))
 }
 
-/// Only inspect the first alpha plane, using Heifer 1.9's auxiliary types.
-/// Avoid collecting and cloning metadata for all unrelated auxiliary images.
-fn oversized_alpha(bytes: &[u8]) -> Result<bool, Failure> {
+/// Only on a decoder size error: check both color and alpha pictures, including
+/// tiles of transparent grids (which don't use the opaque preview fast path).
+/// An oversized sibling must not mask a conflicting in-band SPS in another item.
+fn exceeds_thumbnail_budget(bytes: &[u8]) -> Result<bool, Failure> {
     use heifer_isobmff::boxes::Property;
     let file = HeifFile::parse(bytes).map_err(|_| Failure::Invalid)?;
-    for id in file.referencing_items(file.primary_id, b"auxl") {
-        let alpha = file
-            .item_properties(id)
-            .map_err(|_| Failure::Invalid)?
-            .any(|prop| {
-                matches!(prop, Property::AuxiliaryType(urn) if matches!(urn.as_str(),
-                "urn:mpeg:hevc:2015:auxid:1" | "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"))
-            });
-        if alpha {
-            let mut pixels = 0;
-            if let Some(config) = file.hevc_config(id).map_err(|_| Failure::Invalid)? {
-                inspect_sps(config, &mut pixels)?;
-            }
-            return Ok(pixels > THUMBNAIL_PIXELS);
+    let mut items = HashSet::from([file.primary_id]);
+    items.extend(file.referenced_items(file.primary_id, b"dimg"));
+    for reference in &file.references {
+        if reference.ref_type.0 != *b"auxl" || !reference.to.iter().any(|id| items.contains(id)) {
+            continue;
+        }
+        let mut properties = file
+            .item_properties(reference.from)
+            .map_err(|_| Failure::Invalid)?;
+        if properties.any(|prop| matches!(prop, Property::AuxiliaryType(urn) if matches!(
+            urn.as_str(), "urn:mpeg:hevc:2015:auxid:1" | "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+        ))) {
+            items.insert(reference.from);
+            items.extend(file.referenced_items(reference.from, b"dimg"));
         }
     }
-    Ok(false)
+    let mut pixels = 0;
+    let mut remaining = MAX_IMAGE_BYTES as u64;
+    let mut configs = HashSet::new();
+    for id in items {
+        let Some(config) = file.hevc_config(id).map_err(|_| Failure::Invalid)? else {
+            continue;
+        };
+        if configs.insert(std::ptr::from_ref(config)) {
+            inspect_sps(config, &mut pixels)?;
+        }
+        // Bound shared extents and repeated item references independently of
+        // the decoder. Inspect NAL headers only, never reconstruct a picture.
+        let size = file.stored_size(id).map_err(|_| Failure::Invalid)?;
+        remaining = remaining.checked_sub(size).ok_or(Failure::TooLarge)?;
+        let data = file.item_data(id).map_err(|_| Failure::Invalid)?;
+        validate_picture_headers(&data, config)?;
+    }
+    Ok(pixels > THUMBNAIL_PIXELS)
+}
+
+/// In hvc1 the configuration supplies the sequence parameter sets. A different
+/// SPS before the first slice can defeat the configured size check even for a
+/// tiny picture. Tolerate encoders repeating the same parameter set verbatim.
+fn validate_picture_headers(mut data: &[u8], config: &HevcConfig) -> Result<(), Failure> {
+    use heifer_hevc_dec::nal::{NalHeader, NalUnitType};
+    let width = usize::from(config.nal_length_size);
+    if !(1..=4).contains(&width) {
+        return Err(Failure::Invalid);
+    }
+    while !data.is_empty() {
+        let (prefix, rest) = data.split_at_checked(width).ok_or(Failure::Invalid)?;
+        let len = prefix
+            .iter()
+            .fold(0usize, |n, &byte| (n << 8) | usize::from(byte));
+        let (nal, rest) = rest.split_at_checked(len).ok_or(Failure::Invalid)?;
+        data = rest;
+        if nal.is_empty() {
+            continue;
+        }
+        let kind = NalHeader::parse(nal)
+            .map_err(|_| Failure::Invalid)?
+            .unit_type;
+        if kind.is_slice() {
+            break;
+        }
+        if kind == NalUnitType::Sps && !config.nal_units.iter().any(|set| set == nal) {
+            return Err(Failure::Invalid);
+        }
+    }
+    Ok(())
 }
 
 /// No bounded decode is possible without an embedded thumbnail. TooLarge
@@ -605,11 +650,55 @@ mod tests {
         let data = file.item_data(1).unwrap();
         assert_eq!(data[..4], ((data.len() - 4) as u32).to_be_bytes());
         units.push(data[4..].to_vec());
-        let mut writer = HeifWriter::new();
-        writer.add_image(&ImageSpec::new(64, 64, config, &units));
-        let broken = writer.finish();
-        for request in [Request::Full, Request::Thumbnail(48, 48)] {
-            assert_eq!(decode(&broken, request), Err(Failure::Invalid));
+        for with_alpha in [false, true] {
+            let mut writer = HeifWriter::new();
+            let primary = writer.add_image(&ImageSpec::new(64, 64, config.clone(), &units));
+            if with_alpha {
+                // A later, oversized auxiliary picture must not hide a corrupt primary.
+                let alpha = [file.item_data(2).unwrap()[4..].to_vec()];
+                writer.add_alpha(
+                    primary,
+                    &ImageSpec::new(
+                        1024,
+                        1024,
+                        file.hevc_config(2).unwrap().unwrap().clone(),
+                        &alpha,
+                    ),
+                );
+                let thumbnail = [file.item_data(4).unwrap()[4..].to_vec()];
+                let thumb = writer.add_image(&ImageSpec::new(64, 64, config.clone(), &thumbnail));
+                writer.add_reference(*b"thmb", thumb, &[primary]);
+            }
+            let broken = writer.finish();
+            for request in [Request::Full, Request::Thumbnail(48, 48)] {
+                assert_eq!(decode(&broken, request).err(), Some(Failure::Invalid));
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_grid_can_exceed_the_thumbnail_budget_on_its_color_tile() {
+        let file = HeifFile::parse(include_bytes!("image/fixtures/cropped-grid.heic")).unwrap();
+        let config = |id| file.hevc_config(id).unwrap().unwrap().clone();
+        let slices = |id| [file.item_data(id).unwrap()[4..].to_vec()];
+        for embedded in [false, true] {
+            let mut writer = HeifWriter::new();
+            let tile = writer.add_image(&ImageSpec::new(1024, 1024, config(2), &slices(2)));
+            let primary = writer.add_grid(1, 1, 1024, 1024, &[tile], None, None);
+            writer.set_primary(primary);
+            writer.add_alpha(primary, &ImageSpec::new(1024, 1024, config(1), &slices(1)));
+            if embedded {
+                let thumb = writer.add_image(&ImageSpec::new(64, 64, config(4), &slices(4)));
+                writer.add_reference(*b"thmb", thumb, &[primary]);
+            }
+            let bytes = writer.finish();
+            assert!(decode(&bytes, Request::Full).unwrap().0.has_alpha);
+            let result = decode(&bytes, Request::Thumbnail(96, 96));
+            if embedded {
+                assert_eq!(result.unwrap().0.width, 64);
+            } else {
+                assert_eq!(result.err(), Some(Failure::TooLarge));
+            }
         }
     }
 

@@ -6,7 +6,9 @@ use copiago_core::{
     settings::{Settings, SyncKind},
 };
 use copiago_device::{DeviceCommand, DeviceEvent, SyncEpoch};
-use copiago_win::clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage};
+use copiago_win::clipboard::{
+    ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage, ReadSequence,
+};
 use tokio::sync::mpsc;
 
 /// A phone copy that goes to both Windows and other phones needs only one
@@ -47,6 +49,7 @@ pub(super) struct ClipboardSync {
     epoch: SyncEpoch,
     await_sequence: bool,
     observed_sequence: u32,
+    image_read: Option<ReadSequence>,
     latest: Option<std::time::Instant>,
     // Taking a held copy orders future reads, but does not replace the
     // observation that is still being converted for the other phones.
@@ -85,6 +88,7 @@ impl ClipboardSync {
             epoch: SyncEpoch::default(),
             await_sequence: false,
             observed_sequence: sequence,
+            image_read: None,
             latest: None,
             taken_at: None,
             written_sequence: None,
@@ -122,14 +126,31 @@ impl ClipboardSync {
         !self.epoch.paused() && self.settings.push && self.connected
     }
 
+    /// The queued image can still render a delayed format after resume. Keep
+    /// tracking that exact read across epoch changes and until the next copy.
+    pub(super) fn begin_image_read(&mut self) -> ReadSequence {
+        let read = ReadSequence::new(self.observed_sequence);
+        self.image_read = Some(read.clone());
+        read
+    }
+
+    fn observed(&self, sequence: u32) -> bool {
+        sequence == self.observed_sequence
+            || self
+                .image_read
+                .as_ref()
+                .is_some_and(|read| read.matches(sequence))
+    }
+
     pub(super) fn should_read_windows(&mut self, sequence: u32, record: bool) -> bool {
         if sequence != 0 && std::mem::take(&mut self.await_sequence) {
             self.observed_sequence = sequence;
             return false;
         }
-        if sequence == 0 || sequence == self.observed_sequence {
+        if sequence == 0 || self.observed(sequence) {
             return false;
         }
+        self.image_read = None;
         self.observed_sequence = sequence;
         if Some(sequence) == self.written_sequence {
             return false;
@@ -271,9 +292,7 @@ impl ClipboardSync {
     }
 
     pub(super) fn local_copy_waiting(&self, sequence: u32) -> bool {
-        sequence != 0
-            && sequence != self.observed_sequence
-            && Some(sequence) != self.written_sequence
+        sequence != 0 && !self.observed(sequence) && Some(sequence) != self.written_sequence
     }
 
     pub(super) fn is_latest(&self, at: std::time::Instant) -> bool {
@@ -502,11 +521,13 @@ mod tests {
 
     #[test]
     fn late_windows_notification_is_recorded_once_under_the_paused_epoch() {
-        for connected in [false, true] {
+        // Ordinary and delayed CF_UNICODETEXT, with and without a paired phone.
+        for (connected, rendered) in [(false, 11), (true, 11), (false, 12), (true, 12)] {
             let control = copiago_device::SyncControl::default();
             let mut sync = ClipboardSync::new(
                 Settings {
                     push: true,
+                    push_types: vec![SyncKind::Text],
                     pc_history: true,
                     ..Settings::default()
                 },
@@ -523,11 +544,15 @@ mod tests {
                 .unwrap();
             assert!(action.record && !action.push);
             control.set_paused(false);
-            sync.set_epoch(control.current(), 11);
+            sync.set_epoch(control.current(), rendered);
             assert!(!control.current().accepts(paused));
-            assert!(!sync.should_read_windows(11, true));
-            assert!(sync.should_read_windows(12, true));
-            assert_eq!(sync.auto_push(), connected);
+            assert!(!sync.should_read_windows(rendered, true));
+            assert!(sync.should_read_windows(rendered + 1, true));
+            let next = sync
+                .classify_windows(copy(ClipboardRead::Text("next".into()), false), true)
+                .unwrap();
+            assert!(next.record);
+            assert_eq!(next.push, connected);
         }
     }
 

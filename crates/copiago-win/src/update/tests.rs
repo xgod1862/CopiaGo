@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread::JoinHandle;
 
-const TEST_WAIT: Duration = Duration::from_secs(4);
+pub(super) const TEST_WAIT: Duration = Duration::from_secs(4);
 const CURRENT: &str = "1.1.0";
 const PAGE: &str = "https://github.com/xgod1862/CopiaGo/releases/tag/v1.2.0";
 
@@ -136,13 +136,14 @@ fn selects_architecture_packages_only_from_validated_release_assets() {
     assert!(release_asset("v1.2.0/../x", &name, release["assets"].as_array().unwrap()).is_none());
 }
 
-fn serve_once(response: impl FnOnce(TcpStream) + Send + 'static) -> (String, JoinHandle<()>) {
+pub(super) fn serve_once(
+    api_url: &str,
+    response: impl FnOnce(TcpStream) + Send + 'static,
+) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let url = format!(
-        "http://{}/repos/xgod1862/CopiaGo/releases/latest",
-        listener.local_addr().unwrap()
-    );
+    let path = api_url.strip_prefix("https://api.github.com/").unwrap();
+    let url = format!("http://{}/{path}", listener.local_addr().unwrap());
     let worker = thread::spawn(move || {
         let start = Instant::now();
         let stream = loop {
@@ -163,7 +164,7 @@ fn serve_once(response: impl FnOnce(TcpStream) + Send + 'static) -> (String, Joi
     (url, worker)
 }
 
-fn request_headers(stream: &mut TcpStream) -> String {
+pub(super) fn request_headers(stream: &mut TcpStream) -> String {
     let mut req = Vec::new();
     let mut chunk = [0; 512];
     while !req.ends_with(b"\r\n\r\n") {
@@ -174,7 +175,7 @@ fn request_headers(stream: &mut TcpStream) -> String {
     String::from_utf8(req).unwrap().to_ascii_lowercase()
 }
 
-fn send_response(stream: &mut TcpStream, status: &str, headers: &str, body: &[u8]) {
+pub(super) fn send_response(stream: &mut TcpStream, status: &str, headers: &str, body: &[u8]) {
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
@@ -189,7 +190,7 @@ fn winhttp_does_not_follow_redirect() {
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     other.set_nonblocking(true).unwrap();
     let target = format!("http://{}/other", other.local_addr().unwrap());
-    let (url, server) = serve_once(move |mut stream| {
+    let (url, server) = serve_once(LATEST_URL, move |mut stream| {
         request_headers(&mut stream);
         send_response(
             &mut stream,

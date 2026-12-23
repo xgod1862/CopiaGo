@@ -304,6 +304,31 @@ fn file_failure_keeps_the_specific_warning_in_the_stream() {
 }
 
 #[test]
+fn changing_shortcut_repaints_only_qr_hints_and_preserves_the_sent_row() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut pc = history(&[21], true);
+    pc.entries[0].kind = "pc_files".into();
+    page.set_entries(HistoryList::default(), pc);
+    let row = HistoryRowId {
+        source: Source::Pc,
+        id: 21,
+    };
+    page.sent(row);
+    for hint in [FileHint::Paste, FileHint::Setup, FileHint::Help] {
+        page.set_shortcut_id(copiago_core::shortcut::ShortcutId::BUILTIN);
+        page.show_file_hint(row, hint);
+        let before = page.row_revision(row);
+        page.set_shortcut_id(crate::shortcut::test_id());
+        let after = page.row_revision(row);
+        assert_eq!(before != after, hint.shows_qr());
+        page.set_shortcut_id(crate::shortcut::test_id());
+        assert_eq!(after, page.row_revision(row));
+        assert_eq!(page.file_hint_row(), Some((row, hint)));
+        assert_eq!(page.send_mark_for(row), Some(SendMark::Sent));
+    }
+}
+
+#[test]
 fn file_hint_actions_follow_the_sent_row_not_the_selection() {
     let now = Instant::now();
     let mut page = HistoryPage::new(Language::ZhCn);

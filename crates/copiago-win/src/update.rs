@@ -2,9 +2,11 @@
 //! hand a downloaded package to the user.
 
 mod download;
+mod shortcut;
 mod version;
 
 pub use download::{DownloadError, UpdateDownload, verify};
+pub use shortcut::ShortcutCheck;
 
 use std::io;
 use std::path::Path;
@@ -153,10 +155,7 @@ unsafe fn shell_execute(file: *const u16, parameters: *const u16) -> io::Result<
 /// Own on the UI thread. Dropping the check cancels scheduled or in-flight work.
 #[must_use]
 pub struct UpdateCheck {
-    current: String,
-    enabled: bool,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    pending: Option<Pending>,
+    check: Check<Release>,
     release: Option<Release>,
 }
 
@@ -165,74 +164,87 @@ impl UpdateCheck {
     /// on completion so the host can read [Self::release] on the UI thread.
     /// The callback should post a message or send an event and return promptly.
     pub fn start(current: &str, enabled: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::start_after(current, enabled, wake, STARTUP_DELAY, fetch_latest)
+        let current = current.to_owned();
+        Self {
+            check: Check::start(enabled, wake, move |stop| {
+                fetch_release(&current, LATEST_URL, TIMEOUT, stop)
+            }),
+            release: None,
+        }
     }
 
     /// After saving the setting, call this and read [Self::release] to refresh the UI.
     /// Disabling cancels pending work and clears the notice. Enabling starts a check immediately.
     pub fn set_enabled(&mut self, enabled: bool) {
-        self.change_enabled(enabled, fetch_latest);
+        self.check.set_enabled(enabled);
+        if !enabled {
+            self.release = None;
+        }
     }
 
     /// Reads the current notice without blocking. Read again on click before calling
     /// [Release::open], so an old UI event cannot open a page after the setting was disabled.
     pub fn release(&mut self) -> Option<&Release> {
-        if let Some(pending) = &self.pending {
-            match pending.result.try_recv() {
-                Ok(release) => {
-                    self.release = release;
-                    self.pending = None;
-                }
-                Err(TryRecvError::Disconnected) => self.pending = None,
-                Err(TryRecvError::Empty) => {}
-            }
+        if let Some(release) = self.check.poll() {
+            self.release = Some(release);
         }
         self.release.as_ref()
     }
+}
 
-    fn start_after(
-        current: &str,
+// Share the scheduling and cancellation policy, but give each request its own
+// deadline and worker: a slow or missing manifest must not delay app updates.
+type Fetch<T> = dyn Fn(&AtomicBool) -> Option<T> + Send + Sync;
+
+struct Check<T> {
+    enabled: bool,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    fetch: Arc<Fetch<T>>,
+    pending: Option<Pending<T>>,
+}
+
+impl<T: Send + 'static> Check<T> {
+    fn start(
         enabled: bool,
         wake: impl Fn() + Send + Sync + 'static,
-        delay: Duration,
-        fetch: impl FnOnce(&str, &AtomicBool) -> Option<Release> + Send + 'static,
+        fetch: impl Fn(&AtomicBool) -> Option<T> + Send + Sync + 'static,
     ) -> Self {
         let mut check = Self {
-            current: current.to_owned(),
             enabled,
             wake: Arc::new(wake),
+            fetch: Arc::new(fetch),
             pending: None,
-            release: None,
         };
         if enabled {
-            check.schedule(delay, fetch);
+            check.schedule(STARTUP_DELAY);
         }
         check
     }
 
-    fn change_enabled(
-        &mut self,
-        enabled: bool,
-        fetch: impl FnOnce(&str, &AtomicBool) -> Option<Release> + Send + 'static,
-    ) {
+    fn poll(&mut self) -> Option<T> {
+        let result = match self.pending.as_ref()?.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.pending = None;
+        result
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
         if self.enabled == enabled {
             return;
         }
         self.enabled = enabled;
         if enabled {
-            self.schedule(Duration::ZERO, fetch);
+            self.schedule(Duration::ZERO);
         } else {
             self.pending = None;
-            self.release = None;
         }
     }
 
-    fn schedule(
-        &mut self,
-        delay: Duration,
-        fetch: impl FnOnce(&str, &AtomicBool) -> Option<Release> + Send + 'static,
-    ) {
-        let current = self.current.clone();
+    fn schedule(&mut self, delay: Duration) {
+        let fetch = Arc::clone(&self.fetch);
         let start_at = Instant::now() + delay;
         let wake = Arc::clone(&self.wake);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -243,8 +255,8 @@ impl UpdateCheck {
             .name("copiago-update".into())
             .spawn(move || {
                 if wait_for_start(start_at, &stop) {
-                    let release = fetch(&current, &stop);
-                    if !stop.load(Ordering::Relaxed) && send.send(release).is_ok() {
+                    let result = fetch(&stop);
+                    if !stop.load(Ordering::Relaxed) && send.send(result).is_ok() {
                         wake();
                     }
                 }
@@ -259,13 +271,13 @@ impl UpdateCheck {
     }
 }
 
-struct Pending {
+struct Pending<T> {
     cancel: Arc<AtomicBool>,
     worker: Thread,
-    result: Receiver<Option<Release>>,
+    result: Receiver<Option<T>>,
 }
 
-impl Drop for Pending {
+impl<T> Drop for Pending<T> {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.worker.unpark();
@@ -283,16 +295,24 @@ fn wait_for_start(start_at: Instant, cancel: &AtomicBool) -> bool {
     false
 }
 
-fn fetch_latest(current: &str, cancel: &AtomicBool) -> Option<Release> {
-    fetch_release(current, LATEST_URL, TIMEOUT, cancel)
-}
-
 fn fetch_release(
     current: &str,
     url: &str,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Option<Release> {
+    let body = fetch_body(current, url, HEADERS, MAX_RESPONSE_BYTES, timeout, cancel)?;
+    newer_release(current, &serde_json::from_slice(&body).ok()?)
+}
+
+fn fetch_body(
+    current: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
     if current.contains(['\r', '\n', '\0']) {
         return None;
     }
@@ -304,7 +324,7 @@ fn fetch_release(
     };
     limits.check().ok()?;
     let client = Client::new(&format!("CopiaGo/{current}")).ok()?;
-    let mut response = client.get_without_redirects(url, HEADERS, limits).ok()?;
+    let mut response = client.get_without_redirects(url, headers, limits).ok()?;
     if response.status() != 200 {
         return None;
     }
@@ -314,14 +334,13 @@ fn fetch_release(
         if chunk.is_empty() {
             break;
         }
-        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+        if chunk.len() > max_bytes - body.len() {
             return None;
         }
         body.extend_from_slice(chunk);
     }
-    let release = newer_release(current, &serde_json::from_slice(&body).ok()?);
     limits.check().ok()?;
-    release
+    Some(body)
 }
 
 fn newer_release(current: &str, payload: &Value) -> Option<Release> {

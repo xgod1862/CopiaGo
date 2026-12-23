@@ -1030,7 +1030,7 @@ fn hint_block(ctx: &Context<'_>, item: &mut ItemVisual, hint: FileHint, top: f32
         fill,
     )?;
     let text_x = if qr {
-        crate::shortcut::draw_qr(ctx.scene, &block, 8.0, 8.0)?;
+        crate::shortcut::draw_qr(ctx.scene, &block, ctx.page.shortcut_id, 8.0, 8.0)?;
         136.0
     } else {
         12.0

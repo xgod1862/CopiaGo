@@ -110,12 +110,10 @@ pub enum SettingsAction {
 }
 
 impl SettingsAction {
+    /// All published installation targets support V2. This is the user's
+    /// protocol choice, not a detected version of the shortcut on the phone.
     pub fn confirm_qr_shortcut() -> Self {
-        if crate::shortcut::UNIFIED_SHARE_URL.is_some() {
-            Self::ConfirmUnifiedShortcut
-        } else {
-            Self::ConfirmFileShortcut
-        }
+        Self::ConfirmUnifiedShortcut
     }
 }
 
@@ -329,6 +327,7 @@ pub struct SettingsState {
     profile: Option<PathBuf>,
     pub phones: Vec<PhoneView>,
     pub managing: Option<i64>,
+    pub shortcut_id: copiago_core::shortcut::ShortcutId,
     data_dir: PathBuf,
     settings: Settings,
     version: String,
@@ -353,6 +352,7 @@ impl SettingsState {
             profile: None,
             phones: vec![],
             managing: None,
+            shortcut_id: copiago_core::shortcut::ShortcutId::BUILTIN,
             settings: Settings::load(&data_dir),
             data_dir,
             version: version.into(),

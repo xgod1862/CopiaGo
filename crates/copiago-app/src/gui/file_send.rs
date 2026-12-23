@@ -427,6 +427,9 @@ impl Host<'_> {
         let wake = self.phone.sender.wake;
         let started = Instant::now();
         let id = self.phone.pushes.allocate();
+        self.phone.sender.track.history_revision = request
+            .row
+            .and_then(|row| self.history_page.file_revision(row));
         self.phone.sender.track.start(
             id,
             &request,
@@ -580,7 +583,7 @@ impl Host<'_> {
                 ));
                 self.fail_file(
                     id,
-                    message!("文件发送中断，请在 iPhone 连接后重新发送"),
+                    upload::upload_error(UploadError::Disconnected),
                     Some(Retry::Same),
                 );
                 self.redraw(now);
@@ -724,21 +727,20 @@ impl Host<'_> {
         self.invalidate_picker();
         if let Task::Active { id, .. } = self.phone.sender.task {
             diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));
-            if self.phone.sender.batch.is_some() {
-                self.finish_batch(
-                    id,
-                    Some(message!("文件发送中断，请在 iPhone 连接后重新发送")),
-                    "disconnected",
-                );
-                return;
-            }
-            if self.phone.sender.delivery_possible() {
+            // Use the same receipt and ACK boundary as a worker-reported loss.
+            if matches!(
+                self.phone.sender.task,
+                Task::Active {
+                    phase: Phase::Upload(_),
+                    ..
+                }
+            ) {
                 self.upload_finished(id, Err(UploadError::Disconnected));
                 return;
             }
             self.fail_file(
                 id,
-                message!("文件发送中断，请在 iPhone 连接后重新发送"),
+                upload::upload_error(UploadError::Disconnected),
                 Some(Retry::Same),
             );
         }
@@ -766,9 +768,11 @@ impl Host<'_> {
             diagnostic::event(format_args!(
                 "event=file_push id={id} stage=finished result=launch_unknown save=unconfirmed"
             ));
-            let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
+            // The legacy shortcut launches only after iPhone clipboard verification.
+            // Its launch response cannot confirm that Files saved the payload.
+            let notice = upload::unconfirmed(true);
             self.phone.sender.track.outcome =
-                Some(copiago_ui::stream::batch::RowState::Unconfirmed);
+                Some(copiago_ui::stream::batch::RowState::SaveUnconfirmed);
             self.phone
                 .sender
                 .task
@@ -802,11 +806,12 @@ impl Host<'_> {
             return None;
         }
         if let Some(row) = row {
-            self.history_page.file_warning(
-                row,
-                copiago_ui::history::SendMark::Failed,
-                notice.clone(),
-            );
+            let mark = copiago_ui::history::SendMark::Failed;
+            if self.phone.sender.track.follows(id) {
+                self.history_page.mark_send(row, mark);
+            } else {
+                self.history_page.file_warning(row, mark, notice.clone());
+            }
         }
         if !self.popup.visible() {
             self.notify(
@@ -876,9 +881,7 @@ impl Host<'_> {
             row.is_some()
         ));
         if let Some(row) = row {
-            if shortcut {
-                self.history_page.shortcut_requested(row);
-            } else if matches!(hint, FileHint::Sent | FileHint::BundleSent) {
+            if shortcut || matches!(hint, FileHint::Sent | FileHint::BundleSent) {
                 self.history_page
                     .mark_send(row, copiago_ui::history::SendMark::SaveUnconfirmed);
             } else {
@@ -918,19 +921,19 @@ impl Host<'_> {
             FileDelivery::Shortcut if std::mem::take(&mut self.phone.sender.first) => (
                 FileHint::FirstSave,
                 message!(
-                    "若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo传文件」时，可在电脑设置中重新添加快捷指令。"
+                    "若 iPhone 询问能否保存，请点「允许」。先核对「我的 iPhone → 下载 → CopiaGo」，仅重试缺失项。"
                 ),
             ),
             FileDelivery::Shortcut => (
                 FileHint::Sent,
-                message!(
-                    "请在 iPhone 的「文件」中查看「我的 iPhone → 下载 → CopiaGo」。未找到文件时，可在 CopiaGo 设置中重新添加快捷指令。"
-                ),
+                copiago_ui::stream::batch::check_before_retry(),
             ),
         };
         let shortcut = delivery == FileDelivery::Shortcut;
         let notice = if shortcut {
-            message!("已请求自动保存。{instructions}", instructions = notice)
+            self.phone.sender.track.outcome =
+                Some(copiago_ui::stream::batch::RowState::SaveUnconfirmed);
+            message!("{a} · {b}", a = message!("已发送，保存未确认"), b = notice)
         } else {
             message!(
                 "已发送到 iPhone 剪贴板。{instructions}",

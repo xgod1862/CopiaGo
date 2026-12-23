@@ -231,7 +231,8 @@ Apple 连接服务不可用或无法读取设备。修复将请求管理员权�
 已安装新版（逐项保存和回执）	I installed V2 (save receipts)
 新版 · 逐项保存和回执	V2 · Per-file save receipts
 旧版 · 兼容模式	Legacy · Compatibility mode
-请解锁 iPhone 并检查新版「CopiaGo传文件」	Unlock your iPhone and check CopiaGo传文件 V2.
+扫码更新	Scan to update
+逐项保存并确认结果需要新版「CopiaGo传文件」。请扫码更新，或选择「使用旧版」。	Per-file saves with confirmation require a newer CopiaGo传文件. Scan to update or select Use legacy shortcut.
 请更新「CopiaGo传文件」，或在设置中选择旧版	Update CopiaGo传文件 or select the legacy version in Settings.
 修复连接服务	Repair connection service
 正在修复 Apple 连接服务，请完成 Windows 管理员授权。	Repairing the Apple connection service. Approve the Windows administrator prompt.
@@ -446,7 +447,8 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 添加后，回电脑重新发送文件	Then resend the file on your PC.
 无法启动 iPhone 上的「CopiaGo传文件」	Could not start CopiaGo传文件 on your iPhone.
 请解锁 iPhone 后重新发送	Unlock your iPhone and send again.
-无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令	Could not run CopiaGo传文件. Re-add the shortcut in CopiaGo settings.
+无法启动「CopiaGo传文件」。请解锁 iPhone，检查指令名称和授权提示。	Could not start CopiaGo传文件. Unlock your iPhone and check the shortcut name and permission prompts.
+未能确认快捷指令启动。请解锁 iPhone，检查指令名称、报错和授权提示。	Could not confirm the shortcut started. Unlock your iPhone and check its name, errors and permission prompts.
 通过快捷指令自动保存文件	Auto-save files via Shortcuts
 手机剪贴板已变化，请重新发送	Phone clipboard changed. Send again.
 暂不支持发送这种内容	This content cannot be sent.
@@ -459,11 +461,11 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 电脑临时目录空间不足，打包需要约 {size}	Not enough space in the PC temp folder. Packing needs about {size}.
 无法创建临时 ZIP，请检查电脑临时目录的空间和权限	Could not create the temporary ZIP. Check free space and permissions for the PC’s temp folder.
 正在打包 ZIP · {done} / {total}	Packing ZIP · {done} / {total}
-已发送 ZIP，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中轻点解压	ZIP sent. In Files → On My iPhone → Downloads → CopiaGo, tap the ZIP to extract it.
+已发送，保存未确认。请到「我的 iPhone → 下载 → CopiaGo」轻点 ZIP 解压，找不到 ZIP 再重试。	Sent. Save unconfirmed. Tap the ZIP in On My iPhone → Downloads → CopiaGo to extract it. Retry only if missing.
 已发送 ZIP，请在 iPhone 上轻点解压	ZIP sent. Tap it on your iPhone to extract it.
 多个文件已打包发送	Files sent as one ZIP
-在 iPhone「文件」中打开 下载 › CopiaGo	In Files, open Downloads › CopiaGo
-轻点 CopiaGo 开头的 ZIP 解压	Tap the CopiaGo ZIP to extract it.
+轻点 ZIP 解压，找不到 ZIP 再重试	Tap the ZIP to extract it. Retry only if missing.
+只重试缺失项，以免重复保存	Retry only missing files to avoid duplicates.
 文件已更改，请重新复制	File changed. Copy it again.
 打包失败，请重新复制	Could not create the ZIP. Copy again.
 无法记录文件，请复制本机文件	Could not record files. Copy local files.
@@ -471,7 +473,7 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 文件正在发送，请稍候	A file is being sent. Please wait.
 请在 iPhone 的「文件」中查看「我的 iPhone → 下载 → CopiaGo」。未找到文件时，可在 CopiaGo 设置中重新添加快捷指令。	Check Files › On My iPhone › Downloads › CopiaGo. If the file is missing, re-add the shortcut in CopiaGo settings.
 若 iPhone 询问能否保存文件，点「允许一次」或「始终允许」。缺少「CopiaGo传文件」时，可在电脑设置中重新添加快捷指令。	If iPhone asks to save, tap Allow Once or Always Allow. If CopiaGo传文件 is missing, re-add it in CopiaGo settings on your PC.
-已请求自动保存	Auto-save requested
+若 iPhone 询问能否保存，请点「允许」。先核对「我的 iPhone → 下载 → CopiaGo」，仅重试缺失项。	Allow saving if prompted. Check On My iPhone → Downloads → CopiaGo. Retry only missing files.
 已把文件打包成 ZIP	Sent as a ZIP archive.
 在 iPhone 的「文件」里长按空白处粘贴	In Files on iPhone, hold to paste.
 再轻点 ZIP 压缩包解压	Tap the ZIP to extract the files.
@@ -490,14 +492,16 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 发送中 {percent}% · {sent} / {total} · {speed}/秒	Sending {percent}% · {sent} / {total} · {speed}/s
 电脑已发送，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中确认	Sent from PC. Check Files → On My iPhone → Downloads → CopiaGo.
 电脑已发送，请在 iPhone 上确认保存	Sent from PC. Check the saved file on your iPhone.
-未收到下载请求。请解锁 iPhone，确认已添加快捷指令后重发	No download request. Unlock your iPhone, check the shortcut and send again.
+未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若提示找不到文件夹，请检查「文件 → 浏览 → 我的 iPhone → 下载」。	No valid request from Shortcuts. Unlock your iPhone and check for errors or permission prompts. If it reports a missing folder, check Files → Browse → On My iPhone → Downloads.
+已发送清单，未收到本项的下载请求。请在 iPhone 上查看快捷指令报错和授权提示。	File list sent, but no request for this item. Check Shortcuts on your iPhone for errors and permission prompts.
 下载请求无效，请重新发送文件	Invalid download request. Send the file again.
-文件发送中断，请在 iPhone 连接后重新发送	Transfer interrupted. Reconnect your iPhone and send again.
-文件发送超时，请检查连接后重新发送	Transfer timed out. Check the connection and send again.
+传输中断。请检查无线连接或数据线，重新连接后重试未发送项。	Transfer interrupted. Check Wi-Fi or USB, reconnect and retry unsent files.
+传输超时。请检查无线连接或数据线，再重试未发送项。	Transfer timed out. Check Wi-Fi or USB and retry unsent files.
 已发送，等待快捷指令回调	Sent. Waiting for the shortcut callback.
 已发送，等待 iPhone 确认保存	Sent. Waiting for iPhone to confirm the save.
 停止等待	Stop waiting
 ZIP 已保存，请在 iPhone 上轻点解压	ZIP saved. Tap it on your iPhone to extract it.
+iPhone 保存失败。请检查「我的 iPhone → 下载 → CopiaGo」和快捷指令的文件访问权限，再重试失败项。	Save failed. Check On My iPhone → Downloads → CopiaGo and file permissions in Shortcuts. Retry failed files.
 已发送，iPhone 保存失败	Sent, but your iPhone failed to save the file.
 已发送，保存未确认	Sent. Save unconfirmed.
 发送结果未确认	Delivery unconfirmed
@@ -552,7 +556,7 @@ iPhone 剪贴板服务没有响应，请在重新连接后重试	The iPhone clip
 失败	Failed
 未开始	Not started
 保存未确认，重试可能产生副本	Save unconfirmed, retry may duplicate
-请先在 iPhone 上核对未确认项，仅重试缺失文件 · {summary}	Check unconfirmed items on your iPhone. Retry only missing files. · {summary}
+先核对「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。	Check On My iPhone → Downloads → CopiaGo. Retry only missing files to avoid duplicates.
 已保存 {saved} · 失败 {failed} · 未确认 {unknown} · 未开始 {pending}	Saved {saved} · Failed {failed} · Unconfirmed {unknown} · Not started {pending}
 {summary} · 第 {item} 项（{status}）{name}	{summary} · Item {item} ({status}) {name}
 第 {item} 项 · {reason} · {summary}	Item {item} · {reason} · {summary}

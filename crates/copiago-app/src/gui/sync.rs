@@ -683,7 +683,7 @@ impl Host<'_> {
                 if delivery.is_some() {
                     let notice = match error {
                         PasteboardError::Disconnected => {
-                            message!("文件发送中断，请在 iPhone 连接后重新发送")
+                            message!("传输中断。请检查无线连接或数据线，重新连接后重试未发送项。")
                         }
                         PasteboardError::ServiceMissing
                         | PasteboardError::NotificationsUnavailable
@@ -1866,10 +1866,14 @@ fn push_error(error: PasteboardError, kind: SyncKind) -> Message {
             message!("无法核对 iPhone 剪贴板里的文件，请重新发送")
         }
         PasteboardError::ShortcutRejected | PasteboardError::ShortcutUnavailable => {
-            message!("无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令")
+            message!("无法启动「CopiaGo传文件」。请解锁 iPhone，检查指令名称和授权提示。")
         }
         PasteboardError::ShortcutUnconfirmed => {
-            message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本")
+            message!(
+                "{a} · {b}",
+                a = message!("已发送，保存未确认"),
+                b = copiago_ui::stream::batch::check_before_retry()
+            )
         }
         PasteboardError::UnsupportedPush => {
             message!("暂不支持发送这种内容")

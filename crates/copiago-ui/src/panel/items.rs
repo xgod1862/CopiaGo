@@ -446,7 +446,6 @@ fn mark_text(theme: &Theme, mark: SendMark) -> (&'static str, Color) {
     match mark {
         SendMark::Sending => ("正在发送到 iPhone…", theme.muted),
         SendMark::Sent => ("已发送到 iPhone", theme.accent),
-        SendMark::ShortcutRequested => ("已请求自动保存", theme.muted),
         SendMark::Saved => ("已保存到 iPhone", theme.accent),
         SendMark::PartiallySaved => ("部分已保存，请核对后重试", theme.disconnected.text),
         SendMark::SaveFailed => ("已发送，iPhone 保存失败", theme.danger),

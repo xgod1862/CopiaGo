@@ -1268,7 +1268,15 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
         content.Children()?.InsertAtTop(&surface.visual)?;
         let mut right = width - 12.0;
         for (accept, source, style) in [
-            (true, "同步到电脑", ButtonStyle::Primary),
+            (
+                true,
+                if offer.downloaded {
+                    "复制"
+                } else {
+                    "同步到电脑"
+                },
+                ButtonStyle::Primary,
+            ),
             (false, "忽略", ButtonStyle::Neutral),
         ] {
             let caption = ctx.tr(source);

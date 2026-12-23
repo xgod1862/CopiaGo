@@ -6,7 +6,7 @@ use copiago_core::{
 };
 use copiago_device::{ConnState, DeviceEvent};
 use copiago_ui::{
-    history::{HistoryStatus, StatusTone},
+    history::{HistoryStatus, StatusTone, SyncBanner},
     settings_page::{ConnectionPhase, DriverState, SettingsAction},
 };
 use copiago_win::tray::{NotificationKind, TrayIconState};
@@ -531,7 +531,15 @@ impl Host<'_> {
         let default = connection.default_detail();
         let pause = self.pause.banner(self.phone.settings.settings().pc_history);
         self.tray.set_paused(pause.is_some());
-        let tooltip = if let Some(status) = &pause {
+        let epoch = self.pause.control.current();
+        let sync_banner = SyncBanner::for_phones(
+            pause,
+            self.phones()
+                .filter(|p| p.online())
+                .map(|p| epoch.accepts(p.incoming_epoch)),
+        );
+        let sync_message = sync_banner.as_ref().map(SyncBanner::message);
+        let tooltip = if let Some(status) = &sync_message {
             status.render(language)
         } else if matches!(
             connection.progress,
@@ -553,7 +561,7 @@ impl Host<'_> {
         self.tray.set_tooltip(&title);
         self.tray.set_has_latest(self.clipboard_sync.has_pending());
         self.history_page.set_status(HistoryStatus {
-            pause,
+            sync_banner,
             connection: if connected {
                 copiago_ui::components::Status::Connected
             } else {

@@ -46,20 +46,21 @@ impl Host<'_> {
                 self.publish_files(files, active.copy.pending.sequence)
                     .is_ok()
             });
-        let note =
-            if !self.pause.control.current().paused() && active.copy.record(self.file_history()) {
-                let note = history_note(
-                    self.history
-                        .for_phone(self.phone.key)
-                        .add_received(name.to_owned(), &file),
-                );
-                if self.popup.visible() {
-                    self.refresh_entries();
-                }
-                note
-            } else {
-                Message::new("")
-            };
+        let note = if self.pause.control.current().accepts(active.epoch)
+            && active.copy.record(self.file_history())
+        {
+            let note = history_note(
+                self.history
+                    .for_phone(self.phone.key)
+                    .add_received(name.to_owned(), &file),
+            );
+            if self.popup.visible() {
+                self.refresh_entries();
+            }
+            note
+        } else {
+            Message::new("")
+        };
         let notice =
             if self.phone.settings.settings().receive_folder.as_deref() != file.path().parent() {
                 message!(

@@ -86,6 +86,16 @@ pub(super) fn prepare_thumbnail(bytes: &[u8], record: bool) -> Thumbnail {
 pub(super) struct FileUi {
     waiting: Option<Offered>,
     active: Option<Transfer>,
+    /// A confirmed download is local now. New phone copies and disconnects
+    /// invalidate the remote offer, not this explicit clipboard retry.
+    downloaded: Option<Downloaded>,
+}
+
+struct Downloaded {
+    id: u64,
+    name: String,
+    location: String,
+    bytes: u64,
 }
 
 struct Offered {
@@ -112,6 +122,7 @@ impl FileCopy {
 struct Transfer {
     id: u64,
     automatic: bool,
+    epoch: copiago_device::SyncEpoch,
     name: String,
     change: Option<PasteboardChange>,
     replaced: bool,
@@ -123,6 +134,14 @@ struct Transfer {
     /// Automatic downloads keep the copy order from the original offer,
     /// including time spent waiting for a previous transfer to finish.
     copy: FileCopy,
+}
+
+impl Transfer {
+    /// A confirmed download may outlive its automatic history permission,
+    /// including when the user has already resumed by the time it completes.
+    fn needs_local_retry(&self, current: copiago_device::SyncEpoch) -> bool {
+        !self.automatic && !current.accepts(self.epoch)
+    }
 }
 
 struct TransferProgress {
@@ -200,10 +219,22 @@ impl FileUi {
                     .map_or(String::new(), |(_, suffix)| suffix.to_uppercase()),
                 reason: progress.message(),
                 busy: true,
+                downloaded: false,
                 percent: progress.percent(),
             });
         }
 
+        if let Some(file) = &self.downloaded {
+            return Some(HistoryOffer {
+                id: file.id,
+                name: file.name.clone(),
+                metadata: human_size(file.bytes),
+                reason: message!("文件已下载，未放入剪贴板。点「复制」即可使用"),
+                busy: false,
+                downloaded: true,
+                percent: None,
+            });
+        }
         let waiting = self.waiting.as_ref()?;
         let size = size_message(waiting.offer.size).render(language);
         let extension = waiting
@@ -222,8 +253,28 @@ impl FileUi {
             metadata,
             reason: waiting.reason.clone(),
             busy: false,
+            downloaded: false,
             percent: None,
         })
+    }
+
+    /// Keep the file under normal transfer retention, without a phone history
+    /// row. A new ID prevents a second click on the original offer from copying.
+    fn retain_download(&mut self, name: String, file: ReceivedFile) -> Message {
+        let notice = message!(
+            "「{name}」已下载，未放入剪贴板。需要时可在面板中点「复制」",
+            name = short_name(&name)
+        );
+        self.downloaded = Some(Downloaded {
+            id: self.allocate_id(),
+            name,
+            location: file
+                .location()
+                .expect("generated transfer directory and UTF-8 filename"),
+            bytes: file.bytes(),
+        });
+        file.keep();
+        notice
     }
 
     fn allocate_id(&mut self) -> u64 {
@@ -249,8 +300,7 @@ impl FileUi {
     }
 
     pub fn clear(&mut self) {
-        self.waiting = None;
-        self.active = None;
+        *self = Self::default();
     }
 }
 
@@ -1407,6 +1457,67 @@ impl Host<'_> {
     }
 
     pub(super) fn answer_file_offer(&mut self, id: u64, accept: bool) {
+        if let Some(local) = self
+            .phone
+            .offer
+            .downloaded
+            .as_ref()
+            .filter(|file| file.id == id)
+        {
+            if !accept {
+                self.phone.offer.downloaded = None;
+                return;
+            }
+            // Keep the retry available until publication succeeds. It is a
+            // manual copy, even while the automatic sync barrier is active.
+            let copy = self
+                .images
+                .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number());
+            let key = self.phone.key;
+            let data_dir = self.data_dir.clone();
+            let location = local.location.clone();
+            self.images.submit(
+                Operation::CopyHistory,
+                move || {
+                    files::open_received(&data_dir, &location).map(|file| {
+                        HistoryFiles::Files(
+                            PreparedFiles::new(vec![file.path().to_owned()]),
+                            Some(file),
+                        )
+                    })
+                },
+                move |host, result, _| {
+                    host.with_phone(key, |owner| {
+                        if !owner
+                            .images
+                            .current_copy(copy, owner.clipboard.sequence_number())
+                        {
+                            return;
+                        }
+                        let Some(local) =
+                            owner.phone.offer.downloaded.take_if(|file| file.id == id)
+                        else {
+                            return;
+                        };
+                        let Ok(prepared) = result else {
+                            owner.set_status(message!("文件不可用或无法访问"), StatusTone::Warning);
+                            return;
+                        };
+                        if owner.publish_history_files(prepared, copy.sequence).is_ok() {
+                            owner.set_status(message!("已复制"), StatusTone::Success);
+                        } else {
+                            let notice = message!(
+                                "无法把「{name}」放进电脑剪贴板",
+                                name = short_name(&local.name)
+                            );
+                            owner.phone.offer.downloaded = Some(local);
+                            owner.set_status(notice, StatusTone::Warning);
+                        }
+                    })
+                },
+            );
+            return;
+        }
         if self
             .phone
             .offer
@@ -1499,6 +1610,7 @@ impl Host<'_> {
         self.phone.offer.active = Some(Transfer {
             id,
             automatic,
+            epoch: self.pause.control.current(),
             name,
             change,
             replaced: false,
@@ -1579,7 +1691,9 @@ impl Host<'_> {
         let Some(active) = self.phone.offer.active.take_if(|active| active.id == id) else {
             return;
         };
-        if active.replaced && !active.save_requested {
+        let epoch = self.pause.control.current();
+        let keep_local = active.needs_local_retry(epoch);
+        if active.replaced && !active.save_requested && !(keep_local && result.is_ok()) {
             // The new file is still waiting and has not written to the Windows
             // clipboard. Its sequence number cannot detect this replacement.
             drop(result);
@@ -1588,28 +1702,31 @@ impl Host<'_> {
             return;
         }
         let name = short_name(&active.name);
-        let record =
-            !self.pause.control.current().paused() && active.copy.record(self.file_history());
+        let record = epoch.accepts(active.epoch) && active.copy.record(self.file_history());
         let folder_failed =
             active.save_requested && matches!(result, Err(FileTransferError::Destination));
         let result = match result {
             Ok((files, received))
-                if !self
-                    .images
-                    .current_copy(active.copy.pending, self.clipboard.sequence_number()) =>
+                if active.replaced
+                    || !self
+                        .images
+                        .current_copy(active.copy.pending, self.clipboard.sequence_number()) =>
             {
                 drop(files);
                 diagnostic::event(format_args!(
                     "event=file_superseded bytes={}",
                     received.bytes()
                 ));
-                let notice = if record
+                let notice = if keep_local {
+                    self.phone.offer.retain_download(active.name, received)
+                } else if record
                     && matches!(
                         self.history
                             .for_phone(self.phone.key)
                             .add_received(active.name, &received),
                         Ok(true)
-                    ) {
+                    )
+                {
                     received.keep();
                     if self.popup.visible() {
                         self.refresh_entries();
@@ -1661,7 +1778,9 @@ impl Host<'_> {
                     diagnostic::event(format_args!("event=file_complete bytes={bytes} id={id}"));
                     Ok(())
                 } else {
-                    if record
+                    if keep_local {
+                        Err(self.phone.offer.retain_download(active.name, received))
+                    } else if record
                         && matches!(
                             self.history
                                 .for_phone(self.phone.key)
@@ -1963,6 +2082,49 @@ fn failed_history_restore_only_falls_back_to_a_decodable_image_snapshot() {
         .unwrap();
     assert!(HistoryFiles::restore(&blocked, "photo.jpg", b"invalid").is_err());
     assert!(HistoryFiles::restore(&blocked, "plain.bin", jpeg).is_err());
+}
+
+#[test]
+fn confirmed_download_keeps_a_local_copy_action_across_pause_and_resume() {
+    let root = std::env::temp_dir().join(format!("copiago-paused-download-{}", std::process::id()));
+    let control = copiago_device::SyncControl::default();
+    let mut ui = FileUi::default();
+    let id = ui.allocate_id();
+    let mut images = super::images::Images::new(Default::default());
+    ui.active = Some(Transfer {
+        id,
+        automatic: false,
+        epoch: control.current(),
+        name: "confirmed.pdf".into(),
+        change: None,
+        replaced: false,
+        save_requested: false,
+        saved: None,
+        progress: None,
+        copy: FileCopy {
+            pending: images.begin_copy(1),
+            history: None,
+        },
+    });
+    control.set_paused(true);
+    assert_eq!(ui.stop_automatic(), None);
+    let transfer = ui.active.take().unwrap();
+    assert!(!images.current_copy(transfer.copy.pending, 2));
+    assert!(transfer.needs_local_retry(control.current()));
+    std::fs::create_dir(&root).unwrap();
+    let file = files::restore_received(&root, &transfer.name, b"downloaded").unwrap();
+    ui.retain_download(transfer.name.clone(), file);
+    control.set_paused(false);
+    assert!(transfer.needs_local_retry(control.current()));
+    assert_eq!(ui.stop_automatic(), None);
+    let action = ui.presentation(Language::ZhCn).unwrap();
+    assert!(action.downloaded && !action.busy);
+    assert_ne!(action.id, id);
+    let local = ui.downloaded.take_if(|file| file.id == action.id).unwrap();
+    let reopened = files::open_received(&root, &local.location).unwrap();
+    assert_eq!(std::fs::read(reopened.path()).unwrap(), b"downloaded");
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

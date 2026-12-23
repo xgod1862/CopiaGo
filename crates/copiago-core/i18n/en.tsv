@@ -95,6 +95,7 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 暂停 1 小时	Pause for 1 hour
 暂停直到手动恢复	Pause until resumed
 立即恢复	Resume now
+自动同步恢复中，请等提示消失后再复制	Resuming auto-sync. Wait for this message to disappear before copying.
 自动同步已暂停，直到手动恢复	Auto-sync paused until resumed
 自动同步已暂停 · {time} 恢复	Auto-sync paused until {time}
 {status} · 电脑历史仍会记录	{status} · PC history still records copies
@@ -146,6 +147,8 @@ iPhone 未连接，无法同步文件	Connect your iPhone before syncing a file.
 同步「{name}」失败	Could not sync “{name}”.
 无法把「{name}」放进电脑剪贴板	Could not put “{name}” on the Windows clipboard.
 已同步「{name}」· 可直接粘贴{note}	Synced “{name}” · Ready to paste{note}
+文件已下载，未放入剪贴板。点「复制」即可使用	Downloaded but not on the clipboard. Select Copy to use the file.
+「{name}」已下载，未放入剪贴板。需要时可在面板中点「复制」	Downloaded “{name}” but did not change the clipboard. Select Copy in the panel when needed.
 iPhone 上复制了新的{kind} · 未自动写入电脑，可在面板或托盘菜单中使用{note}	New {kind} copied on iPhone · Available from the panel or tray menu{note}
 已保留 iPhone 的{kind}，未覆盖电脑剪贴板。可从托盘菜单使用{note}	The PC clipboard was kept. Retrieve the iPhone {kind} from the tray menu{note}
 图片过大，未同步到电脑	The image was too large to sync to this PC.

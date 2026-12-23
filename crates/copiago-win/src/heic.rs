@@ -5,6 +5,8 @@ mod hdr;
 use hdr::Hdr;
 use heifer::{HeifFile, Image, ImageInfo, Options, PreviewOptions, Region};
 use heifer_hevc_dec::{nal::NalUnit, params::ParameterSets};
+use heifer_isobmff::boxes::HevcConfig;
+use std::collections::HashSet;
 
 /// Maximum encoded image size in bytes.
 pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -102,18 +104,45 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
     if info.has_alpha {
         return Ok(None);
     }
-    let &tile = file
-        .referenced_items(id, b"dimg")
-        .first()
-        .ok_or(Failure::Invalid)?;
-    let (Some((w, h)), Some(config)) = (
-        file.image_size(tile).map_err(|_| Failure::Invalid)?,
-        file.hevc_config(tile).map_err(|_| Failure::Invalid)?,
-    ) else {
+    let tiles = file.referenced_items(id, b"dimg");
+    let &first = tiles.first().ok_or(Failure::Invalid)?;
+    let Some((w, h)) = file.image_size(first).map_err(|_| Failure::Invalid)? else {
         return Ok(None);
     };
     check_size(w, h)?;
     let mut pixels = u64::from(w) * u64::from(h);
+    let mut vui = None;
+    // Repeated dimg references can share an item, and different items can
+    // share the same hvcC property. Scan each item and parse each property
+    // only once; hashing NAL contents per reference would defeat the bound.
+    let mut items = HashSet::new();
+    let mut configs = HashSet::new();
+    for &tile in tiles {
+        if !items.insert(tile) {
+            continue;
+        }
+        let Some(config) = file.hevc_config(tile).map_err(|_| Failure::Invalid)? else {
+            return Ok(None);
+        };
+        if configs.insert(std::ptr::from_ref(config)) {
+            let color = inspect_sps(config, &mut pixels)?;
+            if tile == first {
+                vui = color;
+            }
+        }
+    }
+    let Ok(hdr) = Hdr::for_grid(file, first, vui) else {
+        return Ok(None);
+    };
+    Ok(Some(Grid {
+        tile_pixels: pixels,
+        hdr,
+    }))
+}
+
+/// HEVC reconstructs the coded picture before applying its conformance
+/// window or the container's clean aperture. Keep the largest SPS size.
+fn inspect_sps(config: &HevcConfig, pixels: &mut u64) -> Result<Option<(u16, u16)>, Failure> {
     let mut sets = ParameterSets::default();
     for unit in &config.nal_units {
         let nal = NalUnit::parse(unit).map_err(|_| Failure::Invalid)?;
@@ -126,7 +155,7 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
             sps.pic_height_in_luma_samples,
         );
         check_size(w, h)?;
-        pixels = pixels.max(u64::from(w) * u64::from(h));
+        *pixels = (*pixels).max(u64::from(w) * u64::from(h));
         if let Some(v) = &sps.vui
             && v.colour_primaries != 2
             && v.transfer_characteristics != 2
@@ -137,13 +166,7 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
             ));
         }
     }
-    let Ok(hdr) = Hdr::for_grid(file, tile, vui) else {
-        return Ok(None);
-    };
-    Ok(Some(Grid {
-        tile_pixels: pixels,
-        hdr,
-    }))
+    Ok(vui)
 }
 
 fn check_size(width: u32, height: u32) -> Result<(), Failure> {
@@ -167,17 +190,23 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
     let info = heifer::item_info(&file, file.primary_id).map_err(|_| Failure::Invalid)?;
     let original = [info.width, info.height];
     check_size(info.width, info.height)?;
-    // A clean aperture or a small embedded thumbnail cannot override the
-    // original image limit.
+    // Display dimensions alone can hide a much larger coded picture.
+    let mut pixels = u64::from(info.width) * u64::from(info.height);
     if let Some((w, h)) = file
         .image_size(file.primary_id)
         .map_err(|_| Failure::Invalid)?
     {
         check_size(w, h)?;
+        pixels = pixels.max(u64::from(w) * u64::from(h));
+    }
+    if let Some(config) = file
+        .hevc_config(file.primary_id)
+        .map_err(|_| Failure::Invalid)?
+    {
+        inspect_sps(config, &mut pixels)?;
     }
     let grid = grid_plan(&file, info)?;
     drop(file);
-    let pixels = u64::from(info.width) * u64::from(info.height);
     let image = match request {
         // Convert wide, opaque photo grids in strips so the 16-bit
         // intermediate never has to coexist with an entire 48 MP RGBA8 copy.
@@ -395,7 +424,7 @@ fn shrink_row(
 mod tests {
     use super::*;
     use heifer_isobmff::{
-        boxes::{ColorInfo, HevcConfig},
+        boxes::ColorInfo,
         writer::{HeifWriter, ImageSpec},
     };
 
@@ -470,6 +499,10 @@ mod tests {
     }
 
     fn large_tile(writer: &mut HeifWriter) -> u32 {
+        large_picture(writer, None)
+    }
+
+    fn large_picture(writer: &mut HeifWriter, crop: Option<(u32, u32)>) -> u32 {
         let bytes = include_bytes!("image/fixtures/single-12mp.heic");
         let file = heifer::HeifFile::parse(bytes).unwrap();
         let id = file.primary_id;
@@ -478,7 +511,46 @@ mod tests {
         assert_eq!(config.nal_length_size, 4);
         let slices = [data[4..].to_vec()];
         assert_eq!(data[..4], (slices[0].len() as u32).to_be_bytes());
-        writer.add_image(&ImageSpec::new(4032, 3024, config, &slices))
+        let mut spec = ImageSpec::new(4032, 3024, config, &slices);
+        spec.crop = crop;
+        writer.add_image(&spec)
+    }
+
+    #[test]
+    fn thumbnail_budgets_the_picture_before_clean_aperture() {
+        let request = Request::Thumbnail(88, 88);
+        for embedded in [false, true] {
+            let mut writer = HeifWriter::new();
+            let id = large_picture(&mut writer, Some((800, 600)));
+            if embedded {
+                let thumb = gray_tile(&mut writer, false);
+                writer.add_reference(*b"thmb", thumb, &[id]);
+            }
+            let result = decode(&writer.finish(), request);
+            if embedded {
+                let (image, original) = result.unwrap();
+                assert_eq!(original, [800, 600]);
+                assert_eq!((image.width, image.height), (64, 64));
+            } else {
+                assert_eq!(result, Err(Failure::TooLarge));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "decodes a 12 MP grid with different SPS padding, run in release mode"]
+    fn grid_budgets_the_largest_coded_tile() {
+        // Both x265 tiles display at 3072×2048. Only the second SPS crops
+        // eight bottom rows off its 3072×2056 coded picture.
+        let bytes = include_bytes!("image/fixtures/padded-grid.heic");
+        for request in [
+            Request::Fit(960, 320),
+            Request::Crop([3072, 0, 64, 64], [64, 64]),
+        ] {
+            let (image, original) = decode(bytes, request).unwrap();
+            assert_eq!(original, [6144, 2048]);
+            assert_eq!(image.data[3], 255);
+        }
     }
 
     #[test]

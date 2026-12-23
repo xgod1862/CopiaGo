@@ -223,6 +223,15 @@ impl Clipboard {
         .read_for(self.owner, None)
     }
 
+    /// Restrict a synchronous listener read to the observed copy, including
+    /// delayed text rendering, without sampling again after CloseClipboard.
+    pub fn read_if_current(&self, sequence: &ReadSequence) -> Result<ClipboardCopy> {
+        ClipboardReader {
+            formats: self.formats,
+        }
+        .read_for(self.owner, Some(sequence))
+    }
+
     pub fn image_reader(&self) -> Option<ClipboardReader> {
         // SAFETY: Format availability can be queried without opening the clipboard.
         let available = |format| unsafe { IsClipboardFormatAvailable(format) != 0 };

@@ -49,7 +49,7 @@ pub(super) struct ClipboardSync {
     epoch: SyncEpoch,
     await_sequence: bool,
     observed_sequence: u32,
-    image_read: Option<ReadSequence>,
+    windows_read: Option<ReadSequence>,
     latest: Option<std::time::Instant>,
     // Taking a held copy orders future reads, but does not replace the
     // observation that is still being converted for the other phones.
@@ -88,7 +88,7 @@ impl ClipboardSync {
             epoch: SyncEpoch::default(),
             await_sequence: false,
             observed_sequence: sequence,
-            image_read: None,
+            windows_read: None,
             latest: None,
             taken_at: None,
             written_sequence: None,
@@ -126,18 +126,18 @@ impl ClipboardSync {
         !self.epoch.paused() && self.settings.push && self.connected
     }
 
-    /// The queued image can still render a delayed format after resume. Keep
+    /// Reading a delayed format can change the sequence across resume. Keep
     /// tracking that exact read across epoch changes and until the next copy.
-    pub(super) fn begin_image_read(&mut self) -> ReadSequence {
+    pub(super) fn begin_windows_read(&mut self) -> ReadSequence {
         let read = ReadSequence::new(self.observed_sequence);
-        self.image_read = Some(read.clone());
+        self.windows_read = Some(read.clone());
         read
     }
 
     fn observed(&self, sequence: u32) -> bool {
         sequence == self.observed_sequence
             || self
-                .image_read
+                .windows_read
                 .as_ref()
                 .is_some_and(|read| read.matches(sequence))
     }
@@ -150,7 +150,7 @@ impl ClipboardSync {
         if sequence == 0 || self.observed(sequence) {
             return false;
         }
-        self.image_read = None;
+        self.windows_read = None;
         self.observed_sequence = sequence;
         if Some(sequence) == self.written_sequence {
             return false;

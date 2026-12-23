@@ -1395,7 +1395,7 @@ pub(super) fn disabled_source(ctx: &Context<'_>, source: Source) -> Result<ItemV
         ),
         Source::Pc => (
             "电脑剪贴板历史未开启",
-            "开启后记录在电脑上复制的内容（跳过密码等敏感内容），可随时发到 iPhone",
+            "在本机加密保存新复制的文字、图片和本机文件位置。跳过标记为敏感的内容，不共享历史记录。",
             "开启电脑剪贴板历史",
         ),
     };

@@ -28,7 +28,7 @@ pub(super) const DEVELOPER_HELP: &str = concat!(
     "打开 iPhone「设置 → 隐私与安全性」，在底部找到「开发者模式」并打开，按提示重启。",
     "重启后解锁，在弹窗中点「打开」，再点下方按钮。若仍没有该开关，可能是公司或学校管理的设备。"
 );
-const DRIVER_HELP: &str = "需要先安装 Apple 设备连接组件。将通过 Windows 包管理器安装 Apple Mobile Device Support，并代表你接受其许可协议。";
+const DRIVER_HELP: &str = "连接 iPhone 需要 Apple 组件，电脑历史不需要。选择安装后，Windows 包管理器将安装 Apple Mobile Device Support，并代表你接受其许可协议。";
 const SERVICE_HELP: &str = "Apple 连接服务不可用或无法读取设备。修复将请求管理员权限，启动或重启该服务并恢复为自动启动，可能暂时中断其他 Apple 软件的设备连接。";
 const USB_DRIVER_HELP: &str = "电脑检测到了 iPhone，但 Apple 的 USB 驱动没有正常工作。修复将请求管理员权限，为这台电脑重新安装 Apple 自带的驱动。";
 const APPLE_DEVICES_HELP: &str = "这台电脑使用 Microsoft Store 版 Apple Devices，它的设备连接进程没有运行。打开 Apple Devices 即可启动它，不需要管理员权限，也不需要另外安装组件。";
@@ -115,15 +115,27 @@ impl Builder<'_> {
         } else {
             self.body.height
         };
-        let title = tr!(language, caption).into_owned();
-        let primary = Button::text(
-            scene,
-            Rect::new(PAD, footer_bottom - 67.0, INNER, 44.0),
-            ButtonStyle::Primary,
-            &title,
-            self.scene.theme(),
-        )?;
-        self.add_button(primary, title, action, false, ControlRole::Button)?;
+        let mut actions = vec![(caption, action, ButtonStyle::Primary)];
+        if self.state.can_activate(SettingsAction::OpenPcHistory) {
+            actions.push((
+                "使用电脑历史",
+                SettingsAction::OpenPcHistory,
+                ButtonStyle::Tinted,
+            ));
+        }
+        let stride = (INNER + 8.0) / actions.len() as f32;
+        for (index, (caption, action, style)) in actions.into_iter().enumerate() {
+            let title = tr!(language, caption).into_owned();
+            let x = PAD + index as f32 * stride;
+            let button = Button::text(
+                scene,
+                Rect::new(x, footer_bottom - 67.0, stride - 8.0, 44.0),
+                style,
+                &title,
+                scene.theme(),
+            )?;
+            self.add_button(button, title, action, false, ControlRole::Button)?;
+        }
         let version = scene.text(
             &version_label(self.state.version()),
             TextStyle {

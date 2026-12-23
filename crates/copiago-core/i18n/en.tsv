@@ -41,7 +41,13 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 等待你在电脑上复制	Waiting for PC copies
 在电脑上复制的文字和图片会出现在这里，可随时发到 iPhone	Text and images copied on this PC will appear here. Send an item to your iPhone when needed.
 电脑剪贴板历史未开启	PC clipboard history is off
-开启后记录在电脑上复制的内容（跳过密码等敏感内容），可随时发到 iPhone	Save future PC copies to send to your iPhone. Items marked as sensitive are skipped.
+使用电脑历史	Use PC history
+这台电脑	This PC
+仅在本机加密保存。关闭后仍可查看已有记录。	Encrypted on this PC. Turning it off keeps existing entries.
+查看连接步骤	View setup steps
+在本机加密保存新复制的文字、图片和本机文件位置。跳过标记为敏感的内容，不共享历史记录。	Keep an encrypted history of new text, images and file paths on this PC only. Skip items marked sensitive.
+电脑历史已关闭，可在设置中开启	PC history is off. Turn it on in Settings.
+电脑历史已开启，复制内容后可在这里查看	PC history is on. Copy something to see it here.
 开启电脑剪贴板历史	Enable PC clipboard history
 用数据线连接并解锁 iPhone	Connect and unlock your iPhone
 使用 USB 数据线连接这台电脑，并保持手机解锁。	Connect your iPhone to this PC with a USB cable and keep it unlocked.
@@ -75,7 +81,7 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 现在可以拔掉数据线，继续无线同步。	You can unplug the cable and keep syncing over Wi-Fi.
 开始使用	Get started
 开启开发者模式并重启手机	Enable Developer Mode and restart
-需要先安装 Apple 设备连接组件。将通过 Windows 包管理器安装 Apple Mobile Device Support，并代表你接受其许可协议。	Apple Mobile Device Support is required. Windows Package Manager will install it and accept its license agreement on your behalf.
+连接 iPhone 需要 Apple 组件，电脑历史不需要。选择安装后，Windows 包管理器将安装 Apple Mobile Device Support，并代表你接受其许可协议。	Connecting an iPhone requires Apple support. PC history doesn't. If you choose to install it, Windows Package Manager will install Apple Mobile Device Support and accept its license agreement on your behalf.
 安装连接组件	Install Apple support
 正在连接…	Connecting…
 正在连接 iPhone…	Connecting to iPhone…

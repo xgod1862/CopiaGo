@@ -280,12 +280,22 @@ impl Host<'_> {
                     diagnostic::event(format_args!("event=manual_download_opened"));
                     self.phone.settings.set_notice(Some(notice));
                 }
+                SettingsEffect::ShowPcHistory => {
+                    self.history_page.open_pc_history();
+                    self.navigate(Screen::History, now);
+                    return;
+                }
                 SettingsEffect::ShowHistory => {
                     self.navigate(Screen::History, now);
                     return;
                 }
                 SettingsEffect::ShowPairingGuide => {
-                    self.navigate(Screen::Guide, now);
+                    if action == SettingsAction::OpenPairingGuide {
+                        // Apple support may have been installed since PC-only startup.
+                        self.show(Screen::Guide, now, "settings");
+                    } else {
+                        self.navigate(Screen::Guide, now);
+                    }
                     return;
                 }
                 SettingsEffect::ShowSettings => {

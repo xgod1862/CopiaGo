@@ -19,8 +19,10 @@ use copiago_core::{
 
 use crate::components::Status;
 
+mod onboarding;
 mod update;
 mod view;
+pub use onboarding::SettingsOrigin;
 pub use update::{UpdatePackage, UpdateStage, UpdateState, format_size};
 pub use view::{ControlInfo, ControlRole, SettingsLayout, SettingsScreen, SettingsView};
 
@@ -105,6 +107,9 @@ pub enum SettingsAction {
     /// Copy the report and open a prefilled GitHub issue form.
     ReportIssue,
     OpenSettings,
+    /// Browse local records. Recording requires a separate opt-in.
+    OpenPcHistory,
+    OpenPairingGuide,
     Back,
     Close,
 }
@@ -134,6 +139,7 @@ pub enum SettingsEffect {
     InstallDriver,
     OpenAppleDevicesStore,
     ShowHistory,
+    ShowPcHistory,
     ShowPairingGuide,
     OpenUpdate,
     DownloadUpdate,
@@ -329,6 +335,7 @@ pub struct SettingsState {
     profile: Option<PathBuf>,
     pub phones: Vec<PhoneView>,
     pub managing: Option<i64>,
+    pub settings_origin: SettingsOrigin,
     data_dir: PathBuf,
     settings: Settings,
     version: String,
@@ -353,6 +360,7 @@ impl SettingsState {
             profile: None,
             phones: vec![],
             managing: None,
+            settings_origin: SettingsOrigin::Tray,
             settings: Settings::load(&data_dir),
             data_dir,
             version: version.into(),
@@ -472,6 +480,7 @@ impl SettingsState {
             ConnectionPhase::Waiting | ConnectionPhase::Connecting if self.retry_hint.is_some() => {
                 Status::Reconnecting
             }
+            ConnectionPhase::Setup if self.connection.device.is_none() => Status::Disconnected,
             ConnectionPhase::Waiting
             | ConnectionPhase::DeveloperMode
             | ConnectionPhase::RetryRequired
@@ -665,6 +674,8 @@ impl SettingsState {
                     | DriverState::ServiceUnavailable
                     | DriverState::UsbDriver
             ),
+            SettingsAction::OpenPcHistory => self.offer_pc_history(),
+            SettingsAction::OpenPairingGuide => self.unpaired(),
             SettingsAction::FinishPairing => self.connection.pairing_complete(),
             SettingsAction::OpenUpdate => self.update.is_some(),
             SettingsAction::DownloadUpdate
@@ -838,13 +849,11 @@ impl SettingsState {
                 self.cancel_confirmation();
                 SettingsEffect::ShowSettings
             }
+            SettingsAction::OpenPcHistory => SettingsEffect::ShowPcHistory,
+            SettingsAction::OpenPairingGuide => SettingsEffect::ShowPairingGuide,
             SettingsAction::Back => {
                 self.cancel_confirmation();
-                if self.connection.show_guide() && self.phones.iter().all(|phone| !phone.online) {
-                    SettingsEffect::ShowPairingGuide
-                } else {
-                    SettingsEffect::ShowHistory
-                }
+                self.settings_back()
             }
             SettingsAction::Close => {
                 self.cancel_confirmation();

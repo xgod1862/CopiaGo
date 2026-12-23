@@ -357,6 +357,7 @@ enum ContentKey {
     },
     Guide {
         phase: ConnectionPhase,
+        offer_pc_history: bool,
         complete: bool,
         result: (&'static str, &'static str),
     },
@@ -390,6 +391,7 @@ impl LayoutKey {
             },
             SettingsScreen::PairingGuide => ContentKey::Guide {
                 phase: connection.phase,
+                offer_pc_history: state.can_activate(SettingsAction::OpenPcHistory),
                 complete: connection.pairing_complete(),
                 result: connection.pairing_result(),
             },

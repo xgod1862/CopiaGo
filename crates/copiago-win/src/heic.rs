@@ -257,11 +257,17 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
                 };
                 match decoded {
                     Ok(image) => image,
-                    // Heifer 1.9 reports the SPS pixel limit for a visible tile
-                    // or auxiliary alpha plane as this specific codec error.
+                    // Heifer 1.9 caps each picture at min(hvcC SPS size, request
+                    // budget). An inconsistent in-band SPS hits the same error;
+                    // require evidence of an oversized tile or alpha plane.
                     Err(heifer::Error::Hevc(heifer_hevc_dec::Error::Unimplemented(
                         "picture larger than the configured size limit",
-                    ))) if thumbnail => embedded(bytes, w, h)?,
+                    ))) if thumbnail
+                        && (grid.is_some_and(|g| g.tile_pixels > THUMBNAIL_PIXELS)
+                            || (info.has_alpha && oversized_alpha(bytes)?)) =>
+                    {
+                        embedded(bytes, w, h)?
+                    }
                     Err(_) => return Err(Failure::Invalid),
                 }
             }
@@ -292,6 +298,30 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
         return Err(Failure::Invalid);
     }
     Ok((image, original))
+}
+
+/// Only inspect the first alpha plane, using Heifer 1.9's auxiliary types.
+/// Avoid collecting and cloning metadata for all unrelated auxiliary images.
+fn oversized_alpha(bytes: &[u8]) -> Result<bool, Failure> {
+    use heifer_isobmff::boxes::Property;
+    let file = HeifFile::parse(bytes).map_err(|_| Failure::Invalid)?;
+    for id in file.referencing_items(file.primary_id, b"auxl") {
+        let alpha = file
+            .item_properties(id)
+            .map_err(|_| Failure::Invalid)?
+            .any(|prop| {
+                matches!(prop, Property::AuxiliaryType(urn) if matches!(urn.as_str(),
+                "urn:mpeg:hevc:2015:auxid:1" | "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"))
+            });
+        if alpha {
+            let mut pixels = 0;
+            if let Some(config) = file.hevc_config(id).map_err(|_| Failure::Invalid)? {
+                inspect_sps(config, &mut pixels)?;
+            }
+            return Ok(pixels > THUMBNAIL_PIXELS);
+        }
+    }
+    Ok(false)
 }
 
 /// No bounded decode is possible without an embedded thumbnail. TooLarge
@@ -564,6 +594,23 @@ mod tests {
         bytes[offset..offset + 4].copy_from_slice(&512i32.to_be_bytes());
         let (thumb, _) = decode(&bytes, request).unwrap();
         assert_eq!((thumb.width, thumb.height), (64, 64));
+    }
+
+    #[test]
+    fn inconsistent_in_band_sps_is_not_a_thumbnail_budget_failure() {
+        let bytes = include_bytes!("image/fixtures/cropped-grid.heic");
+        let file = HeifFile::parse(bytes).unwrap();
+        let config = file.hevc_config(4).unwrap().unwrap().clone();
+        let mut units = file.hevc_config(1).unwrap().unwrap().nal_units.clone();
+        let data = file.item_data(1).unwrap();
+        assert_eq!(data[..4], ((data.len() - 4) as u32).to_be_bytes());
+        units.push(data[4..].to_vec());
+        let mut writer = HeifWriter::new();
+        writer.add_image(&ImageSpec::new(64, 64, config, &units));
+        let broken = writer.finish();
+        for request in [Request::Full, Request::Thumbnail(48, 48)] {
+            assert_eq!(decode(&broken, request), Err(Failure::Invalid));
+        }
     }
 
     #[test]

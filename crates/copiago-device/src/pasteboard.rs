@@ -610,9 +610,13 @@ async fn watch_updates(
                         if duplicate || echo {
                             continue;
                         }
-                        if let Some(DeviceEvent::Clip { while_disconnected, observed_at, .. }) = &mut event {
-                            *observed_at = read_at;
-                            *while_disconnected = was_stale;
+                        match &mut event {
+                            Some(DeviceEvent::Clip { while_disconnected, observed_at, .. }) => {
+                                *observed_at = read_at;
+                                *while_disconnected = was_stale;
+                            }
+                            Some(DeviceEvent::FileOffer(_, observed_at)) => *observed_at = read_at,
+                            _ => {}
                         }
                         if let Some(event) = event
                             && emit(event).is_break()

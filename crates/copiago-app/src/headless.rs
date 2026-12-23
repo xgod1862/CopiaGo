@@ -324,7 +324,7 @@ impl Host<'_> {
                 self.log
                     .event("push_failed", format_args!("reason={error}"));
             }
-            DeviceEvent::FileOffer(offer) => self.on_file_offer(peer, offer),
+            DeviceEvent::FileOffer(offer, _) => self.on_file_offer(peer, offer),
             DeviceEvent::UploadProgress(..) | DeviceEvent::UploadResult(..) => {}
             DeviceEvent::FileProgress(id, progress) => self.log.event(
                 "file_progress",

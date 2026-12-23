@@ -153,7 +153,7 @@ mod windows {
                     target_epoch.set(epoch);
                     first_offer.borrow_mut().take();
                 }
-                DeviceEvent::FileOffer(offer) => {
+                DeviceEvent::FileOffer(offer, _) => {
                     println!("elapsed_ms={elapsed} file_offered");
                     if check_expiry && !expiry_requested.get() && offer.change.is_some() {
                         let mut first = first_offer.borrow_mut();

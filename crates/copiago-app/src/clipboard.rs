@@ -230,14 +230,16 @@ impl ClipboardSync {
             return (true, None);
         }
         let outgoing = if has_peers { self.relay(clip) } else { None };
-        let sequence = current_sequence();
-        if sequence != 0
-            && sequence != self.observed_sequence
-            && Some(sequence) != self.written_sequence
-        {
+        if self.local_copy_waiting(current_sequence()) {
             return (true, None);
         }
         (false, outgoing)
+    }
+
+    pub(super) fn local_copy_waiting(&self, sequence: u32) -> bool {
+        sequence != 0
+            && sequence != self.observed_sequence
+            && Some(sequence) != self.written_sequence
     }
 
     pub(super) fn is_latest(&self, at: std::time::Instant) -> bool {
@@ -302,7 +304,7 @@ impl ClipboardSync {
         if matches!(
             event,
             DeviceEvent::ClipboardCleared
-                | DeviceEvent::FileOffer(_)
+                | DeviceEvent::FileOffer(..)
                 | DeviceEvent::Unsupported { .. }
                 | DeviceEvent::ReadFailed { .. }
                 | DeviceEvent::RemoteClipboard
@@ -443,13 +445,16 @@ mod tests {
     fn phone_changes_without_text_invalidate_previous_push_and_held_copy() {
         for event in [
             DeviceEvent::ClipboardCleared,
-            DeviceEvent::FileOffer(copiago_core::clip::FileOffer {
-                name: "sample.pdf".into(),
-                uti: "com.adobe.pdf".into(),
-                size: 1,
-                change: None,
-                data: None,
-            }),
+            DeviceEvent::FileOffer(
+                copiago_core::clip::FileOffer {
+                    name: "sample.pdf".into(),
+                    uti: "com.adobe.pdf".into(),
+                    size: 1,
+                    change: None,
+                    data: None,
+                },
+                std::time::Instant::now(),
+            ),
             DeviceEvent::RemoteClipboard,
         ] {
             let mut sync = ClipboardSync::new(Settings::default(), 10);

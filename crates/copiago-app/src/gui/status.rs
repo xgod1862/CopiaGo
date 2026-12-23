@@ -204,9 +204,9 @@ impl Host<'_> {
                 }
                 self.set_status(notice, StatusTone::Warning);
             }
-            DeviceEvent::FileOffer(offer) => {
+            DeviceEvent::FileOffer(offer, observed_at) => {
                 self.invalidate_paste();
-                self.on_file_offer(offer);
+                self.on_file_offer(offer, observed_at);
             }
             DeviceEvent::UploadProgress(id, progress) => {
                 self.phone.sender.update_upload(id, progress)

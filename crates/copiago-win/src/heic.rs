@@ -301,7 +301,7 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
 fn exceeds_thumbnail_budget(bytes: &[u8]) -> Result<bool, Failure> {
     use heifer_isobmff::boxes::Property;
     let file = HeifFile::parse(bytes).map_err(|_| Failure::Invalid)?;
-    let mut items = HashSet::from([file.primary_id]);
+    let mut items = std::collections::BTreeSet::from([file.primary_id]);
     items.extend(file.referenced_items(file.primary_id, b"dimg"));
     for reference in &file.references {
         if reference.ref_type.0 != *b"auxl" || !reference.to.iter().any(|id| items.contains(id)) {
@@ -317,15 +317,22 @@ fn exceeds_thumbnail_budget(bytes: &[u8]) -> Result<bool, Failure> {
             items.extend(file.referenced_items(reference.from, b"dimg"));
         }
     }
-    let mut pixels = 0;
     let mut remaining = MAX_IMAGE_BYTES as u64;
-    let mut configs = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut configs = Vec::new();
     for id in items {
         let Some(config) = file.hevc_config(id).map_err(|_| Failure::Invalid)? else {
             continue;
         };
-        if configs.insert(std::ptr::from_ref(config)) {
-            inspect_sps(config, &mut pixels)?;
+        if seen.insert(std::ptr::from_ref(config)) {
+            if config
+                .nal_units
+                .iter()
+                .any(|unit| contains_start_code(unit))
+            {
+                return Err(Failure::Invalid);
+            }
+            configs.push(config);
         }
         // Bound shared extents and repeated item references independently of
         // the decoder. Inspect NAL headers only, never reconstruct a picture.
@@ -334,7 +341,19 @@ fn exceeds_thumbnail_budget(bytes: &[u8]) -> Result<bool, Failure> {
         let data = file.item_data(id).map_err(|_| Failure::Invalid)?;
         validate_picture_headers(&data, config)?;
     }
+    // Validate every picture's framing before an oversized auxiliary SPS
+    // can short-circuit the size check, regardless of item ID or file order.
+    let mut pixels = 0;
+    for config in configs {
+        inspect_sps(config, &mut pixels)?;
+    }
     Ok(pixels > THUMBNAIL_PIXELS)
+}
+
+// A length-delimited HEVC NAL must escape start codes in its payload.
+// Otherwise conversion to Annex B exposes extra units to the decoder.
+fn contains_start_code(unit: &[u8]) -> bool {
+    unit.windows(3).any(|prefix| prefix == [0, 0, 1])
 }
 
 /// In hvc1 the configuration supplies the sequence parameter sets. A different
@@ -355,6 +374,9 @@ fn validate_picture_headers(mut data: &[u8], config: &HevcConfig) -> Result<(), 
         data = rest;
         if nal.is_empty() {
             continue;
+        }
+        if contains_start_code(nal) {
+            return Err(Failure::Invalid);
         }
         let kind = NalHeader::parse(nal)
             .map_err(|_| Failure::Invalid)?
@@ -650,9 +672,16 @@ mod tests {
         let data = file.item_data(1).unwrap();
         assert_eq!(data[..4], ((data.len() - 4) as u32).to_be_bytes());
         units.push(data[4..].to_vec());
-        for with_alpha in [false, true] {
+        // Heifer reconstructs Annex B, so coalescing the units under one
+        // length prefix must not hide the second unit (the conflicting SPS).
+        let coalesced = [units.join(&[0u8, 0, 0, 1][..])];
+        for (payload, with_alpha) in [
+            (units.as_slice(), false),
+            (&units[..], true),
+            (&coalesced[..], true),
+        ] {
             let mut writer = HeifWriter::new();
-            let primary = writer.add_image(&ImageSpec::new(64, 64, config.clone(), &units));
+            let primary = writer.add_image(&ImageSpec::new(64, 64, config.clone(), payload));
             if with_alpha {
                 // A later, oversized auxiliary picture must not hide a corrupt primary.
                 let alpha = [file.item_data(2).unwrap()[4..].to_vec()];

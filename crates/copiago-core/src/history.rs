@@ -131,25 +131,6 @@ impl History {
         )
     }
 
-    /// A failed tray copy may direct the user to an existing phone image.
-    /// Never recreate a deleted row or claim the image is saved on a read error.
-    pub fn latest_is_image(&self, bytes: &[u8]) -> bool {
-        bytes.len() <= MAX_ITEM_BYTES
-            && self
-                .connect(false)
-                .and_then(|db| {
-                    is_duplicate(
-                        &db,
-                        Source::Phone,
-                        self.device_key,
-                        SyncKind::Image.as_str(),
-                        bytes,
-                        &[],
-                    )
-                })
-                .unwrap_or(false)
-    }
-
     /// Records a clip for the selected source. The caller checks the corresponding save setting.
     /// Returns true for an inserted clip or a duplicate of that source's latest clip.
     /// Returns false for an empty clip, a file pending receipt, or a payload over 32 MiB.

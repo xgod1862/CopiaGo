@@ -91,6 +91,14 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 仅记录 iPhone，可在下方分开设置	iPhone only. Adjust each source below.
 仅记录电脑，可在下方分开设置	PC only. Adjust each source below.
 使用 iPhone 上最新复制的内容	Use latest iPhone copy
+暂停 15 分钟	Pause for 15 minutes
+暂停 1 小时	Pause for 1 hour
+暂停直到手动恢复	Pause until resumed
+立即恢复	Resume now
+自动同步已暂停，直到手动恢复	Auto-sync paused until resumed
+自动同步已暂停 · {time} 恢复	Auto-sync paused until {time}
+{status} · 电脑历史仍会记录	{status} · PC history still records copies
+无法读写暂停状态，请在重启后确认同步状态	Couldn’t read or save the pause setting. Check sync after restarting.
 连接与设置	Connection & settings
 退出	Quit
 无法删除配对记录	Could not remove the pairing record.

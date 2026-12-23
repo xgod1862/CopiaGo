@@ -53,7 +53,7 @@ pub(super) struct ChromeButton {
 #[derive(Clone, PartialEq)]
 struct BannerKey {
     text: String,
-    retry: Option<&'static str>,
+    action: Option<(HistoryAction, &'static str)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -323,14 +323,21 @@ impl Chrome {
         // Banner.
         let banner = page.banner(now).map(|banner| BannerKey {
             text: banner.text.render(language).into_owned(),
-            retry: status.can_retry.then_some(crate::stream::retry_label(
-                status.connection == Status::Reconnecting,
-            )),
+            action: if status.pause.is_some() {
+                Some((HistoryAction::ResumeSync, "立即恢复"))
+            } else {
+                status.can_retry.then_some((
+                    HistoryAction::Retry,
+                    crate::stream::retry_label(status.connection == Status::Reconnecting),
+                ))
+            },
         });
         if banner != self.banner_key {
             let shown_before = self.banner_key.is_some();
             if let Some(key) = &banner {
                 self.rebuild_banner(scene, animator, measure, key, shown_before)?;
+            } else {
+                self.banner_retry = None;
             }
             if banner.is_some() != shown_before {
                 let (opacity, y) = if banner.is_some() {
@@ -518,7 +525,7 @@ impl Chrome {
         )?;
         let mut text_width = WIDTH - 2.0 * PAD - 40.0;
         self.banner_retry = None;
-        if let Some(label) = key.retry {
+        if let Some((action, label)) = key.action {
             let caption = tr!(self.language, label).into_owned();
             let width = measure.width(&caption, Font::Regular, 12.5)?.ceil() + 22.0;
             let button = Button::text(
@@ -531,7 +538,7 @@ impl Chrome {
             next.Children()?.InsertAtTop(button.visual())?;
             text_width -= width + 8.0;
             self.banner_retry = Some(ChromeButton {
-                target: HistoryTarget::Action(HistoryAction::Retry),
+                target: HistoryTarget::Action(action),
                 button,
                 label: caption,
                 tooltip: None,
@@ -584,7 +591,10 @@ impl Chrome {
     /// Banner buttons live in the banner's coordinates.
     fn button_bounds(&self, button: &ChromeButton) -> Rect {
         let bounds = button.button.bounds();
-        if button.target == HistoryTarget::Action(HistoryAction::Retry) {
+        if matches!(
+            button.target,
+            HistoryTarget::Action(HistoryAction::Retry | HistoryAction::ResumeSync)
+        ) {
             bounds.translated(Vector2::new(0.0, HEADER))
         } else {
             bounds
@@ -596,11 +606,6 @@ impl Chrome {
             return Some(target);
         }
         for button in self.button_list() {
-            if button.target == HistoryTarget::Action(HistoryAction::Retry)
-                && self.banner_key.is_none()
-            {
-                continue;
-            }
             let bounds = self.button_bounds(button);
             if bounds.contains(point) && button.button.enabled() {
                 return Some(button.target);
@@ -664,11 +669,6 @@ impl Chrome {
             controls.extend(self.menu.controls());
         }
         for button in self.button_list() {
-            if button.target == HistoryTarget::Action(HistoryAction::Retry)
-                && self.banner_key.is_none()
-            {
-                continue;
-            }
             controls.push((
                 button.target,
                 button.label.clone(),

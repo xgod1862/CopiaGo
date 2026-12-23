@@ -451,6 +451,25 @@ fn a_single_file_retries_the_whole_send() {
 }
 
 #[test]
+fn paused_banner_is_immediate_and_stale_resume_clicks_are_ignored() {
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let target = HistoryTarget::Action(HistoryAction::ResumeSync);
+    let text = message!("自动同步已暂停，直到手动恢复");
+    page.set_status(HistoryStatus {
+        pause: Some(text.clone()),
+        connection: Status::Reconnecting,
+        can_retry: true,
+        ..Default::default()
+    });
+    assert_eq!(page.banner(now).unwrap().text, text);
+    assert_eq!(page.banner_deadline(now), None);
+    assert_eq!(page.activate(target, now), Some(HistoryAction::ResumeSync));
+    page.set_status(HistoryStatus::default());
+    assert_eq!(page.activate(target, now), None);
+}
+
+#[test]
 fn saved_pairing_shows_retry_after_grace_without_fabricating_a_disconnect() {
     let start = Instant::now();
     let due = start + Duration::from_secs(stream::BANNER_GRACE_SECONDS);

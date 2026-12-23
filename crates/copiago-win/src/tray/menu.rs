@@ -23,6 +23,10 @@ pub enum TrayAction {
     IconPress,
     /// Only the icon's primary mouse selection toggles the panel.
     TogglePopup,
+    Pause15,
+    PauseHour,
+    PauseManual,
+    Resume,
 }
 
 impl TrayAction {
@@ -34,6 +38,10 @@ impl TrayAction {
             4 => Some(Self::Exit),
             5 => Some(Self::IconPress),
             6 => Some(Self::TogglePopup),
+            7 => Some(Self::Pause15),
+            8 => Some(Self::PauseHour),
+            9 => Some(Self::PauseManual),
+            10 => Some(Self::Resume),
             _ => None,
         }
     }
@@ -43,6 +51,10 @@ impl TrayAction {
 pub struct TrayMenuLabels<'a> {
     pub history: &'a str,
     pub use_latest: &'a str,
+    pub pause_15: &'a str,
+    pub pause_hour: &'a str,
+    pub pause_manual: &'a str,
+    pub resume: &'a str,
     pub settings: &'a str,
     pub exit: &'a str,
 }
@@ -51,6 +63,10 @@ pub struct TrayMenuLabels<'a> {
 pub(super) struct Labels {
     history: Vec<u16>,
     use_latest: Vec<u16>,
+    pause_15: Vec<u16>,
+    pause_hour: Vec<u16>,
+    pause_manual: Vec<u16>,
+    resume: Vec<u16>,
     settings: Vec<u16>,
     exit: Vec<u16>,
 }
@@ -63,6 +79,10 @@ impl From<TrayMenuLabels<'_>> for Labels {
         Self {
             history: wide(labels.history),
             use_latest: wide(labels.use_latest),
+            pause_15: wide(labels.pause_15),
+            pause_hour: wide(labels.pause_hour),
+            pause_manual: wide(labels.pause_manual),
+            resume: wide(labels.resume),
             settings: wide(labels.settings),
             exit: wide(labels.exit),
         }
@@ -72,7 +92,7 @@ impl From<TrayMenuLabels<'_>> for Labels {
 pub(super) struct Menu(pub(super) HMENU);
 
 impl Menu {
-    pub(super) fn new(labels: &Labels, has_latest: bool) -> io::Result<Self> {
+    pub(super) fn new(labels: &Labels, has_latest: bool, paused: bool) -> io::Result<Self> {
         // SAFETY: CreatePopupMenu creates a fresh handle and takes no arguments.
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
@@ -80,8 +100,15 @@ impl Menu {
         }
         let menu = Self(menu);
         menu.append(TrayAction::OpenHistory, &labels.history)?;
-        if has_latest {
-            menu.append(TrayAction::UseLatest, &labels.use_latest)?;
+        if paused {
+            menu.append(TrayAction::Resume, &labels.resume)?;
+        } else {
+            if has_latest {
+                menu.append(TrayAction::UseLatest, &labels.use_latest)?;
+            }
+            menu.append(TrayAction::Pause15, &labels.pause_15)?;
+            menu.append(TrayAction::PauseHour, &labels.pause_hour)?;
+            menu.append(TrayAction::PauseManual, &labels.pause_manual)?;
         }
         menu.append(TrayAction::OpenSettings, &labels.settings)?;
         menu.append(TrayAction::Exit, &labels.exit)?;

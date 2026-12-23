@@ -31,6 +31,8 @@ pub(super) struct Phone {
     pub pushes: PushTracker,
     pub sender: file_send::FileSender,
     pub outgoing: ClipboardSync,
+    /// Only observations after the worker's fresh pasteboard baseline are eligible.
+    pub incoming_epoch: copiago_device::SyncEpoch,
     pub history_epoch: u64,
 }
 
@@ -63,20 +65,24 @@ impl Phone {
         settings: SettingsState,
         waker: window::WindowWaker,
         dispatch: &mpsc::Sender<crate::worker::RoutedEvent>,
+        sync: &copiago_device::SyncControl,
     ) -> io::Result<Self> {
         let options = DeviceRunOptions {
+            sync: sync.clone(),
             phone_key: Some(key),
             language: settings.language(),
             follow_saved_language: true,
             ..Default::default()
         };
         let worker = DeviceWorker::start_routed(root.to_owned(), options, waker, dispatch.clone())?;
-        let outgoing = ClipboardSync::new(settings.settings().clone(), 0);
+        let mut outgoing = ClipboardSync::new(settings.settings().clone(), 0);
+        outgoing.set_epoch(sync.current(), 0);
         Ok(Self {
             key,
             settings,
             worker,
             outgoing,
+            incoming_epoch: Default::default(),
             history_epoch: 0,
             connection: Default::default(),
             offer: Default::default(),
@@ -199,7 +205,14 @@ impl Host<'_> {
     fn spawn_phone(&mut self) -> io::Result<i64> {
         let key = new_phone_key();
         let state = phone_settings(&self.data_dir, key, false, self.phone.settings.startup());
-        let phone = Phone::start(&self.data_dir, key, state, self.waker, &self.dispatch)?;
+        let phone = Phone::start(
+            &self.data_dir,
+            key,
+            state,
+            self.waker,
+            &self.dispatch,
+            &self.pause.control,
+        )?;
         self.peers.insert(key, phone);
         Ok(key)
     }

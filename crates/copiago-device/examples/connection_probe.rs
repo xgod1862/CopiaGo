@@ -99,7 +99,7 @@ mod windows {
         let expiry_verified = Cell::new(false);
         let (send, mut commands) = mpsc::channel(1);
         let (signal, signals) = mpsc::channel(1);
-        let worker = run_device(&root, options, &mut commands, signals, |event| {
+        let worker = run_device(&root, options.clone(), &mut commands, signals, |event| {
             let elapsed = started.elapsed().as_millis();
             match event {
                 DeviceEvent::Status(ConnState::Connected { wireless }, _) => {

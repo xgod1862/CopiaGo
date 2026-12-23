@@ -16,7 +16,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use crate::{ConnState, DeviceCommand, DeviceEvent, FileProgress};
+use crate::{ConnState, DeviceCommand, DeviceEvent, FileProgress, SyncControl, SyncEpoch};
 
 mod content;
 mod file_offer;
@@ -151,6 +151,8 @@ enum SetItem {
 /// State owned by the worker for one paired phone. Drop it when switching phones.
 #[derive(Default)]
 pub(crate) struct PasteboardState {
+    pub(crate) sync: SyncControl,
+    baseline: SyncEpoch,
     last_change: Option<PasteboardChange>,
     last_push: Option<([u8; 32], Instant)>,
     confirmed: bool,
@@ -161,6 +163,18 @@ pub(crate) struct PasteboardState {
 }
 
 impl PasteboardState {
+    /// Never turn a pause-time snapshot into a reconnect copy. An unreadable
+    /// listing with content isn't a safe baseline; keep polling metadata only.
+    fn rebase(&mut self, epoch: SyncEpoch, listing: Snapshot) -> bool {
+        self.remote_shown = listing.remote;
+        if listing.change.is_none() && !listing.remote && listing.types().next().is_some() {
+            return false;
+        }
+        self.last_change = listing.change;
+        self.baseline = epoch;
+        true
+    }
+
     pub(super) fn reconnect(&mut self, initial: Option<PasteboardChange>) -> bool {
         if self.last_change.is_none() {
             self.last_change = initial;
@@ -396,14 +410,22 @@ async fn watch_updates(
     mut emit: impl FnMut(DeviceEvent) -> ControlFlow<()>,
 ) -> Result<Option<DeviceCommand>, PasteboardError> {
     let changed = &signals.changed;
+    let sync = state.sync.clone();
+    let mut updates = sync.subscribe();
+    let mut epoch = *updates.borrow_and_update();
     let initial = pull_snapshot(backend, PullPolicy::AllPromised).await?;
     let _health = copiago_core::diagnostic::health::connected(wireless);
-    let initial_notice = state.note_remote(initial.remote);
-    if initial.remote {
+    let initial_notice = epoch.accepts(state.baseline) && state.note_remote(initial.remote);
+    if initial.remote || !epoch.accepts(state.baseline) {
         state.last_push = None;
     }
     copiago_core::diagnostic::event(format_args!("monitor_ready"));
-    let mut stale = state.reconnect(initial.change);
+    let mut stale = if epoch.accepts(state.baseline) {
+        state.reconnect(initial.change)
+    } else {
+        state.rebase(epoch, initial);
+        false
+    };
     if stale {
         changed.notify_one();
     }
@@ -417,6 +439,12 @@ async fn watch_updates(
         connected,
     ))
     .is_break()
+    {
+        return Ok(None);
+    }
+    if epoch != SyncEpoch::default()
+        && epoch.accepts(state.baseline)
+        && emit(DeviceEvent::SyncBoundary(epoch)).is_break()
     {
         return Ok(None);
     }
@@ -454,11 +482,23 @@ async fn watch_updates(
     let mut probing = false;
 
     let mut writing_file = false;
+    let mut writing_epoch = epoch;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     let mut retry = None;
     let mut failures = 0;
     loop {
         tokio::select! {
+            _ = updates.changed() => {
+                epoch = *updates.borrow_and_update();
+                state.last_push = None;
+                // Each read owns a private service connection. Drop any pending
+                // RESOLVE, but leave the notification, upload and explicit lanes up.
+                reading.set(None.into());
+                reader = Some(backend.fork());
+                stale = false;
+                retry = None;
+                next_poll = Instant::now();
+            }
             command = next_command(deferred.is_some()) => match command {
                 Some(DeviceCommand::Upload(file, id)) => {
                     if upload_active {
@@ -470,7 +510,7 @@ async fn watch_updates(
                         uploading.set(Some(upload_lane(backend.fork(), file, id, upload_tx.clone())).into());
                     }
                 }
-                Some(command @ (DeviceCommand::Push(..) | DeviceCommand::FetchOffer(..))) => {
+                Some(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..) | DeviceCommand::FetchOffer(..) | DeviceCommand::AutoFetchOffer(..))) => {
                     deferred = Some(command);
                 }
                 // The connection manager owns lifecycle commands.
@@ -484,7 +524,7 @@ async fn watch_updates(
                 if change.is_some() || matches!(result, Ok(_) | Err(PasteboardError::RequestTimeout | PasteboardError::ShortcutRejected | PasteboardError::ShortcutUnconfirmed | PasteboardError::FileSuperseded | PasteboardError::FileVerificationFailed)) {
                     writes += 1;
                 }
-                if change.is_some() || result.is_ok() {
+                if (writing_file || writing_epoch == epoch) && (change.is_some() || result.is_ok()) {
                     state.finish_push(change, writing_file);
                 }
                 writing_file = false;
@@ -530,6 +570,9 @@ async fn watch_updates(
             Some((lane, outcome)) = reading.as_mut(), if reader.is_none() => {
                 reading.set(None.into());
                 reader = Some(lane);
+                if epoch != sync.current() {
+                    continue;
+                }
                 match outcome {
                     ReadOutcome::Polled(Ok(listing)) => {
                         copiago_core::diagnostic::health::poll(true);
@@ -537,6 +580,15 @@ async fn watch_updates(
                             copiago_core::diagnostic::event(format_args!("event=metadata_recovered probe={probing} previous_failures={failures}"));
                         }
                         failures = 0;
+                        next_poll = Instant::now() + POLL_INTERVAL;
+                        if !epoch.accepts(state.baseline) {
+                            if state.rebase(epoch, listing) && !epoch.paused()
+                                && emit(DeviceEvent::SyncBoundary(epoch)).is_break()
+                            {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
                         // A remote listing has no change ID and so never schedules a
                         // read: report it here, unless a push replaced it meanwhile.
                         if poll_started_at_write == writes && writer.is_some() && listing.remote {
@@ -551,7 +603,6 @@ async fn watch_updates(
                         if listing.change.is_some() && listing.change != state.last_change {
                             changed.notify_one();
                         }
-                        next_poll = Instant::now() + POLL_INTERVAL;
                     }
                     ReadOutcome::Polled(Err(error)) => {
                         copiago_core::diagnostic::health::poll(false);
@@ -635,9 +686,13 @@ async fn watch_updates(
             // File SET also verifies the pasteboard change ID. Defer classification
             // of its notification until that ID is known, otherwise our ZIP looks
             // like an unsupported phone copy. Notify retains a pending change.
-            _ = changed.notified(), if !writing_file && retry.is_none() && reader.is_some() => {
+            _ = changed.notified(), if epoch.accepts(state.baseline) && !writing_file && retry.is_none() && reader.is_some() => {
                 let lane = reader.take().unwrap();
-                let job = ReadJob::Changed(state.last_change.clone());
+                if epoch != sync.current() {
+                    reader = Some(lane);
+                    continue;
+                }
+                let job = ReadJob::Changed(state.last_change.clone(), epoch);
                 read_started_at_write = writes;
                 read_at = std::time::Instant::now();
                 reading.set(Some(read_lane(lane, job, &language)).into());
@@ -649,7 +704,22 @@ async fn watch_updates(
         }
 
         match deferred.take() {
-            Some(DeviceCommand::Push(clip, id)) if writer.is_some() => {
+            Some(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..)))
+                if writer.is_some() =>
+            {
+                let (clip, id, auto) = command.into_push();
+                writing_epoch = sync.current();
+                if auto.is_some_and(|started| !writing_epoch.accepts(started)) {
+                    if emit(DeviceEvent::PushResult(
+                        id,
+                        Err(PasteboardError::FileCancelled),
+                    ))
+                    .is_break()
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 match state.begin_push(clip, id) {
                     Ok(item) => {
                         writing_file = matches!(item, SetItem::File { .. });
@@ -660,7 +730,7 @@ async fn watch_updates(
                             return Ok(None);
                         }
                         let lane = writer.take().unwrap();
-                        writing.set(Some(write_lane(lane, item, id)).into());
+                        writing.set(Some(write_lane(lane, item, id, &sync, auto)).into());
                     }
                     Err(error) => {
                         if emit(DeviceEvent::PushResult(id, Err(error))).is_break() {
@@ -669,9 +739,22 @@ async fn watch_updates(
                     }
                 }
             }
-            Some(DeviceCommand::FetchOffer(offer, id, _)) if downloader.is_some() => {
+            Some(command @ (DeviceCommand::FetchOffer(..) | DeviceCommand::AutoFetchOffer(..)))
+                if downloader.is_some() =>
+            {
+                let (offer, id, _, auto) = command.into_offer();
                 let lane = downloader.take().unwrap();
-                fetching.set(Some(fetch_lane(lane, offer, id, progress_sender.clone())).into());
+                fetching.set(
+                    Some(fetch_lane(
+                        lane,
+                        offer,
+                        id,
+                        progress_sender.clone(),
+                        &sync,
+                        auto,
+                    ))
+                    .into(),
+                );
             }
             other => deferred = other,
         }
@@ -682,7 +765,7 @@ enum ReadJob {
     Poll,
     /// Handle a change notification. Carries the last change seen when it started,
     /// so an already-seen listing skips the content request.
-    Changed(Option<PasteboardChange>),
+    Changed(Option<PasteboardChange>, SyncEpoch),
 }
 
 enum ReadOutcome {
@@ -701,16 +784,24 @@ async fn read_lane<B: PasteboardBackend>(
         ReadJob::Poll => {
             ReadOutcome::Polled(pull_snapshot(&mut lane, PullPolicy::AllPromised).await)
         }
-        ReadJob::Changed(last) => match pull_snapshot(&mut lane, PullPolicy::AllPromised).await {
-            Err(PasteboardError::RequestTimeout) => ReadOutcome::ListingTimedOut,
-            Err(error) => ReadOutcome::Read(Err(error)),
-            Ok(listing) if already_seen(listing.change.as_ref(), last.as_ref()) => {
-                ReadOutcome::Seen
+        ReadJob::Changed(last, epoch) => {
+            match pull_snapshot(&mut lane, PullPolicy::AllPromised).await {
+                Err(PasteboardError::RequestTimeout) => ReadOutcome::ListingTimedOut,
+                Err(error) => ReadOutcome::Read(Err(error)),
+                Ok(listing)
+                    if already_seen(listing.change.as_ref(), last.as_ref())
+                        || (epoch != SyncEpoch::default()
+                            && listing.change.is_none()
+                            && !listing.remote
+                            && listing.types().next().is_some()) =>
+                {
+                    ReadOutcome::Seen
+                }
+                Ok(listing) => {
+                    ReadOutcome::Read(read_clip(&mut lane, listing, language).await.map(Box::new))
+                }
             }
-            Ok(listing) => {
-                ReadOutcome::Read(read_clip(&mut lane, listing, language).await.map(Box::new))
-            }
-        },
+        }
     };
     (lane, outcome)
 }
@@ -730,6 +821,8 @@ async fn write_lane<B: PasteboardBackend>(
     mut lane: B,
     item: SetItem,
     id: Option<u64>,
+    sync: &SyncControl,
+    auto: Option<SyncEpoch>,
 ) -> (
     B,
     Option<u64>,
@@ -737,7 +830,10 @@ async fn write_lane<B: PasteboardBackend>(
     Result<(), PasteboardError>,
 ) {
     let file = matches!(item, SetItem::File { .. });
-    let (change, result) = set_with_timeout(&mut lane, item).await;
+    let (change, result) = sync
+        .run(auto, set_with_timeout(&mut lane, item))
+        .await
+        .unwrap_or((None, Err(PasteboardError::FileCancelled)));
     if file && matches!(result, Err(PasteboardError::RequestTimeout)) {
         copiago_core::diagnostic::event(format_args!(
             "event=file_push id={} result=timeout",
@@ -766,12 +862,18 @@ async fn fetch_lane<B: PasteboardBackend>(
     offer: FileOffer,
     id: u64,
     progress: mpsc::UnboundedSender<(u64, FileProgress)>,
+    sync: &SyncControl,
+    auto: Option<SyncEpoch>,
 ) -> (B, u64, Result<ReceivedFile, FileTransferError>) {
-    let result = lane
-        .fetch_file(offer, &mut |report| {
-            let _ = progress.send((id, report));
-        })
-        .await;
+    let result = sync
+        .run(
+            auto,
+            lane.fetch_file(offer, &mut |report| {
+                let _ = progress.send((id, report));
+            }),
+        )
+        .await
+        .unwrap_or(Err(FileTransferError::OfferExpired));
     (lane, id, result)
 }
 

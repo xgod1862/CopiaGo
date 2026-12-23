@@ -66,6 +66,10 @@ fn live_shell_anchor_and_secondary_window() -> Result<()> {
         TrayMenuLabels {
             history: "History",
             use_latest: "Use latest",
+            pause_15: "Pause for 15 minutes",
+            pause_hour: "Pause for 1 hour",
+            pause_manual: "Pause until resumed",
+            resume: "Resume now",
             settings: "Settings",
             exit: "Exit",
         },

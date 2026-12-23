@@ -159,6 +159,7 @@ impl Backend for NativeDevice<'_> {
         commands: &ClipboardQueue,
         emit: impl Fn(DeviceEvent) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
+        clipboard.sync = self.options.sync.clone();
         let wireless = transport == Transport::Wifi;
         // A USB lookup error is not a USB attempt. Only starting a real
         // session discards any idle discovery time from the previous attempt.

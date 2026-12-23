@@ -6,6 +6,7 @@ mod file_send;
 mod images;
 mod network;
 mod open_file;
+mod pause;
 mod phones;
 mod popup;
 mod report;
@@ -47,6 +48,7 @@ use crate::{
     VERSION,
     clipboard::ClipboardSync,
     launch::Launch,
+    pause::{Pause, SyncPause},
     tray_click::{Click, TrayClicks},
     window::{
         self, DesktopMessage, NetworkNotifications, PowerNotifications, WM_APP_TRAY, Window,
@@ -103,6 +105,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         NetworkNotifications::register(&window),
     );
 
+    let pause = SyncPause::load(&data_dir);
     let (dispatch, events) = mpsc::channel();
     let waker = window.waker();
     let mut peers = BTreeMap::new();
@@ -110,10 +113,10 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         let state = phone_settings(&data_dir, other, true, settings.startup());
         peers.insert(
             other,
-            Phone::start(&data_dir, other, state, waker, &dispatch)?,
+            Phone::start(&data_dir, other, state, waker, &dispatch, &pause.control)?,
         );
     }
-    let phone = Phone::start(&data_dir, key, settings, waker, &dispatch)?;
+    let phone = Phone::start(&data_dir, key, settings, waker, &dispatch, &pause.control)?;
     let channel = if launch.isolated {
         // A test instance must never replace the real installation.
         Channel::PageOnly
@@ -132,6 +135,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
     let mut host = Host {
         history: History::new(&data_dir),
         data_dir,
+        pause,
         clipboard_sync: ClipboardSync::new(
             phone.settings.settings().clone(),
             clipboard.sequence_number(),
@@ -165,6 +169,11 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         activate: launch.activate,
         isolated: launch.isolated,
     };
+    host.clipboard_sync.set_epoch(
+        host.pause.control.current(),
+        host.clipboard.sequence_number(),
+    );
+    host.report_pause_error();
     host.publish();
     diagnostic::event(format_args!(
         "event=ready paired={paired} pc_history={} file_shortcut={} notifications={}",
@@ -196,6 +205,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
 
 struct Host<'a> {
     data_dir: PathBuf,
+    pause: SyncPause,
     clipboard: Clipboard,
     clipboard_sync: ClipboardSync,
     tray: Tray,
@@ -343,6 +353,14 @@ impl Host<'_> {
                 self.apply_tray_click(click, now);
             }
             TrayAction::OpenHistory => self.show(Screen::History, now, "tray"),
+            TrayAction::Pause15 => {
+                self.set_pause(Pause::timed(std::time::SystemTime::now(), 15), now)
+            }
+            TrayAction::PauseHour => {
+                self.set_pause(Pause::timed(std::time::SystemTime::now(), 60), now)
+            }
+            TrayAction::PauseManual => self.set_pause(Pause::Manual, now),
+            TrayAction::Resume => self.set_pause(Pause::Off, now),
             TrayAction::OpenSettings => self.show(Screen::Settings, now, "tray"),
             TrayAction::UseLatest => {
                 if let Some(key) = self.pending_source {
@@ -531,6 +549,7 @@ impl Host<'_> {
     fn deadline(&self) -> Option<Instant> {
         [
             self.popup.deadline(),
+            self.pause.policy.deadline(),
             (self.picker.is_some()
                 || self.phones().any(|p| p.sender.preparing())
                 || self.reveal_file.pending()
@@ -555,6 +574,9 @@ impl Host<'_> {
     }
 
     fn tick(&mut self, now: Instant) {
+        if self.pause.policy.expired(std::time::SystemTime::now()) {
+            self.set_pause(Pause::Off, now);
+        }
         // Also drain after a lost wakeup or a disconnected preparation thread.
         if self.picker.is_some() || self.phones().any(|p| p.sender.preparing()) {
             self.poll_files(now);
@@ -696,6 +718,10 @@ fn menu_labels(language: Language) -> TrayMenuLabels<'static> {
     TrayMenuLabels {
         history: label("剪贴板历史"),
         use_latest: label("使用 iPhone 上最新复制的内容"),
+        pause_15: label("暂停 15 分钟"),
+        pause_hour: label("暂停 1 小时"),
+        pause_manual: label("暂停直到手动恢复"),
+        resume: label("立即恢复"),
         settings: label("连接与设置"),
         exit: label("退出"),
     }

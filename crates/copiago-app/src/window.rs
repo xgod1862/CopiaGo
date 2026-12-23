@@ -148,6 +148,7 @@ impl Window {
         self.events.borrow_mut().pop_front()
     }
 
+    #[cfg(test)]
     pub(super) fn next_event(&self) -> io::Result<Option<WindowEvent>> {
         loop {
             match self.take_event() {

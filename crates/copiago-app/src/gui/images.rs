@@ -159,6 +159,17 @@ impl<T: Send + 'static> Queue<T> {
         *revision = revision.wrapping_add(1);
     }
 
+    /// A Windows image may still be needed by PC history. Its send side is
+    /// guarded separately by the epoch captured before the read.
+    pub(super) fn cancel_automatic(&mut self) {
+        self.cancel_matching(|op| {
+            matches!(
+                op,
+                Operation::Phone(_) | Operation::HeldHistory(_) | Operation::Relay(_)
+            )
+        });
+    }
+
     pub(super) fn cancel(&mut self, op: Operation) {
         self.cancel_matching(|queued| queued == op);
     }
@@ -289,6 +300,23 @@ mod tests {
             assert!(queue.pending() && start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn pause_invalidates_late_phone_images_across_peers_but_keeps_explicit_work_and_pc_history() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::Phone(1), Box::new(|| 1));
+        assert!(queue.poll().unwrap().is_none());
+        queue.push(Operation::Relay(2), Box::new(|| 2));
+        queue.push(Operation::HeldHistory(3), Box::new(|| 3));
+        queue.push(Operation::ReadWindows, Box::new(|| 4));
+        queue.push(Operation::SendHistory, Box::new(|| 5));
+        queue.push(Operation::File(2, 6), Box::new(|| 6));
+        queue.cancel_automatic();
+        assert_eq!(next(&mut queue), 4);
+        assert_eq!(next(&mut queue), 5);
+        assert_eq!(next(&mut queue), 6);
+        assert!(!queue.pending());
     }
 
     #[test]

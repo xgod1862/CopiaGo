@@ -1168,17 +1168,17 @@ impl Host<'_> {
                     StatusTone::Success,
                 );
             }
+            // The held image may no longer be the newest record. Do not scan
+            // encrypted history on the UI thread or recreate a deleted entry.
+            Err(ClipboardError::Win32(_)) if matches!(clip, Clip::Image { .. }) => {
+                self.set_status(
+                    message!("Windows 剪贴板被占用。请稍后从历史中重新复制这张图片；若找不到，请在 iPhone 上重新复制"),
+                    StatusTone::Warning,
+                );
+            }
             Err(error) => {
-                let saved_to_history = match clip {
-                    Clip::Image { bytes, .. } => {
-                        matches!(error, ClipboardError::Win32(_))
-                            && self
-                                .history
-                                .for_phone(self.phone.key)
-                                .latest_is_image(bytes)
-                    }
-                    _ => self.save_failed_copy(clip, &error, thumbnail, Instant::now()),
-                };
+                let saved_to_history =
+                    self.save_failed_copy(clip, &error, thumbnail, Instant::now());
                 self.set_status(
                     clipboard_error(error, saved_to_history),
                     StatusTone::Warning,

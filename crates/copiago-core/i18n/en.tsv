@@ -336,6 +336,7 @@ iPhone 没有提供「{name}」的内容。若文件在 iCloud 中，请先在�
 向 iPhone 请求「{name}」失败，请重新复制一次	Requesting {name} from iPhone failed. Copy it again.
 图片格式无法在电脑上解码，未同步。可在 iPhone 上截图后复制截图，或在「照片」中将图片导出为 JPEG 后再复制	This PC cannot decode the image format, so it was not synced. Take a screenshot on iPhone and copy that, or export the image as JPEG from Photos, then copy it.
 Windows 剪贴板被其他程序占用，未能写入。请稍后在历史中重新复制	Another app is using the Windows clipboard, so it was not written. Copy it again from history later.
+Windows 剪贴板被占用。请稍后从历史中重新复制这张图片；若找不到，请在 iPhone 上重新复制	The Windows clipboard is busy. Try copying this image from history later. If it’s not there, copy it again on your iPhone.
 内容格式无效，未能写入 Windows 剪贴板。请在手机上重新复制一次	The content is invalid and was not written to the Windows clipboard. Copy it again on the phone.
 电脑上复制的图片过大，未发送到 iPhone。请缩小或裁剪图片后重新复制	The image copied on this PC is too large and was not sent to iPhone. Resize or crop it, then copy it again.
 电脑剪贴板被其他程序占用，未能读取，本次未发送。请稍后重新复制一次	Another app is using the PC clipboard, so this copy was not read or sent. Copy it again in a moment.

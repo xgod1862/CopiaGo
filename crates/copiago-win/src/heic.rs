@@ -81,6 +81,7 @@ const THUMBNAIL_OPTIONS: Options = OPTIONS
 
 #[derive(Clone, Copy)]
 struct Grid {
+    declared_tile_pixels: u64,
     tile_pixels: u64,
     hdr: Option<Hdr>,
 }
@@ -110,7 +111,8 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
         return Ok(None);
     };
     check_size(w, h)?;
-    let mut pixels = u64::from(w) * u64::from(h);
+    let declared_tile_pixels = u64::from(w) * u64::from(h);
+    let mut pixels = declared_tile_pixels;
     let mut vui = None;
     // Repeated dimg references can share an item, and different items can
     // share the same hvcC property. Scan each item and parse each property
@@ -135,6 +137,7 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
         return Ok(None);
     };
     Ok(Some(Grid {
+        declared_tile_pixels,
         tile_pixels: pixels,
         hdr,
     }))
@@ -234,23 +237,32 @@ pub(crate) fn decode(bytes: &[u8], request: Request) -> Result<(Image<u8>, [u32;
             if u64::from(tw) * u64::from(th) > MAX_FULL_DECODE_PIXELS {
                 return Err(Failure::TooLarge);
             }
-            if thumbnail && grid.map_or(pixels, |g| g.tile_pixels) > THUMBNAIL_PIXELS {
+            // Heifer checks the grid's declared tile size up front, but only
+            // reconstructs tiles intersecting the clean aperture.
+            if thumbnail && grid.map_or(pixels, |g| g.declared_tile_pixels) > THUMBNAIL_PIXELS {
                 embedded(bytes, w, h)?
-            } else if info.has_alpha {
-                let frame =
-                    heifer::decode_srgb_rgba8(bytes, &options).map_err(|_| Failure::Invalid)?;
-                fit_frame(frame, w, h)
             } else {
-                let hdr = grid.and_then(|g| g.hdr);
-                let preview = PreviewOptions::new(w, h)
-                    .with_decode_options(options)
-                    .with_to_srgb(hdr.is_none())
-                    .with_max_canvas_pixels(MAX_IMAGE_PIXELS);
-                let image =
-                    heifer::decode_preview_rgba8(bytes, &preview).map_err(|_| Failure::Invalid)?;
-                match hdr {
-                    Some(hdr) => hdr.convert(image),
-                    None => image,
+                let decoded = if info.has_alpha {
+                    heifer::decode_srgb_rgba8(bytes, &options).map(|frame| fit_frame(frame, w, h))
+                } else {
+                    let hdr = grid.and_then(|g| g.hdr);
+                    let preview = PreviewOptions::new(w, h)
+                        .with_decode_options(options)
+                        .with_to_srgb(hdr.is_none())
+                        .with_max_canvas_pixels(MAX_IMAGE_PIXELS);
+                    heifer::decode_preview_rgba8(bytes, &preview).map(|image| match hdr {
+                        Some(hdr) => hdr.convert(image),
+                        None => image,
+                    })
+                };
+                match decoded {
+                    Ok(image) => image,
+                    // Heifer 1.9 reports the SPS pixel limit for a visible tile
+                    // or auxiliary alpha plane as this specific codec error.
+                    Err(heifer::Error::Hevc(heifer_hevc_dec::Error::Unimplemented(
+                        "picture larger than the configured size limit",
+                    ))) if thumbnail => embedded(bytes, w, h)?,
+                    Err(_) => return Err(Failure::Invalid),
                 }
             }
         }
@@ -535,6 +547,37 @@ mod tests {
                 assert_eq!(result, Err(Failure::TooLarge));
             }
         }
+    }
+
+    #[test]
+    fn thumbnail_budgets_only_visible_grid_tiles() {
+        // Both x265 tiles display at 1024×1024. Only the right tile has
+        // eight extra coded rows, and clap initially selects the left tile.
+        let mut bytes = *include_bytes!("image/fixtures/cropped-grid.heic");
+        let request = Request::Thumbnail(96, 96);
+        let (image, original) = decode(&bytes, request).unwrap();
+        assert_eq!(original, [1024, 1024]);
+        assert_eq!((image.width, image.height), (96, 96));
+
+        // Only moving the aperture to the padded tile requires the embedded thumbnail.
+        let offset = bytes.windows(4).position(|b| b == b"clap").unwrap() + 20;
+        bytes[offset..offset + 4].copy_from_slice(&512i32.to_be_bytes());
+        let (thumb, _) = decode(&bytes, request).unwrap();
+        assert_eq!((thumb.width, thumb.height), (64, 64));
+    }
+
+    #[test]
+    fn thumbnail_budgets_the_coded_alpha_plane() {
+        // Same x265 pictures as the grid, with the padded one used as alpha.
+        let mut bytes = *include_bytes!("image/fixtures/padded-alpha.heic");
+        let request = Request::Thumbnail(96, 96);
+        assert!(decode(&bytes, Request::Fit(96, 96)).unwrap().0.has_alpha);
+        assert_eq!(decode(&bytes, request), Err(Failure::TooLarge));
+
+        // A broken primary slice must not be mistaken for a budget failure.
+        let nal = bytes.windows(4).position(|b| b == b"mdat").unwrap() + 8;
+        bytes[nal] |= 0x80; // forbidden_zero_bit
+        assert_eq!(decode(&bytes, request), Err(Failure::Invalid));
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! Only an explicit OpenFile action may hand a local file to Windows.
-use super::{Host, reveal_file::ShellNotice};
+use super::{
+    Host,
+    reveal_file::{ShellAction, ShellNotice},
+};
 use copiago_core::i18n::message;
 use copiago_ui::history::FileTarget;
 use std::{io, os::windows::ffi::OsStrExt, path::Path};
@@ -19,7 +22,7 @@ impl Host<'_> {
         let Some(file) = self.history_page.local_file(target).cloned() else {
             return;
         };
-        self.run_file_shell(move || {
+        self.run_file_shell(ShellAction::Open, move || {
             let Ok(pin) = file.pin() else {
                 return Some(ShellNotice(
                     message!("文件可能已移动、删除、替换或无法访问"),

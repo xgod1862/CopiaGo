@@ -237,6 +237,11 @@ fn decode_to(
         return Err(ImageError::InvalidImage);
     }
     let input = EncodedImage::new(encoded)?;
+    let request = if allow_thumbnail {
+        Request::Thumbnail(max_width, max_height)
+    } else {
+        Request::Fit(max_width, max_height)
+    };
     let native = input.with_frame(|factory, source, size| {
         let original = [size.width, size.height];
         let target = size.fit_within(max_width, max_height);
@@ -264,13 +269,15 @@ fn decode_to(
         } else {
             native_decode_pixels(source, target).unwrap_or(size.pixels())
         };
+        // A missing HEVC decoder may only fail on first pixel access.
+        // Do not materialize a full native frame solely for history.
+        if input.format == GUID_ContainerFormatHeif
+            && (native > MAX_FULL_DECODE_PIXELS
+                || (allow_thumbnail && native > heic::THUMBNAIL_PIXELS))
+        {
+            return builtin(encoded, request);
+        }
         if native > MAX_FULL_DECODE_PIXELS {
-            // A missing HEVC decoder may only fail on first pixel access.
-            // Use the bounded grid preview when WIC cannot shrink the frame
-            // within budget, without forcing a full-size native allocation.
-            if input.format == GUID_ContainerFormatHeif {
-                return builtin(encoded, Request::Fit(max_width, max_height));
-            }
             if !allow_thumbnail {
                 return Err(ImageError::ImageTooLarge);
             }
@@ -281,9 +288,7 @@ fn decode_to(
         }
         Ok((scale_to(factory, source, target)?, original))
     });
-    or_builtin(encoded, native, || {
-        builtin(encoded, Request::Fit(max_width, max_height))
-    })
+    or_builtin(encoded, native, || builtin(encoded, request))
 }
 
 /// Read only the visible source rectangle. Cap the output even when a

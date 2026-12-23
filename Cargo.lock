@@ -316,6 +316,8 @@ version = "1.4.3"
 dependencies = [
  "copiago-core",
  "heifer",
+ "heifer-hevc-dec",
+ "heifer-isobmff",
  "serde_json",
  "sha2",
  "windows",

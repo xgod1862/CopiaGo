@@ -599,7 +599,10 @@ impl Host<'_> {
         for key in self.peers.keys().copied().collect::<Vec<_>>() {
             self.with_phone(key, |h| changed |= h.connection_tick(now));
         }
-        if let Some(notice) = self.reveal_file.poll() {
+        if let Some(reveal_file::ShellNotice(notice, target)) = self.reveal_file.poll() {
+            if let Some(target) = target {
+                self.history_page.file_unavailable(target);
+            }
             self.set_status(notice, StatusTone::Warning);
             changed = true;
         }

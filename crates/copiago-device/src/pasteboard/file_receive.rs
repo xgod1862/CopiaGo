@@ -8,7 +8,10 @@ use std::{
 
 use copiago_core::{
     clip::FileOffer,
-    files::{MAX_FILE_BYTES, ReceivedFile, save::Incoming},
+    files::{
+        MAX_FILE_BYTES, ReceivedFile,
+        save::{Incoming, IncomingError},
+    },
 };
 use tokio::io::AsyncWrite;
 
@@ -28,8 +31,11 @@ pub(super) async fn receive(
     {
         return Err(FileTransferError::TooLarge);
     }
-    let mut file = Incoming::new(data_dir, folder, offer.name.clone())
-        .map_err(|_| FileTransferError::Destination)?;
+    let mut file =
+        Incoming::new(data_dir, folder, offer.name.clone()).map_err(|error| match error {
+            IncomingError::UnsupportedFileType => FileTransferError::UnsupportedFileType,
+            IncomingError::Destination(_) => FileTransferError::Destination,
+        })?;
     let bytes = read(&offer, &mut FileWriter(file.writer())).await?;
     copiago_core::diagnostic::event(format_args!("event=file_payload_checked"));
     // The file stays owned by the task if cancellation occurs during sync. The

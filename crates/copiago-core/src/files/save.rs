@@ -247,17 +247,44 @@ enum Destination {
     User(Pending, String, u64),
 }
 
+/// A rejected name cannot be made safe by choosing a different directory.
+#[derive(Debug)]
+pub enum IncomingError {
+    UnsupportedFileType,
+    Destination(io::Error),
+}
+
+impl From<IncomingError> for io::Error {
+    fn from(error: IncomingError) -> Self {
+        match error {
+            IncomingError::UnsupportedFileType => ErrorKind::InvalidInput.into(),
+            IncomingError::Destination(error) => error,
+        }
+    }
+}
+
 impl Incoming {
-    pub fn new(data_dir: &Path, folder: Option<&Path>, name: String) -> io::Result<Self> {
+    pub fn new(
+        data_dir: &Path,
+        folder: Option<&Path>,
+        name: String,
+    ) -> Result<Self, IncomingError> {
+        use IncomingError::{Destination, UnsupportedFileType};
         Ok(Self(match folder {
-            None => Writer::Managed(StagedFile::new(data_dir, name)?),
+            None => Writer::Managed(StagedFile::new(data_dir, name).map_err(Destination)?),
             Some(folder) => {
+                if !local::literal_drive_path(folder) {
+                    return Err(Destination(ErrorKind::InvalidInput.into()));
+                }
                 if safe_name(&name, "bin").as_deref() != Some(&name)
                     || !local::local_syntax(&folder.join(&name))
                 {
-                    return Err(ErrorKind::InvalidInput.into());
+                    return Err(UnsupportedFileType);
                 }
-                Writer::User(Pending::create(data_dir, folder)?, name)
+                Writer::User(
+                    Pending::create(data_dir, folder).map_err(Destination)?,
+                    name,
+                )
             }
         }))
     }

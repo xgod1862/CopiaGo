@@ -6,12 +6,16 @@ use copiago_core::{
     files::local::{LocalFile, PinnedPath},
     i18n::{Message, message},
 };
-use copiago_ui::history::{HistoryRowId, StatusTone};
+use copiago_ui::history::{FileTarget, HistoryRowId, StatusTone};
 use std::{sync::mpsc, thread};
+
+/// Retire an open link only when its original identity failed validation.
+#[derive(Debug, PartialEq)]
+pub(super) struct ShellNotice(pub Message, pub Option<FileTarget>);
 
 pub(super) struct RevealFile {
     wake: WindowWaker,
-    pending: Option<mpsc::Receiver<Option<Message>>>,
+    pending: Option<mpsc::Receiver<Option<ShellNotice>>>,
 }
 
 impl RevealFile {
@@ -27,10 +31,10 @@ impl RevealFile {
     }
 
     /// Drain on each UI tick, including the fallback timer for a lost wakeup.
-    pub(super) fn poll(&mut self) -> Option<Message> {
+    pub(super) fn poll(&mut self) -> Option<ShellNotice> {
         let result = match self.pending.as_ref()?.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(shell_failed()),
+            Err(mpsc::TryRecvError::Disconnected) => Some(ShellNotice(shell_failed(), None)),
             Ok(notice) => notice,
         };
         self.pending = None;
@@ -39,31 +43,19 @@ impl RevealFile {
 }
 
 impl Host<'_> {
-    pub(super) fn reveal_file(&mut self, row: HistoryRowId) {
+    pub(super) fn run_file_shell(
+        &mut self,
+        work: impl FnOnce() -> Option<ShellNotice> + Send + 'static,
+    ) {
         if self.reveal_file.pending() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         let wake = self.reveal_file.wake;
-        let Some(entry) = self.history_page.entry(row) else {
-            return;
-        };
-        let files = entry.files.iter().map(|item| item.local.clone()).collect();
-
         let worker = thread::Builder::new()
-            .name("copiago-reveal-file".into())
+            .name("copiago-file-shell".into())
             .spawn(move || {
-                let notice = match select_local_files(files) {
-                    Err(error) => Some(error),
-                    Ok(selection) => match copiago_win::dialog::reveal_files(&selection.files) {
-                        Err(_) => Some(shell_failed()),
-                        Ok(()) if selection.skipped => {
-                            Some(message!("仅显示首个可用文件夹中的本机文件，其他文件已跳过"))
-                        }
-                        Ok(()) => None,
-                    },
-                };
-                if tx.send(notice).is_ok() {
+                if tx.send(work()).is_ok() {
                     wake.file_answer();
                 }
             });
@@ -72,6 +64,26 @@ impl Host<'_> {
         } else {
             self.set_status(shell_failed(), StatusTone::Warning);
         }
+    }
+
+    pub(super) fn reveal_file(&mut self, row: HistoryRowId) {
+        let Some(entry) = self.history_page.entry(row) else {
+            return;
+        };
+        let files = entry.files.iter().map(|item| item.local.clone()).collect();
+        self.run_file_shell(move || {
+            let notice = match select_local_files(files) {
+                Err(error) => error,
+                Ok(selection) => match copiago_win::dialog::reveal_files(&selection.files) {
+                    Err(_) => shell_failed(),
+                    Ok(()) if selection.skipped => {
+                        message!("仅显示首个可用文件夹中的本机文件，其他文件已跳过")
+                    }
+                    Ok(()) => return None,
+                },
+            };
+            Some(ShellNotice(notice, None))
+        });
     }
 }
 
@@ -130,13 +142,15 @@ mod tests {
         task.pending = Some(rx);
         assert_eq!(task.poll(), None);
         assert!(task.pending());
-        tx.send(Some(unavailable())).unwrap();
-        assert_eq!(task.poll(), Some(unavailable()));
+        let target = FileTarget::Card { card: 7, index: 0 };
+        tx.send(Some(ShellNotice(unavailable(), Some(target))))
+            .unwrap();
+        assert_eq!(task.poll(), Some(ShellNotice(unavailable(), Some(target))));
         assert!(!task.pending());
         let (tx, rx) = mpsc::channel();
         task.pending = Some(rx);
         drop(tx);
-        assert_eq!(task.poll(), Some(shell_failed()));
+        assert_eq!(task.poll(), Some(ShellNotice(shell_failed(), None)));
         assert!(!task.pending());
     }
 

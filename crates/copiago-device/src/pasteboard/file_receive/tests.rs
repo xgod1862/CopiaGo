@@ -94,6 +94,33 @@ async fn check_streamed_file(size: u64) {
 }
 
 #[tokio::test]
+async fn blocked_file_types_are_not_reported_as_destination_failures() {
+    let root = TestRoot::new();
+    let destination = TestRoot::new();
+    copiago_core::files::save::check_folder(&root.0, &destination.0).unwrap();
+    for name in ["site.uRL", "shortcut.LnK"] {
+        let mut file = offer(1);
+        file.name = name.to_owned();
+        let result = receive(&root.0, Some(&destination.0), file, async |_, _| {
+            panic!("must reject before reading")
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(FileTransferError::UnsupportedFileType)
+        ));
+    }
+    assert_eq!(destination.0.read_dir().unwrap().count(), 0);
+    for folder in [root.0.as_path(), Path::new(r"\\server\share")] {
+        let result = receive(&root.0, Some(folder), offer(1), async |_, _| {
+            panic!("must reject before reading")
+        })
+        .await;
+        assert!(matches!(result, Err(FileTransferError::Destination)));
+    }
+}
+
+#[tokio::test]
 async fn selected_folder_streams_without_a_cache_copy_and_cleans_up_failures() {
     let root = TestRoot::new();
     let destination = TestRoot::new();

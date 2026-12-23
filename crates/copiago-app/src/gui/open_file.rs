@@ -1,7 +1,7 @@
 //! Only an explicit OpenFile action may hand a local file to Windows.
-use super::Host;
+use super::{Host, reveal_file::ShellNotice};
 use copiago_core::i18n::message;
-use copiago_ui::history::{FileTarget, StatusTone};
+use copiago_ui::history::FileTarget;
 use std::{io, os::windows::ffi::OsStrExt, path::Path};
 use windows_sys::{
     Win32::{
@@ -16,19 +16,25 @@ use windows_sys::{
 
 impl Host<'_> {
     pub(super) fn open_file(&mut self, target: FileTarget) {
-        let Some(file) = self.history_page.local_file(target) else {
+        let Some(file) = self.history_page.local_file(target).cloned() else {
             return;
         };
-        let message = match file.with_path(shell_open) {
-            Ok(Ok(())) => return,
-            Ok(Err(err)) if err.raw_os_error() == Some(ERROR_CANCELLED as i32) => return,
-            Ok(Err(_)) => message!("Windows 无法打开文件，请检查默认应用和访问权限"),
-            Err(_) => {
-                self.history_page.file_unavailable(target);
-                message!("文件可能已移动、删除、替换或无法访问")
+        self.run_file_shell(move || {
+            let Ok(pin) = file.pin() else {
+                return Some(ShellNotice(
+                    message!("文件可能已移动、删除、替换或无法访问"),
+                    Some(target),
+                ));
+            };
+            match copiago_win::dialog::with_shell(|| shell_open(pin.path())) {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) if err.raw_os_error() == Some(ERROR_CANCELLED as i32) => None,
+                _ => Some(ShellNotice(
+                    message!("Windows 无法打开文件，请检查默认应用和访问权限"),
+                    None,
+                )),
             }
-        };
-        self.set_status(message, StatusTone::Warning);
+        });
     }
 }
 

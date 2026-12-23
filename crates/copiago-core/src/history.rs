@@ -364,7 +364,8 @@ impl History {
         Ok(entries)
     }
 
-    /// Decrypts one stored clip by its database row id.
+    /// Decrypts one stored clip by its database row id. A saved receipt is
+    /// an identity, not a live file; consumers must pin it off the UI thread.
     pub fn get(&self, item_id: i64) -> io::Result<Option<StoredClip>> {
         let Some(db) = self.existing()? else {
             return Ok(None);

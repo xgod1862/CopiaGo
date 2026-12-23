@@ -3,7 +3,7 @@
 use std::{
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -20,8 +20,8 @@ const HEADERS: &[(&str, &str)] = &[("Accept", "application/vnd.github.raw+json")
 /// Lives with the app update checker, never with an individual paired phone.
 #[must_use]
 pub struct ShortcutCheck {
-    check: Check<ShortcutId>,
-    id: ShortcutId,
+    check: Check<()>,
+    id: Arc<Mutex<ShortcutId>>,
 }
 
 impl ShortcutCheck {
@@ -39,6 +39,8 @@ impl ShortcutCheck {
         let id = ShortcutConfig::load(data_dir)
             .as_ref()
             .map_or(ShortcutId::BUILTIN, ShortcutConfig::id);
+        let id = Arc::new(Mutex::new(id));
+        let published = Arc::clone(&id);
         let dir = data_dir.to_owned();
         // Serialize only worker-side cache replacements across rapid off/on cycles.
         // Neither the HTTP request nor any UI operation holds this lock.
@@ -47,37 +49,42 @@ impl ShortcutCheck {
             let config = fetch_config(&url, stop)?;
             let _guard = cache.lock().ok()?;
             let cached = ShortcutConfig::load(&dir);
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
+            // Disabling a check drops its result receiver. Commit the live ID
+            // before starting the replacement so even that race cannot leave
+            // a new cache with an old QR. Never hold the ID lock over disk IO.
+            publish(&published, stop, config.id())?;
             if cached.as_ref() != Some(&config) {
                 // A read-only data directory need not prevent a live QR refresh.
                 let _ = config.save(&dir);
             }
-            Some(config.id())
+            Some(())
         });
         Self { check, id }
     }
 
     /// Turning checks off cancels pending work, but keeps the last usable QR.
     pub fn set_enabled(&mut self, enabled: bool) {
-        // A completed check may already have replaced the cache before the
-        // window receives the wake-up. Keep that result when turning checks off.
-        self.poll();
         self.check.set_enabled(enabled);
     }
 
     /// Consume any completed refresh without waiting for network or disk.
     pub fn poll(&mut self) {
-        if let Some(id) = self.check.poll() {
-            self.id = id;
-        }
+        let _ = self.check.poll();
     }
 
     /// An installation target only, not proof of freshness or installation.
     pub fn id(&self) -> ShortcutId {
-        self.id
+        *self.id.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+fn publish(id: &Mutex<ShortcutId>, stop: &AtomicBool, next: ShortcutId) -> Option<()> {
+    let mut current = id.lock().ok()?;
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    *current = next;
+    Some(())
 }
 
 fn fetch_config(url: &str, cancel: &AtomicBool) -> Option<ShortcutConfig> {

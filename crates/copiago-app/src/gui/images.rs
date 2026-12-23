@@ -237,21 +237,28 @@ impl Images {
     }
 
     pub(super) fn cancel_phone(&mut self, key: i64) {
-        self.cancel(Operation::Phone(key));
         self.cancel(Operation::UseLatest(key));
+        self.cancel_observation(key);
+    }
+
+    /// A late file description may replace the automatic observation, not a
+    /// tray copy already taken by the user. Clipboard order is checked on publish.
+    pub(super) fn cancel_observation(&mut self, key: i64) {
+        self.cancel(Operation::Phone(key));
         self.cancel(Operation::HeldHistory(key));
         self.cancel(Operation::Relay(key));
     }
 
     pub(super) fn phone_changed(&mut self, key: i64) {
-        self.cancel_phone(key);
+        self.cancel_observation(key);
         // A slow PC conversion must not send the previous image back over a
         // newer phone copy, even before that copy reaches the Windows clipboard.
         self.cancel(Operation::ReadWindows);
     }
 
     pub(super) fn cancel_session(&mut self, key: i64) {
-        self.phone_changed(key);
+        self.cancel_phone(key);
+        self.cancel(Operation::ReadWindows);
         self.cancel(Operation::SendHistory);
     }
 }
@@ -620,6 +627,18 @@ mod tests {
             assert_eq!(next(&mut queue), "publish");
             assert!(!queue.pending());
         }
+    }
+
+    #[test]
+    fn delayed_file_observation_does_not_cancel_a_tray_copy_but_retiring_the_phone_does() {
+        let mut queue = Images::new(WindowWaker::default());
+        queue.submit(Operation::UseLatest(1), || (), |_, _, _| {});
+        queue.submit(Operation::Relay(1), || (), |_, _, _| {});
+        queue.cancel_observation(1);
+        assert_eq!(queue.waiting.len(), 1);
+        assert_eq!(queue.waiting[0].0, Operation::UseLatest(1));
+        queue.cancel_phone(1);
+        assert!(!queue.pending());
     }
 
     #[test]

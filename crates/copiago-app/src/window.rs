@@ -148,6 +148,37 @@ impl Window {
         self.events.borrow_mut().pop_front()
     }
 
+    /// Before sampling the resume baseline, retire both notifications dispatched
+    /// inside a native menu and those still posted to the hidden window. An old
+    /// notification must not observe a format rendered by another app later.
+    pub(super) fn discard_clipboard_updates(&self) {
+        // SAFETY: MSG is a plain output buffer valid when zeroed.
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: Only inspect this thread's hidden window. PeekMessage may
+        // dispatch sent messages, so do not borrow the event queue here.
+        while unsafe {
+            PeekMessageW(
+                &mut msg,
+                self.handle,
+                WM_CLIPBOARDUPDATE,
+                WM_CLIPBOARDUPDATE,
+                PM_REMOVE,
+            )
+        } != 0
+        {
+            if msg.message == WM_QUIT {
+                // SAFETY: WM_QUIT bypasses the filter. Preserve it for the pump.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam as i32)
+                };
+                break;
+            }
+        }
+        self.events
+            .borrow_mut()
+            .retain(|e| !matches!(e, WindowEvent::Clipboard));
+    }
+
     #[cfg(test)]
     pub(super) fn next_event(&self) -> io::Result<Option<WindowEvent>> {
         loop {
@@ -173,6 +204,31 @@ impl Window {
         // SAFETY: The timer belongs to this window on the current thread.
         unsafe { KillTimer(self.handle, NETWORK_TIMER) != 0 }
     }
+}
+
+#[test]
+fn resume_retires_only_old_clipboard_updates_in_both_queues() {
+    let window = Window::create(w!("CopiaGo.ResumeTest")).unwrap();
+    window
+        .events
+        .borrow_mut()
+        .extend([WindowEvent::Clipboard, WindowEvent::Device]);
+    assert!(post(window.handle(), WM_CLIPBOARDUPDATE));
+    assert!(post(window.handle(), WM_APP_FILE_ANSWER));
+    window.discard_clipboard_updates();
+    assert!(post(window.handle(), WM_CLIPBOARDUPDATE));
+    assert!(matches!(
+        window.next_event().unwrap(),
+        Some(WindowEvent::Device)
+    ));
+    assert!(matches!(
+        window.next_event().unwrap(),
+        Some(WindowEvent::FileAnswer)
+    ));
+    assert!(matches!(
+        window.next_event().unwrap(),
+        Some(WindowEvent::Clipboard)
+    ));
 }
 
 impl Drop for Window {

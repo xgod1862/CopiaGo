@@ -13,11 +13,15 @@ use crate::window::WindowWaker;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
     Phone(i64),
+    UseLatest(i64),
     File(i64, u64),
     HeldHistory(i64),
     Relay(i64),
     CopyHistory,
     ReadWindows,
+    /// A paused copy has no automatic recipients. A new send after resume
+    /// must not cancel its already captured local history during decoding.
+    PausedHistory,
     SendHistory,
     Preview,
 }
@@ -185,7 +189,13 @@ impl<T: Send + 'static> Queue<T> {
     }
 
     fn push(&mut self, op: Operation, work: Work<T>) {
-        self.cancel(op);
+        if op == Operation::PausedHistory {
+            // A running read may already own the bytes. Only an unstarted
+            // read must be replaced, as it can no longer capture that copy.
+            self.waiting.retain(|(queued, _)| *queued != op);
+        } else {
+            self.cancel(op);
+        }
         self.waiting.push_back((op, work));
     }
 
@@ -236,20 +246,28 @@ impl Images {
     }
 
     pub(super) fn cancel_phone(&mut self, key: i64) {
+        self.cancel(Operation::UseLatest(key));
+        self.cancel_observation(key);
+    }
+
+    /// A late file description may replace the automatic observation, not a
+    /// tray copy already taken by the user. Clipboard order is checked on publish.
+    pub(super) fn cancel_observation(&mut self, key: i64) {
         self.cancel(Operation::Phone(key));
         self.cancel(Operation::HeldHistory(key));
         self.cancel(Operation::Relay(key));
     }
 
     pub(super) fn phone_changed(&mut self, key: i64) {
-        self.cancel_phone(key);
+        self.cancel_observation(key);
         // A slow PC conversion must not send the previous image back over a
         // newer phone copy, even before that copy reaches the Windows clipboard.
         self.cancel(Operation::ReadWindows);
     }
 
     pub(super) fn cancel_session(&mut self, key: i64) {
-        self.phone_changed(key);
+        self.cancel_phone(key);
+        self.cancel(Operation::ReadWindows);
         self.cancel(Operation::SendHistory);
     }
 }
@@ -303,6 +321,39 @@ mod tests {
     }
 
     #[test]
+    fn next_paused_image_only_supersedes_unstarted_history_reads() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::PausedHistory, Box::new(|| 1));
+        assert_eq!(queue.poll().unwrap(), None);
+        queue.push(Operation::PausedHistory, Box::new(|| panic!("stale read")));
+        queue.push(Operation::PausedHistory, Box::new(|| 3));
+        assert_eq!(next(&mut queue), 1);
+        assert_eq!(next(&mut queue), 3);
+        assert!(!queue.pending());
+    }
+
+    #[test]
+    fn resumed_copy_keeps_captured_paused_history_but_clear_invalidates_it() {
+        for clear in [false, true] {
+            let mut queue = Queue::new(WindowWaker::default());
+            let revision = queue.history_revision(Source::Pc);
+            queue.push(Operation::PausedHistory, Box::new(move || revision));
+            assert_eq!(queue.poll().unwrap(), None);
+            queue.cancel_automatic();
+            queue.cancel(Operation::ReadWindows);
+            queue.push(Operation::ReadWindows, Box::new(|| 99));
+            if clear {
+                queue.invalidate_history(Source::Pc);
+            }
+            assert_eq!(
+                next(&mut queue) == queue.history_revision(Source::Pc),
+                !clear
+            );
+            assert_eq!(next(&mut queue), 99);
+        }
+    }
+
+    #[test]
     fn pause_invalidates_late_phone_images_across_peers_but_keeps_explicit_work_and_pc_history() {
         let mut queue = Queue::new(WindowWaker::default());
         queue.push(Operation::Phone(1), Box::new(|| 1));
@@ -312,11 +363,50 @@ mod tests {
         queue.push(Operation::ReadWindows, Box::new(|| 4));
         queue.push(Operation::SendHistory, Box::new(|| 5));
         queue.push(Operation::File(2, 6), Box::new(|| 6));
+        queue.push(Operation::UseLatest(1), Box::new(|| 7));
         queue.cancel_automatic();
         assert_eq!(next(&mut queue), 4);
         assert_eq!(next(&mut queue), 5);
         assert_eq!(next(&mut queue), 6);
+        assert_eq!(next(&mut queue), 7);
         assert!(!queue.pending());
+    }
+
+    #[test]
+    fn taking_a_held_image_preserves_the_relay_but_rejects_late_observations() {
+        use crate::clipboard::{ClipboardSync, PhoneClip};
+        use copiago_core::{clip::Clip, settings::Settings};
+        let mut sync = ClipboardSync::new(
+            Settings {
+                pull: false,
+                relay: true,
+                ..Default::default()
+            },
+            10,
+        );
+        let observed = Instant::now() - Duration::from_millis(2);
+        let image = Clip::Image {
+            bytes: vec![1],
+            uti: "public.png".into(),
+        };
+        assert!(
+            !sync
+                .plan_phone_copy(&image, false, observed, false, || 10)
+                .0
+        );
+        assert!(matches!(
+            sync.receive_phone(image, false),
+            PhoneClip::Hold(_)
+        ));
+        let mut queue = Queue::<()>::new(WindowWaker::default());
+        assert!(sync.take_pending().is_some());
+        let manual = queue.begin_copy(10);
+        let late = queue.begin_auto_file(&mut sync, 10, observed + Duration::from_millis(1));
+        assert!(!queue.current_copy(late, 10));
+        assert!(queue.current_copy(manual, 10));
+        assert!(sync.is_latest(observed) && sync.may_relay(SyncKind::Image));
+        assert!(sync.admit_copy(Instant::now()));
+        assert!(!sync.is_latest(observed));
     }
 
     #[test]
@@ -571,7 +661,7 @@ mod tests {
                 release.send(()).unwrap();
                 assert_eq!(next(&mut queue), "history");
             }
-            queue.push(Operation::Phone(1), Box::new(|| "publish"));
+            queue.push(Operation::UseLatest(1), Box::new(|| "publish"));
             if stage < 2 {
                 release.send(()).unwrap();
                 assert_eq!(next(&mut queue), "history");
@@ -579,6 +669,18 @@ mod tests {
             assert_eq!(next(&mut queue), "publish");
             assert!(!queue.pending());
         }
+    }
+
+    #[test]
+    fn delayed_file_observation_does_not_cancel_a_tray_copy_but_retiring_the_phone_does() {
+        let mut queue = Images::new(WindowWaker::default());
+        queue.submit(Operation::UseLatest(1), || (), |_, _, _| {});
+        queue.submit(Operation::Relay(1), || (), |_, _, _| {});
+        queue.cancel_observation(1);
+        assert_eq!(queue.waiting.len(), 1);
+        assert_eq!(queue.waiting[0].0, Operation::UseLatest(1));
+        queue.cancel_phone(1);
+        assert!(!queue.pending());
     }
 
     #[test]

@@ -173,12 +173,21 @@ pub fn decode(encoded: &[u8]) -> Result<BgraImage> {
 /// Only the target-sized BGRA buffer is materialized here. The WIC decoder's
 /// scratch memory depends on the encoded input (including progressive JPEG scans).
 pub fn decode_scaled(encoded: &[u8], max_width: u32, max_height: u32) -> Result<BgraImage> {
-    decode_to(encoded, max_width, max_height, true)
+    decode_to(encoded, max_width, max_height, true).map(|(image, _)| image)
 }
 
 /// Fit the original frame into the viewing area. Never substitute a potentially
 /// cropped or stale EXIF thumbnail if the decoder cannot stay within budget.
 pub fn decode_preview(encoded: &[u8], max_width: u32, max_height: u32) -> Result<BgraImage> {
+    preview_frame(encoded, max_width, max_height).map(|(image, _)| image)
+}
+
+/// Return the original size too, so 1:1 zoom does not depend on thumbnail rounding.
+pub fn preview_frame(
+    encoded: &[u8],
+    max_width: u32,
+    max_height: u32,
+) -> Result<(BgraImage, [u32; 2])> {
     decode_to(encoded, max_width, max_height, false)
 }
 
@@ -187,15 +196,16 @@ fn decode_to(
     max_width: u32,
     max_height: u32,
     allow_thumbnail: bool,
-) -> Result<BgraImage> {
+) -> Result<(BgraImage, [u32; 2])> {
     if max_width == 0 || max_height == 0 {
         return Err(ImageError::InvalidImage);
     }
     let input = EncodedImage::new(encoded)?;
     input.with_frame(|factory, source, size| {
+        let original = [size.width, size.height];
         let target = size.fit_within(max_width, max_height);
         if target == size {
-            return read_bgra(factory, source, size);
+            return Ok((read_bgra(factory, source, size)?, original));
         }
         // WIC streams non-interlaced PNG rows into the scaler, which lets
         // the viewer handle long screenshots. Bound scanline storage too.
@@ -205,7 +215,7 @@ fn decode_to(
             && input.bytes[28] == 0
             && size.width <= 32_768
         {
-            return scale_to(factory, source, target);
+            return Ok((scale_to(factory, source, target)?, original));
         }
         // A decoder that cannot shrink while decoding (progressive JPEG, interlaced PNG, TIFF…)
         // materializes the whole image before the scaler sees a row: a 48 MP
@@ -222,9 +232,46 @@ fn decode_to(
             if !allow_thumbnail {
                 return Err(ImageError::ImageTooLarge);
             }
-            return embedded_thumbnail(factory, source, target.width, target.height);
+            return Ok((
+                embedded_thumbnail(factory, source, target.width, target.height)?,
+                original,
+            ));
         }
-        scale_to(factory, source, target)
+        Ok((scale_to(factory, source, target)?, original))
+    })
+}
+
+/// Read only the visible source rectangle. Cap the output even when a
+/// zoomed long screenshot spans tens of thousands of source pixels.
+pub fn preview_region(encoded: &[u8], [x, y, w, h]: [u32; 4], limit: u32) -> Result<BgraImage> {
+    let input = EncodedImage::new(encoded)?;
+    input.with_frame(|factory, source, size| {
+        let crop = ImageSize::checked(w, h)?;
+        if limit == 0 || x.saturating_add(w) > size.width || y.saturating_add(h) > size.height {
+            return Err(ImageError::InvalidImage);
+        }
+        let target = crop.fit_within(limit.min(4096), limit.min(4096));
+        if target.pixels() > MAX_FULL_DECODE_PIXELS {
+            return Err(ImageError::ImageTooLarge);
+        }
+        let rect = windows::Win32::Graphics::Imaging::WICRect {
+            X: x as i32,
+            Y: y as i32,
+            Width: w as i32,
+            Height: h as i32,
+        };
+        // SAFETY: This nonempty rectangle lies inside the validated frame.
+        // Both COM objects stay in the same apartment for the whole read.
+        let clipper = unsafe {
+            let clipper = factory.CreateBitmapClipper()?;
+            clipper.Initialize(source, &rect)?;
+            clipper
+        };
+        if target == crop {
+            read_bgra(factory, &clipper, target)
+        } else {
+            scale_to(factory, &clipper, target)
+        }
     })
 }
 

@@ -5,9 +5,9 @@ use crate::gui::{Host, images::Operation};
 use copiago_core::history::{History, StoredClip};
 use copiago_ui::{
     history::HistoryRowId,
-    panel::preview::{Preview, PreviewAction, pixel_limit},
+    panel::preview::{Preview, PreviewAction, PreviewPixels, pixel_limit},
 };
-use copiago_win::image::{BgraImage, decode_preview};
+use copiago_win::image::{BgraImage, preview_frame, preview_region};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 fn focus_id(action: PreviewAction) -> FocusId {
@@ -19,6 +19,9 @@ pub(super) struct ImagePreview {
     revision: u64,
     view: Preview,
     pressed: Option<PreviewAction>,
+    drag: Option<(MouseCapture, PanGesture)>,
+    picture_clicked: bool,
+    pub(super) detail_due: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -30,8 +33,58 @@ pub(super) struct PreviewRequest {
 }
 
 impl Host<'_> {
-    pub(in crate::gui) fn prepare_preview(&mut self) {
+    pub(in crate::gui) fn prepare_preview(&mut self, now: Instant) {
+        if !self.popup.visible() {
+            self.images.cancel(Operation::Preview);
+            return;
+        }
+        if let Some(preview) = self.popup.preview.as_mut() {
+            // Invalidate queued work immediately, even during the debounce.
+            if preview.detail_due.is_some() {
+                self.images.cancel(Operation::Preview);
+            }
+            if !preview.detail_due.is_some_and(|due| due <= now) {
+                return;
+            }
+            preview.detail_due = None;
+            let Some((rect, limit)) = preview.view.detail_request() else {
+                return;
+            };
+            let row = preview.row;
+            let revision = preview.revision;
+            let data_dir = self.data_dir.clone();
+            self.images.submit(
+                Operation::Preview,
+                move || {
+                    let StoredClip::Image(bytes) = History::new(&data_dir).get(row.id).ok()??
+                    else {
+                        return None;
+                    };
+                    preview_region(&bytes, rect, limit).ok()
+                },
+                move |host, image, _| {
+                    // A late result can only refine the still-visible, unchanged crop.
+                    if let Some(image) = image
+                        && host.popup.visible()
+                        && let Some(p) = host.popup.preview.as_mut()
+                        && p.row == row
+                        && p.revision == revision
+                        && p.current(&host.history_page)
+                        && p.detail_due.is_none()
+                        && p.view.detail_request() == Some((rect, limit))
+                        && let Some(scene) = host.popup.host.as_ref().and_then(|h| h.scene())
+                        && let Err(error) =
+                            p.view
+                                .show_detail(scene, rect, image.dimensions(), image.pixels())
+                    {
+                        host.render_failed(error);
+                    }
+                },
+            );
+            return;
+        }
         let Some(request) = self.popup.loading_preview.as_mut() else {
+            self.images.cancel(Operation::Preview);
             return;
         };
         if request.submitted {
@@ -48,8 +101,8 @@ impl Host<'_> {
                     request.limit,
                 )
             },
-            move |host, picture, _| {
-                if let Err(error) = host.popup.finish_preview(&host.history_page, picture) {
+            move |host, picture, now| {
+                if let Err(error) = host.popup.finish_preview(&host.history_page, picture, now) {
                     host.render_failed(error);
                 }
             },
@@ -57,7 +110,80 @@ impl Host<'_> {
     }
 }
 
+struct PanGesture {
+    last: Vector2,
+    dragged: bool,
+}
+
+impl PanGesture {
+    fn delta(&mut self, point: Vector2) -> Option<Vector2> {
+        let delta = point - self.last;
+        // Ignore click jitter in DIPs. Once dragging, keep it a drag even
+        // when the pointer comes back to the original position.
+        if !self.dragged && delta.X.abs().max(delta.Y.abs()) < 3.0 {
+            return None;
+        }
+        self.dragged = true;
+        self.last = point;
+        Some(delta)
+    }
+}
+
 impl ImagePreview {
+    fn moved(&mut self, now: Instant) {
+        self.detail_due = Some(now + Duration::from_millis(110));
+    }
+
+    fn pointer(&mut self, message: &MSG, point: Vector2, now: Instant) -> Result<()> {
+        match message.message {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                self.drag = None;
+                // Windows can send DBLCLK on the second press after a drag,
+                // or after a click on the thumbnail in the same HWND.
+                let clicked = std::mem::take(&mut self.picture_clicked);
+                if self.view.on_picture(point) {
+                    if message.message == WM_LBUTTONDBLCLK && clicked {
+                        if self.view.zoom(point, None)? {
+                            self.moved(now);
+                        }
+                    } else {
+                        self.drag = MouseCapture::capture(message.hwnd).map(|guard| {
+                            (
+                                guard,
+                                PanGesture {
+                                    last: point,
+                                    dragged: false,
+                                },
+                            )
+                        });
+                    }
+                }
+            }
+            WM_MOUSEMOVE | WM_LBUTTONUP => {
+                if let Some((guard, pan)) = &mut self.drag {
+                    if !guard.owns_capture()
+                        || (message.message == WM_MOUSEMOVE && message.wParam.0 & 1 == 0)
+                    {
+                        self.drag = None;
+                        return Ok(());
+                    }
+                    let delta = pan.delta(point);
+                    if message.message == WM_LBUTTONUP {
+                        self.picture_clicked = !pan.dragged && self.view.on_picture(point);
+                        self.drag = None;
+                    }
+                    if let Some(delta) = delta
+                        && self.view.pan(delta)?
+                    {
+                        self.moved(now);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn current(&self, history: &HistoryPage) -> bool {
         history.image_revision(self.row) == Some(self.revision)
     }
@@ -82,11 +208,11 @@ fn click(
     None
 }
 
-fn original(clip: Option<StoredClip>, limit: (u32, u32)) -> Option<BgraImage> {
+fn original(clip: Option<StoredClip>, limit: (u32, u32)) -> Option<(BgraImage, [u32; 2])> {
     let StoredClip::Image(bytes) = clip? else {
         return None;
     };
-    decode_preview(&bytes, limit.0, limit.1).ok()
+    preview_frame(&bytes, limit.0, limit.1).ok()
 }
 
 impl Popup<'_> {
@@ -121,7 +247,12 @@ impl Popup<'_> {
         Ok(())
     }
 
-    fn finish_preview(&mut self, history: &HistoryPage, picture: Option<BgraImage>) -> Result<()> {
+    fn finish_preview(
+        &mut self,
+        history: &HistoryPage,
+        picture: Option<(BgraImage, [u32; 2])>,
+        now: Instant,
+    ) -> Result<()> {
         // A new preview request replaces the old job in the queue. Escape,
         // navigation, focus loss and deletion must never reopen the old view.
         let Some(PreviewRequest { row, revision, .. }) = self.loading_preview.take() else {
@@ -137,14 +268,18 @@ impl Popup<'_> {
         let available = host.tray_size()?;
         let scene = host.scene().unwrap();
         let language = history.language();
-        let view = if let Some(picture) = picture {
+        let view = if let Some((picture, original)) = picture {
             let (w, h) = picture.dimensions();
             Preview::new(
                 scene,
                 available,
                 language,
                 row.source,
-                Some((w, h, picture.pixels())),
+                Some(PreviewPixels {
+                    original,
+                    size: [w, h],
+                    bgra: picture.pixels(),
+                }),
             )
             .or_else(|_| Preview::new(scene, available, language, row.source, None))?
         } else {
@@ -174,8 +309,11 @@ impl Popup<'_> {
         self.preview = Some(ImagePreview {
             row,
             revision,
+            detail_due: view.detail_request().map(|_| now),
             view,
             pressed: None,
+            drag: None,
+            picture_clicked: false,
         });
         Ok(())
     }
@@ -315,7 +453,13 @@ impl Popup<'_> {
                     self.pointer_position(message);
                 }
                 let preview = self.preview.as_mut().unwrap();
-                let hover = self.point.and_then(|point| preview.view.hit(point));
+                if let Some(point) = self.point {
+                    preview.pointer(message, point, now)?;
+                }
+                let hover = self
+                    .point
+                    .filter(|_| preview.drag.is_none())
+                    .and_then(|point| preview.view.hit(point));
                 let action = click(&mut preview.pressed, message.message, hover);
                 preview.view.interact(
                     &self.view.as_ref().unwrap().animator,
@@ -331,7 +475,27 @@ impl Popup<'_> {
                     return self.preview_action(PreviewAction::Copy, models, now);
                 }
             }
-            WM_KEYDOWN | WM_MOUSEWHEEL => {}
+            WM_MOUSEWHEEL => {
+                // Wheel coordinates are signed screen pixels, unlike WM_MOUSEMOVE.
+                let mut pos = POINT {
+                    x: i32::from(message.lParam.0 as i16),
+                    y: i32::from((message.lParam.0 >> 16) as i16),
+                };
+                // SAFETY: pos is writable and hwnd is the live popup.
+                if unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(message.hwnd, &mut pos) }
+                    .as_bool()
+                {
+                    let point = host.scene().unwrap().client_to_dips(pos);
+                    let preview = self.preview.as_mut().unwrap();
+                    if preview
+                        .view
+                        .zoom(point, Some((message.wParam.0 >> 16) as i16))?
+                    {
+                        preview.moved(now);
+                    }
+                }
+            }
+            WM_KEYDOWN => {}
             _ => return Ok(Input::Dispatch),
         }
         Ok(Input::Handled)
@@ -341,6 +505,24 @@ impl Popup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_repeated_pans_do_not_prime_double_click_zoom() {
+        let start = Vector2::new(300., 600.);
+        let mut pan = PanGesture {
+            last: start,
+            dragged: false,
+        };
+        assert_eq!(pan.delta(Vector2::new(301., 599.)), None);
+        assert!(!pan.dragged);
+        assert_eq!(
+            pan.delta(Vector2::new(300., 300.)),
+            Some(Vector2::new(0., -300.))
+        );
+        assert!(pan.dragged);
+        assert_eq!(pan.delta(start), Some(Vector2::new(0., 300.)));
+        assert!(pan.dragged);
+    }
 
     #[test]
     fn preview_click_requires_press_and_release_on_the_same_action() {
@@ -392,6 +574,7 @@ mod tests {
         let image = BgraImage::from_bgra(640, 320, vec![255; 640 * 320 * 4]).unwrap();
         let bytes = copiago_win::image::encode_png(&image).unwrap();
         let decoded = original(Some(StoredClip::Image(bytes)), (480, 480)).unwrap();
-        assert_eq!(decoded.dimensions(), (480, 240));
+        assert_eq!(decoded.0.dimensions(), (480, 240));
+        assert_eq!(decoded.1, [640, 320]);
     }
 }

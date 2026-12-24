@@ -215,10 +215,20 @@ pub enum TipAction {
     ViewUpdate,
 }
 
+/// Only a background reconnect can be retried immediately. A paused
+/// pairing still needs the user to continue the interactive steps.
+pub(crate) fn retry_label(reconnecting: bool) -> &'static str {
+    if reconnecting {
+        "立即重试"
+    } else {
+        "继续连接"
+    }
+}
+
 impl TipAction {
     pub fn label(self) -> Message {
         match self {
-            Self::Reconnect => message!("继续连接"),
+            Self::Reconnect => message!(retry_label(true)),
             Self::ViewUpdate => message!("查看"),
         }
     }

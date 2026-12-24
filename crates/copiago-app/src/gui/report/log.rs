@@ -156,6 +156,8 @@ fn issue_key(line: &str) -> String {
             "event"
                 | "level"
                 | "stage"
+                | "discovery_stage"
+                | "tcp_kind"
                 | "step"
                 | "phase"
                 | "mode"

@@ -59,3 +59,19 @@ fn automatic_connection_uses_only_addresses_with_a_verified_pairing_tag() {
         matching.addresses().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn discovery_summary_never_exports_names_or_addresses() {
+    let log = ScanLog::default();
+    assert!(verified_addresses(advertisement(true, false), &TEST_IRK, &log).is_empty());
+    assert!(verified_addresses(advertisement(true, true), &[34; 16], &log).is_empty());
+    assert_eq!(
+        verified_addresses(advertisement(true, true), &TEST_IRK, &log).len(),
+        2
+    );
+    let report = log.snapshot().to_string();
+    assert!(report.contains("tag_missing=1 mismatch=1 matched=1"));
+    assert!(!report.contains("test-service-id"));
+    assert!(!report.contains("192.0.2.7"));
+    assert!(!report.contains("49152"));
+}

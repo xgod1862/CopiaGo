@@ -37,10 +37,11 @@ mod tests;
 
 use clipboard_queue::ClipboardQueue;
 
-/// Status while a paired phone is not advertising on the PC's network.
-pub const WAITING_FOR_IPHONE: &str = "当前 Wi-Fi 中未发现这台 iPhone。请确认手机已解锁、与电脑连接同一 Wi-Fi 且未开启 VPN；手机回到网络后会自动连接。";
-/// The phone advertises on the network but never answers: usually client isolation.
-pub const WIFI_UNREACHABLE: &str = "已在 Wi-Fi 中发现 iPhone，但电脑连不上它。当前网络可能禁止设备互相访问（校园网、公司网和公共 Wi-Fi 常见），请改用手机热点、电脑热点或数据线连接。";
+/// No usable service for this phone was found during the search.
+pub const WAITING_FOR_IPHONE: &str = "未发现 iPhone。请解锁手机，确认两台设备连着同一 Wi-Fi。";
+/// The phone was discovered, but no TCP connection succeeded.
+pub const WIFI_UNREACHABLE: &str =
+    "已发现 iPhone，但无法连接。网络可能限制互访，请换网络或用数据线。";
 /// Reconnect statuses whose cause may be on the PC's network. The host recognizes them
 /// to add hints such as an active VPN adapter.
 pub const NETWORK_WAIT_HINTS: [&str; 2] = [WAITING_FOR_IPHONE, WIFI_UNREACHABLE];
@@ -318,7 +319,7 @@ impl Failure {
                 "已在 Wi-Fi 中发现 iPhone，但电脑连不上它，USB 也未检测到它。当前网络可能禁止设备互相访问，请把手机接到电脑，或改用手机热点后重试。"
             }
             Self::Wifi(WifiProbeError::PairVerify) => {
-                "iPhone 未通过这台电脑的无线配对验证，USB 也未检测到它。请在设置中点「忘记此 iPhone」，再用数据线重新配对。"
+                "无线配对验证失败。请用数据线连接 iPhone 后重试。"
             }
             Self::Wifi(_) => {
                 "无线连接失败，USB 也未检测到这台 iPhone。请将手机直接接到电脑后重试。"
@@ -340,22 +341,22 @@ impl Failure {
             Self::Wifi(WifiProbeError::NoEndpoint) => WAITING_FOR_IPHONE,
             Self::Wifi(WifiProbeError::Unreachable) => WIFI_UNREACHABLE,
             Self::Wifi(WifiProbeError::Discovery) => {
-                "电脑无法在局域网中搜索 iPhone。请重启电脑后重试；也可以先用数据线连接。"
+                "电脑无法搜索 iPhone。请检查网络设置，或用数据线连接。"
             }
             Self::Wifi(WifiProbeError::Connect) => {
-                "已在 Wi-Fi 中发现 iPhone，但无法建立连接。请检查网络并解锁手机，稍后会自动重试。"
+                "已发现 iPhone，但连接失败。请检查网络或用数据线。"
             }
             Self::Wifi(WifiProbeError::Timeout) => {
-                "已找到 iPhone，无线握手超时。请保持手机解锁，将自动重试。"
+                "已找到 iPhone，但建立无线连接超时。请保持手机解锁。"
             }
             Self::Wifi(WifiProbeError::PairVerify) => {
-                "iPhone 未通过这台电脑的无线配对验证，可能已在手机上取消信任。可先插上数据线使用；若反复出现，请在设置中点「忘记此 iPhone」后重新配对。"
+                "无线配对验证失败。请用数据线连接 iPhone 后重试。"
             }
             Self::Wifi(WifiProbeError::CreateListener | WifiProbeError::Tunnel) => {
-                "已连上 iPhone，但无线加密通道未能建立。请保持手机解锁，稍后会自动重试；反复出现时请重启 iPhone 或改用数据线。"
+                "已连上 iPhone，但加密通道建立失败。请解锁手机或改用数据线。"
             }
             Self::Wifi(WifiProbeError::Rsd) | Self::Usb(UsbProbeError::Rsd) => {
-                "已连上 iPhone，但未能读取手机提供的服务。请保持手机解锁，稍后会自动重试；反复出现时请重启 iPhone。"
+                "已连上 iPhone，但无法读取手机服务。请保持手机解锁。"
             }
             Self::Wifi(WifiProbeError::Pasteboard(_)) => {
                 "已连上 iPhone，但剪贴板服务未能启动。请保持手机解锁，稍后会自动重试。"
@@ -368,9 +369,7 @@ impl Failure {
             ) => "无法读取电脑上保存的配对信息。请在设置中点「忘记此 iPhone」后重新配对。",
             Self::Wifi(WifiProbeError::HostName | WifiProbeError::CloseTimeout)
             | Self::Session
-            | Self::WifiSessionLost => {
-                "与 iPhone 的连接已断开，正在自动重新连接。若长时间未恢复，请解锁手机并确认与电脑在同一 Wi-Fi，或插上数据线。"
-            }
+            | Self::WifiSessionLost => "正在重新连接 iPhone…",
             Self::Usb(UsbProbeError::Usbmuxd) => crate::usb::APPLE_SERVICE_UNAVAILABLE,
             Self::Usb(UsbProbeError::DeviceLocked) => "iPhone 已锁定，解锁后会自动重新连接。",
             Self::Usb(UsbProbeError::NoUsbDevice) => {
@@ -390,7 +389,7 @@ impl Failure {
             // Background reconnects never raise a trust prompt; "继续连接" may.
             Self::Usb(UsbProbeError::TrustRequired | UsbProbeError::PairingRecordUnavailable)
             | Self::Trust(_) => {
-                "USB 信任已失效。请解锁 iPhone 后点「继续连接」，并在手机上点「信任」。"
+                "USB 信任已失效。请解锁 iPhone 后点「立即重试」，并在手机上点「信任」。"
             }
             Self::Usb(UsbProbeError::DeveloperMenu) | Self::DeveloperMenuUnavailable => {
                 crate::usb::DEVELOPER_MENU_RETRY

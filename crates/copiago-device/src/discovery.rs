@@ -7,6 +7,8 @@ use std::time::Duration;
 use idevice::remote_pairing::PeerDevice;
 use tokio::time::{Instant, timeout_at};
 
+use crate::wifi_connect::diagnostics::ScanLog;
+
 mod windows;
 
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,7 +55,7 @@ pub async fn discover_within(
     budget: Duration,
 ) -> io::Result<Vec<Candidate>> {
     let deadline = Instant::now() + budget;
-    let mut scan = windows::Scan::start()?;
+    let mut scan = windows::Scan::start(ScanLog::default())?;
     Ok(collect_candidates(deadline, peer_alt_irk, async || scan.next().await).await)
 }
 
@@ -62,7 +64,7 @@ pub async fn discover_within(
 /// when it rejoins the network, so waiting here costs no polling. If browsing cannot
 /// start this never resolves and callers fall back to their timer.
 pub(crate) async fn watch(peer_alt_irk: &[u8; 16]) {
-    if let Ok(mut scan) = windows::Scan::start() {
+    if let Ok(mut scan) = windows::Scan::start(ScanLog::default()) {
         while let Some(advertisement) = scan.next().await {
             if advertisement
                 .into_candidate(Some(peer_alt_irk))
@@ -79,13 +81,30 @@ pub(crate) async fn watch(peer_alt_irk: &[u8; 16]) {
 /// other interfaces after the first match. Dropping this source cancels DNS-SD.
 pub(crate) fn matched_scan(
     irk: [u8; 16],
+    log: ScanLog,
 ) -> io::Result<impl AsyncFnMut() -> Option<Vec<SocketAddr>>> {
-    let mut scan = windows::Scan::start()?;
+    let mut scan = windows::Scan::start(log.clone())?;
     Ok(async move || {
         let advertisement = scan.next().await?;
-        let candidate = advertisement.into_candidate(Some(&irk));
-        Some(matched_addresses(candidate.as_slice()))
+        Some(verified_addresses(advertisement, &irk, &log))
     })
+}
+
+fn verified_addresses(adv: Advertisement, irk: &[u8; 16], log: &ScanLog) -> Vec<SocketAddr> {
+    let missing = adv.auth_tag.as_ref().is_none_or(String::is_empty)
+        || adv.identifier.as_ref().is_none_or(String::is_empty);
+    let candidate = adv.into_candidate(Some(irk));
+    let addresses = matched_addresses(candidate.as_slice());
+    log.record(|d| {
+        if !addresses.is_empty() {
+            d.matched += 1;
+        } else if missing {
+            d.missing_tag += 1;
+        } else {
+            d.mismatch += 1;
+        }
+    });
+    addresses
 }
 
 fn matched_addresses(candidates: &[Candidate]) -> Vec<SocketAddr> {

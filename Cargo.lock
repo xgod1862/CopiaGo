@@ -249,6 +249,7 @@ name = "copiago-core"
 version = "1.4.3"
 dependencies = [
  "chrono",
+ "serde",
  "serde_json",
  "sha2",
  "windows-sys 0.59.0",

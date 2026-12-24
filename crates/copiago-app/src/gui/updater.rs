@@ -15,7 +15,7 @@ use copiago_core::{
 use copiago_ui::settings_page::{UpdatePackage, UpdateStage, UpdateState};
 use copiago_win::{
     dialog::{self, SaveRequest},
-    update::{self, Asset, DownloadError, Release, UpdateCheck, UpdateDownload},
+    update::{self, Asset, DownloadError, Release, ShortcutCheck, UpdateCheck, UpdateDownload},
 };
 
 use crate::{VERSION, window::WindowWaker};
@@ -53,6 +53,7 @@ pub(super) enum UpdateEvent {
 
 pub(super) struct Updater {
     check: UpdateCheck,
+    pub(super) shortcut: ShortcutCheck,
     channel: Channel,
     dir: PathBuf,
     waker: WindowWaker,
@@ -77,6 +78,7 @@ impl Updater {
         });
         Self {
             check: UpdateCheck::start(VERSION, enabled, move || waker.update()),
+            shortcut: ShortcutCheck::start(data_dir, enabled, move || waker.update()),
             channel,
             dir,
             waker,
@@ -87,6 +89,7 @@ impl Updater {
 
     pub(super) fn set_enabled(&mut self, enabled: bool) {
         self.check.set_enabled(enabled);
+        self.shortcut.set_enabled(enabled);
         if !enabled {
             self.release = None;
             self.step = Step::Available;
@@ -95,6 +98,7 @@ impl Updater {
 
     /// Call when the update waker fires: a check, a dialog or a download made progress.
     pub(super) fn poll(&mut self) -> Option<UpdateEvent> {
+        self.shortcut.poll();
         let latest = self.check.release().cloned();
         if latest.as_ref().map(Release::version) != self.release.as_ref().map(Release::version) {
             self.release = latest;

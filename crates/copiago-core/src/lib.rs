@@ -17,6 +17,7 @@ pub mod i18n;
 pub mod paths;
 #[cfg(windows)]
 pub mod settings;
+pub mod shortcut;
 #[cfg(windows)]
 mod win32;
 

@@ -170,13 +170,13 @@ impl SettingsView {
             let opening = matches!(
                 next_layout.content,
                 ContentKey::Settings {
-                    shortcut_setup: true,
+                    shortcut_setup: Some(_),
                     ..
                 }
             ) && !matches!(
                 self.layout.content,
                 ContentKey::Settings {
-                    shortcut_setup: true,
+                    shortcut_setup: Some(_),
                     ..
                 }
             );
@@ -192,14 +192,7 @@ impl SettingsView {
             };
             self.layout = next_layout;
             if opening {
-                let bottom = if SettingsAction::confirm_qr_shortcut()
-                    == SettingsAction::ConfirmFileShortcut
-                {
-                    SettingsAction::ConfirmUnifiedShortcut
-                } else {
-                    SettingsAction::ConfirmFileShortcut
-                };
-                self.reveal(animator, bottom, now)?;
+                self.reveal(animator, SettingsAction::ConfirmFileShortcut, now)?;
             } else if let Some(key) = expanding {
                 // Keep the phone header and its save options together when a
                 // previously expanded phone above the new one collapses.
@@ -352,7 +345,7 @@ enum ContentKey {
         push_types: Vec<SyncKind>,
         file_ask_mb: u8,
         receive_folder: Option<std::path::PathBuf>,
-        shortcut_setup: bool,
+        shortcut_setup: Option<Box<copiago_core::shortcut::ShortcutId>>,
         shortcut_version: Option<bool>,
         update: Option<Box<UpdateState>>,
     },
@@ -385,7 +378,7 @@ impl LayoutKey {
                 push_types: settings.push_types.clone(),
                 file_ask_mb: settings.file_ask_mb,
                 receive_folder: settings.receive_folder.clone(),
-                shortcut_setup: state.shortcut_setup,
+                shortcut_setup: state.shortcut_setup.then(|| Box::new(state.shortcut_id)),
                 shortcut_version: settings
                     .file_shortcut
                     .then_some(settings.unified_file_shortcut),

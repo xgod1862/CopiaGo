@@ -1,0 +1,6 @@
+{
+  "version": "1.0.0",
+  "minimumVersion": "1.0.0",
+  "shortcutId": "774e8d2061d14a9197c4d320588b9b17",
+  "changelog": "支持单文件和批量逐项保存、保存回执，并兼容旧版直传和剪贴板 ZIP。"
+}

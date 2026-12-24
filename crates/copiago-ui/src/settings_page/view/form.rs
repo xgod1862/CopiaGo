@@ -857,11 +857,11 @@ impl Builder<'_> {
                 },
             )?;
             if selected {
-                let sig = if value {
-                    format!(
-                        "{}{}",
-                        self.state.shortcut_setup, settings.unified_file_shortcut
-                    )
+                let sig = if value && self.state.shortcut_setup {
+                    // The row layer is retained separately from the page layout.
+                    self.state.shortcut_id.share_url()
+                } else if value {
+                    settings.unified_file_shortcut.to_string()
                 } else {
                     format!("{zip:?}{}", self.state.phones.len() > 1)
                 };
@@ -923,7 +923,7 @@ impl Builder<'_> {
         let language = self.language;
         let x = TEXT_X + RADIO_INDENT;
         if self.state.shortcut_setup {
-            crate::shortcut::draw_qr(scene, self.target(true), x - 6.0, y)?;
+            crate::shortcut::draw_qr(scene, self.target(true), self.state.shortcut_id, x - 6.0, y)?;
             let text_x = x + 128.0;
             let width = WIDTH - PAD - 14.0 - text_x;
             for (line, source) in crate::shortcut::ADD_STEPS.into_iter().enumerate() {
@@ -945,25 +945,23 @@ impl Builder<'_> {
                     },
                 )?;
             }
-            let primary = SettingsAction::confirm_qr_shortcut();
-            let (alternate, alternate_label) = if primary == SettingsAction::ConfirmUnifiedShortcut
-            {
-                (SettingsAction::ConfirmFileShortcut, "使用旧版")
-            } else {
-                (
-                    SettingsAction::ConfirmUnifiedShortcut,
-                    "已安装新版（逐项保存和回执）",
-                )
-            };
             let half = (width - 8.0) / 2.0;
             for (i, (action, source, style)) in [
-                (primary, "已添加", ButtonStyle::Primary),
+                (
+                    SettingsAction::confirm_qr_shortcut(),
+                    "已添加",
+                    ButtonStyle::Primary,
+                ),
                 (
                     SettingsAction::CancelFileShortcut,
                     "取消",
                     ButtonStyle::Neutral,
                 ),
-                (alternate, alternate_label, ButtonStyle::Tinted),
+                (
+                    SettingsAction::ConfirmFileShortcut,
+                    "使用旧版",
+                    ButtonStyle::Tinted,
+                ),
             ]
             .into_iter()
             .enumerate()

@@ -17,7 +17,7 @@ pub mod page_transition;
 pub mod panel;
 #[cfg(windows)]
 pub mod settings_page;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod shortcut;
 pub mod stream;
 

@@ -5,7 +5,7 @@ use copiago_core::{
     files::{OfferDecision, decide_offer},
     settings::{Settings, SyncKind},
 };
-use copiago_device::{DeviceCommand, DeviceEvent};
+use copiago_device::{DeviceCommand, DeviceEvent, SyncEpoch};
 use copiago_win::clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage};
 use tokio::sync::mpsc;
 
@@ -44,6 +44,8 @@ fn image_relay(
 pub(super) struct ClipboardSync {
     settings: Settings,
     connected: bool,
+    epoch: SyncEpoch,
+    await_sequence: bool,
     observed_sequence: u32,
     latest: Option<std::time::Instant>,
     written_sequence: Option<u32>,
@@ -77,6 +79,8 @@ impl ClipboardSync {
         Self {
             settings,
             connected: false,
+            epoch: SyncEpoch::default(),
+            await_sequence: false,
             observed_sequence: sequence,
             latest: None,
             written_sequence: None,
@@ -96,11 +100,28 @@ impl ClipboardSync {
         self.settings = settings;
     }
 
+    /// Keep all user preferences and live connections. Only discard observations
+    /// and deduplication from the previous interval, never replay a queued WM.
+    pub(super) fn set_epoch(&mut self, epoch: SyncEpoch, sequence: u32) {
+        self.epoch = epoch;
+        self.pending_clip = None;
+        self.last_sent = None;
+        self.latest = None;
+        if !epoch.paused() {
+            self.observed_sequence = sequence;
+            self.await_sequence = sequence == 0;
+        }
+    }
+
     pub(super) fn auto_push(&self) -> bool {
-        self.settings.push && self.connected
+        !self.epoch.paused() && self.settings.push && self.connected
     }
 
     pub(super) fn should_read_windows(&mut self, sequence: u32, record: bool) -> bool {
+        if sequence != 0 && std::mem::take(&mut self.await_sequence) {
+            self.observed_sequence = sequence;
+            return false;
+        }
         if sequence == 0 || sequence == self.observed_sequence {
             return false;
         }
@@ -129,6 +150,9 @@ impl ClipboardSync {
         manual: bool,
         commands: &mpsc::Sender<DeviceCommand>,
     ) -> Result<bool, PushQueueError> {
+        if !manual && self.epoch.paused() {
+            return Ok(false);
+        }
         // File sends are explicit. Hash only once on the device worker, not on the GUI.
         let fingerprint = if matches!(clip, Clip::OutboundFile { .. }) {
             None
@@ -139,7 +163,11 @@ impl ClipboardSync {
             return Ok(false);
         }
         commands
-            .try_send(DeviceCommand::Push(clip, id))
+            .try_send(if manual {
+                DeviceCommand::Push(clip, id)
+            } else {
+                DeviceCommand::AutoPush(clip, id, self.epoch)
+            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => PushQueueError::Full,
                 mpsc::error::TrySendError::Closed(_) => PushQueueError::Closed,
@@ -230,14 +258,16 @@ impl ClipboardSync {
             return (true, None);
         }
         let outgoing = if has_peers { self.relay(clip) } else { None };
-        let sequence = current_sequence();
-        if sequence != 0
-            && sequence != self.observed_sequence
-            && Some(sequence) != self.written_sequence
-        {
+        if self.local_copy_waiting(current_sequence()) {
             return (true, None);
         }
         (false, outgoing)
+    }
+
+    pub(super) fn local_copy_waiting(&self, sequence: u32) -> bool {
+        sequence != 0
+            && sequence != self.observed_sequence
+            && Some(sequence) != self.written_sequence
     }
 
     pub(super) fn is_latest(&self, at: std::time::Instant) -> bool {
@@ -250,7 +280,8 @@ impl ClipboardSync {
     }
 
     pub(super) fn may_relay(&self, kind: SyncKind) -> bool {
-        kind != SyncKind::File
+        !self.epoch.paused()
+            && kind != SyncKind::File
             && self.settings.relay
             && self.settings.pull_types.contains(&kind)
             && self.settings.push_types.contains(&kind)
@@ -302,7 +333,7 @@ impl ClipboardSync {
         if matches!(
             event,
             DeviceEvent::ClipboardCleared
-                | DeviceEvent::FileOffer(_)
+                | DeviceEvent::FileOffer(..)
                 | DeviceEvent::Unsupported { .. }
                 | DeviceEvent::ReadFailed { .. }
                 | DeviceEvent::RemoteClipboard
@@ -321,7 +352,7 @@ impl ClipboardSync {
         self.allow_resend();
         self.pending_clip = None;
         let kind = clip_kind(&clip);
-        if kind == SyncKind::File {
+        if self.epoch.paused() || kind == SyncKind::File {
             return PhoneClip::Ignore;
         }
         if !self.settings.pull_types.contains(&kind) {
@@ -341,6 +372,9 @@ impl ClipboardSync {
     }
 
     pub(super) fn decide_offer(&self, size: u64) -> OfferDecision {
+        if self.epoch.paused() {
+            return OfferDecision::Ignore;
+        }
         decide_offer(&self.settings, size)
     }
 }
@@ -390,6 +424,77 @@ mod tests {
 
     fn text() -> Clip {
         Clip::Text("示例 😀".to_owned())
+    }
+
+    #[test]
+    fn pause_keeps_pc_history_independent_and_never_holds_or_relays_phone_copies() {
+        let control = copiago_device::SyncControl::default();
+        let mut sync = ClipboardSync::new(
+            Settings {
+                relay: true,
+                pull: false,
+                push: true,
+                ..Settings::default()
+            },
+            10,
+        );
+        sync.connected(true);
+        assert!(matches!(
+            sync.receive_phone(text(), false),
+            PhoneClip::Hold(_)
+        ));
+        control.set_paused(true);
+        sync.set_epoch(control.current(), 10);
+        assert!(!sync.has_pending());
+        assert!(matches!(
+            sync.receive_phone(text(), false),
+            PhoneClip::Ignore
+        ));
+        assert!(!sync.has_pending());
+        assert!(!sync.may_relay(SyncKind::Text));
+        assert!(matches!(sync.decide_offer(5), OfferDecision::Ignore));
+        assert!(!sync.should_read_windows(11, false));
+        assert!(sync.should_read_windows(12, true));
+        let action = sync
+            .classify_windows(copy(ClipboardRead::Text("local".into()), false), true)
+            .unwrap();
+        assert!(action.record && !action.push);
+        assert!(
+            sync.classify_windows(copy(ClipboardRead::Png(vec![1]), true), true)
+                .is_none()
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(matches!(
+            sync.queue_push(text(), None, false, &tx),
+            Ok(false)
+        ));
+        assert!(matches!(sync.queue_push(text(), None, true, &tx), Ok(true)));
+        assert!(matches!(rx.try_recv(), Ok(DeviceCommand::Push(_, None))));
+
+        control.set_paused(false);
+        sync.set_epoch(control.current(), 13);
+        assert!(!sync.should_read_windows(13, true));
+        assert!(sync.should_read_windows(14, false));
+        assert!(matches!(
+            sync.queue_push(text(), None, false, &tx),
+            Ok(true)
+        ));
+        assert!(
+            matches!(rx.try_recv(), Ok(DeviceCommand::AutoPush(_, None, epoch)) if epoch == control.current())
+        );
+        assert!(matches!(
+            sync.receive_phone(text(), false),
+            PhoneClip::Hold(_)
+        ));
+    }
+
+    #[test]
+    fn unknown_resume_sequence_does_not_replay_the_first_readable_snapshot() {
+        let mut sync = ClipboardSync::new(Settings::default(), 10);
+        sync.set_epoch(SyncEpoch::default(), 0);
+        assert!(!sync.should_read_windows(0, true));
+        assert!(!sync.should_read_windows(15, true));
+        assert!(sync.should_read_windows(16, true));
     }
 
     #[test]
@@ -443,13 +548,16 @@ mod tests {
     fn phone_changes_without_text_invalidate_previous_push_and_held_copy() {
         for event in [
             DeviceEvent::ClipboardCleared,
-            DeviceEvent::FileOffer(copiago_core::clip::FileOffer {
-                name: "sample.pdf".into(),
-                uti: "com.adobe.pdf".into(),
-                size: 1,
-                change: None,
-                data: None,
-            }),
+            DeviceEvent::FileOffer(
+                copiago_core::clip::FileOffer {
+                    name: "sample.pdf".into(),
+                    uti: "com.adobe.pdf".into(),
+                    size: 1,
+                    change: None,
+                    data: None,
+                },
+                std::time::Instant::now(),
+            ),
             DeviceEvent::RemoteClipboard,
         ] {
             let mut sync = ClipboardSync::new(Settings::default(), 10);
@@ -503,7 +611,7 @@ mod tests {
         ));
         assert!(matches!(
             receive.try_recv(),
-            Ok(DeviceCommand::Push(Clip::Image { bytes: png, uti }, Some(7)))
+            Ok(DeviceCommand::AutoPush(Clip::Image { bytes: png, uti }, Some(7), _))
                 if png == bytes && uti == "public.png"
         ));
         assert!(matches!(

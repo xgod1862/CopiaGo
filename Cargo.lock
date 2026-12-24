@@ -230,6 +230,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 name = "copiago-app"
 version = "1.4.3"
 dependencies = [
+ "chrono",
  "copiago-core",
  "copiago-device",
  "copiago-ui",

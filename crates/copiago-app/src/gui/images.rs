@@ -25,7 +25,7 @@ pub(super) enum Operation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PendingCopy {
     pub sequence: u32,
-    revision: u64,
+    revision: Option<u64>,
 }
 
 type Work<T> = Box<dyn FnOnce() -> T + Send>;
@@ -76,7 +76,7 @@ impl<T: Send + 'static> Queue<T> {
         self.copy_revision = self.copy_revision.wrapping_add(1);
         PendingCopy {
             sequence,
-            revision: self.copy_revision,
+            revision: Some(self.copy_revision),
         }
     }
 
@@ -91,8 +91,25 @@ impl<T: Send + 'static> Queue<T> {
         self.begin_copy(sequence)
     }
 
+    /// A late file may still be saved or recorded. It must neither cancel
+    /// a newer manual copy nor acquire a slot to publish on completion.
+    pub(super) fn begin_auto_file(
+        &mut self,
+        sync: &mut crate::clipboard::ClipboardSync,
+        sequence: u32,
+        observed_at: Instant,
+    ) -> PendingCopy {
+        if !sync.admit_copy(observed_at) || sync.local_copy_waiting(sequence) {
+            return PendingCopy {
+                sequence,
+                revision: None,
+            };
+        }
+        self.begin_copy(sequence)
+    }
+
     pub(super) fn current_copy(&self, copy: PendingCopy, sequence: u32) -> bool {
-        self.copy_revision == copy.revision
+        Some(self.copy_revision) == copy.revision
             && !crate::clipboard::superseded(copy.sequence, sequence)
     }
 
@@ -140,6 +157,17 @@ impl<T: Send + 'static> Queue<T> {
             Source::Pc => &mut self.pc_history,
         };
         *revision = revision.wrapping_add(1);
+    }
+
+    /// A Windows image may still be needed by PC history. Its send side is
+    /// guarded separately by the epoch captured before the read.
+    pub(super) fn cancel_automatic(&mut self) {
+        self.cancel_matching(|op| {
+            matches!(
+                op,
+                Operation::Phone(_) | Operation::HeldHistory(_) | Operation::Relay(_)
+            )
+        });
     }
 
     pub(super) fn cancel(&mut self, op: Operation) {
@@ -275,6 +303,23 @@ mod tests {
     }
 
     #[test]
+    fn pause_invalidates_late_phone_images_across_peers_but_keeps_explicit_work_and_pc_history() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::Phone(1), Box::new(|| 1));
+        assert!(queue.poll().unwrap().is_none());
+        queue.push(Operation::Relay(2), Box::new(|| 2));
+        queue.push(Operation::HeldHistory(3), Box::new(|| 3));
+        queue.push(Operation::ReadWindows, Box::new(|| 4));
+        queue.push(Operation::SendHistory, Box::new(|| 5));
+        queue.push(Operation::File(2, 6), Box::new(|| 6));
+        queue.cancel_automatic();
+        assert_eq!(next(&mut queue), 4);
+        assert_eq!(next(&mut queue), 5);
+        assert_eq!(next(&mut queue), 6);
+        assert!(!queue.pending());
+    }
+
+    #[test]
     fn newer_image_wins_before_a_file_has_changed_the_system_sequence() {
         for op in [
             Operation::CopyHistory,
@@ -341,6 +386,26 @@ mod tests {
                 .plan_phone_copy(&image, false, Instant::now(), false, || 11)
                 .0
         );
+    }
+
+    #[test]
+    fn a_late_automatic_file_cannot_claim_a_newer_manual_copy_slot() {
+        let mut sync = crate::clipboard::ClipboardSync::new(Default::default(), 10);
+        let mut queue = Queue::new(WindowWaker::default());
+        let read = Instant::now() - Duration::from_millis(1);
+        let manual = queue.begin_manual_copy(&mut sync, 10);
+        queue.push(Operation::CopyHistory, Box::new(move || manual));
+        let late = queue.begin_auto_file(&mut sync, 10, read);
+        assert!(!queue.current_copy(late, 10));
+        let copy = next(&mut queue);
+        assert!(queue.current_copy(copy, 10));
+        sync.mark_written(11);
+        let late = queue.begin_auto_file(&mut sync, 11, read);
+        assert!(!queue.current_copy(late, 11));
+        let fresh = queue.begin_auto_file(&mut sync, 11, Instant::now());
+        assert!(queue.current_copy(fresh, 11));
+        let external = queue.begin_auto_file(&mut sync, 12, Instant::now());
+        assert!(!queue.current_copy(external, 12));
     }
 
     #[test]

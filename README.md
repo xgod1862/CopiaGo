@@ -78,6 +78,8 @@ If Wi-Fi drops, the panel shows **Reconnecting**. CopiaGo retries automatically.
 
 ## What syncs
 
+Right-click the tray icon to pause auto-sync for 15 minutes, an hour, or until you resume it. This pauses automatic transfers in both directions, relay between phones and recording of iPhone history. You can still send files manually. Restarting CopiaGo keeps the pause, and resuming skips copies made during the pause. **PC history still records copies if enabled.** Turn off **Keep PC clipboard history** separately to stop recording.
+
 | Direction | Content | Default behavior |
 | --- | --- | --- |
 | iPhone → Windows | Text, images, and files copied in the Files app | Syncs automatically; asks before files over 20 MB (adjustable in Settings); up to about 4 GB per file |

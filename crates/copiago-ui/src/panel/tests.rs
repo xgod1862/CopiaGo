@@ -133,7 +133,14 @@ fn preview_and_read_error_layers_leave_scrolled_history_in_place() -> Result<()>
     view.pause_scroll(now)?;
     let children = scene.content().Children()?;
     children.InsertAtTop(view.visual())?;
-    for image in [Some((2, 1, &[255_u8; 8][..])), None] {
+    for image in [
+        Some(preview::PreviewPixels {
+            original: [2, 1],
+            size: [2, 1],
+            bgra: &[255_u8; 8],
+        }),
+        None,
+    ] {
         let layer = preview::Preview::new(
             &scene,
             Vector2::new(1024., 720.),

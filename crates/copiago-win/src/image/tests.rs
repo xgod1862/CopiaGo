@@ -28,6 +28,9 @@ fn long_png_preview_streams_the_original() -> Result<()> {
     })?;
     let image = decode_preview(&png, 1600, 1600)?;
     assert_eq!(image.dimensions(), (96, 1600));
+    let bottom = preview_region(&png, [100, 19000, 800, 1000], 1600)?;
+    assert_eq!(bottom.dimensions(), (800, 1000));
+    assert!(preview_region(&png, [100, 19001, 800, 1000], 1600).is_err());
     Ok(())
 }
 

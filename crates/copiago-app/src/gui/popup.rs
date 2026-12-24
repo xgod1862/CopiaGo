@@ -3,7 +3,7 @@
 mod preview;
 mod text_drag;
 mod theme;
-use text_drag::TextDrag;
+use text_drag::MouseCapture;
 
 use std::{
     cell::OnceCell,
@@ -95,7 +95,7 @@ pub(super) struct Popup<'a> {
     policy: MotionPolicy,
     appearance: theme::Appearance,
     pressed: Option<Target>,
-    text_drag: Option<TextDrag>,
+    text_drag: Option<MouseCapture>,
     point: Option<Vector2>,
     hover_pending: bool,
     targets: Vec<(FocusId, Target)>,
@@ -380,7 +380,9 @@ impl<'a> Popup<'a> {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.closing_until().or(self.next_frame)
+        self.closing_until()
+            .or_else(|| self.preview.as_ref().and_then(|p| p.detail_due))
+            .or(self.next_frame)
     }
 
     pub fn tick(&mut self, models: Models<'_>, now: Instant) -> Result<()> {

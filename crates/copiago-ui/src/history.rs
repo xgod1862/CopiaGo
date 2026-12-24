@@ -96,6 +96,7 @@ pub enum HistoryAction {
     CancelUpload(u64),
     UpdateShortcut(u64),
     OpenSettings,
+    OpenGitHub,
     ChangeReceiveFolder,
     OpenUpdate,
 }
@@ -1548,7 +1549,9 @@ impl HistoryPage {
             HistoryAction::ResumeSync => {
                 matches!(self.status.sync_banner, Some(SyncBanner::Paused(_)))
             }
-            HistoryAction::OpenSettings | HistoryAction::ChangeReceiveFolder => true,
+            HistoryAction::OpenSettings
+            | HistoryAction::OpenGitHub
+            | HistoryAction::ChangeReceiveFolder => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
             HistoryAction::Clear(_) => false,
         }

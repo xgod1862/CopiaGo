@@ -221,6 +221,21 @@ impl Button {
         Self::build(scene, bounds, radius, colors, surface)
     }
 
+    pub(crate) fn image_icon(
+        scene: &PopupScene,
+        bounds: Rect,
+        image: SpriteVisual,
+        radius: f32,
+    ) -> Result<Self> {
+        let size = image.Size()?;
+        image.SetOffset(xy(
+            (bounds.width - size.X) / 2.0,
+            (bounds.height - size.Y) / 2.0,
+        ))?;
+        let colors = ButtonStyle::Neutral.colors(scene.theme());
+        Self::with_label(scene, bounds, radius, colors, image)
+    }
+
     fn build(
         scene: &PopupScene,
         bounds: Rect,
@@ -228,16 +243,26 @@ impl Button {
         colors: ButtonColors,
         surface: TextSurface,
     ) -> Result<Self> {
+        center(&surface, Rect::new(0.0, 0.0, bounds.width, bounds.height))?;
+        Self::with_label(scene, bounds, radius, colors, surface.visual)
+    }
+
+    fn with_label(
+        scene: &PopupScene,
+        bounds: Rect,
+        radius: f32,
+        colors: ButtonColors,
+        label: SpriteVisual,
+    ) -> Result<Self> {
         let visual = holder(scene, bounds)?;
         visual.SetCenterPoint(xy(bounds.width / 2.0, bounds.height / 2.0))?;
         let fill = rounded_rectangle(scene.compositor(), bounds.size(), radius, colors.idle)?;
         visual.Children()?.InsertAtBottom(&fill.visual)?;
-        center(&surface, Rect::new(0.0, 0.0, bounds.width, bounds.height))?;
-        visual.Children()?.InsertAtTop(&surface.visual)?;
+        visual.Children()?.InsertAtTop(&label)?;
         Ok(Self {
             visual,
             fill,
-            label: surface.visual,
+            label,
             bounds,
             colors,
             enabled: true,

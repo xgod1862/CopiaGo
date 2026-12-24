@@ -15,7 +15,7 @@ use windows_numerics::Vector2;
 
 use super::{
     BANNER, COMPOSER, HEADER, PAD, PanelLayout, WIDTH,
-    items::{TIP_CLEAR, TIP_SETTINGS},
+    items::{TIP_CLEAR, TIP_GITHUB, TIP_SETTINGS, TOOLTIPS},
     widgets::{Align, FadeLabel, group, shape},
 };
 use crate::{
@@ -42,6 +42,28 @@ const CONTENT: [(HistoryTarget, &str); 3] = [
     (HistoryTarget::Content(ContentFilter::File), "文件"),
 ];
 const SEGMENT_HEIGHT: f32 = 28.0;
+const GITHUB_BUTTON: f32 = 32.0;
+const HINT_X: f32 = PAD + GITHUB_BUTTON + 10.0;
+
+fn github_button(scene: &PopupScene, top: f32) -> Result<Button> {
+    // Invertocat from https://brand.github.com/foundations/logo, stored as a 49×48
+    // alpha mask so both the black and white marks use the same outline.
+    const MASK: &[u8; 49 * 48] = include_bytes!("../../../../assets/github-invertocat.a8");
+    let ink = if scene.theme().surface.R < 128 {
+        255
+    } else {
+        0
+    };
+    let pixels: Vec<u8> = MASK.iter().flat_map(|&a| [ink, ink, ink, a]).collect();
+    let mark = scene.thumbnail(49, 48, &pixels, Vector2::new(18.0, 18.0 * 48.0 / 49.0))?;
+    let bounds = Rect::new(
+        PAD,
+        top + (COMPOSER - GITHUB_BUTTON) / 2.0,
+        GITHUB_BUTTON,
+        GITHUB_BUTTON,
+    );
+    Button::image_icon(scene, bounds, mark, 8.0)
+}
 
 pub(super) struct ChromeButton {
     pub(super) target: HistoryTarget,
@@ -82,6 +104,7 @@ pub(super) struct Chrome {
     banner_content: ContainerVisual,
     banner_key: Option<BannerKey>,
     banner_retry: Option<ChromeButton>,
+    github: ChromeButton,
     hint: FadeLabel,
     send: ChromeButton,
 }
@@ -196,6 +219,8 @@ impl Chrome {
             0.0,
             scene.theme().control_hover,
         )?;
+        let github = github_button(scene, top)?;
+        root.Children()?.InsertAtTop(github.visual())?;
         let caption = tr!(language, "发送文件").into_owned();
         let send_width = measure.width(&caption, Font::Semibold, 14.0)?.ceil() + 40.0;
         let send = Button::text(
@@ -209,9 +234,9 @@ impl Chrome {
         let hint = FadeLabel::new(
             scene,
             &root,
-            Vector2::new(PAD, top + 21.0),
+            Vector2::new(HINT_X, top + 21.0),
             Align::Left,
-            WIDTH - 3.0 * PAD - send_width,
+            send.bounds().x - PAD - HINT_X,
             (Font::Regular, 12.0),
             "",
             scene.theme().muted,
@@ -235,6 +260,12 @@ impl Chrome {
             banner_content,
             banner_key: None,
             banner_retry: None,
+            github: ChromeButton {
+                target: HistoryTarget::Action(HistoryAction::OpenGitHub),
+                button: github,
+                label: tr!(language, TOOLTIPS[TIP_GITHUB]).into_owned(),
+                tooltip: Some(TIP_GITHUB),
+            },
             hint,
             send: ChromeButton {
                 target: HistoryTarget::Action(HistoryAction::ChooseFiles),
@@ -414,7 +445,8 @@ impl Chrome {
                 label: caption,
                 tooltip: None,
             };
-            self.hint.set_max_width(scene, WIDTH - 3.0 * PAD - width)?;
+            self.hint
+                .set_max_width(scene, self.send.button.bounds().x - PAD - HINT_X)?;
         }
         if !sending && (page.sources_open || page.device_filter().is_some()) {
             hint = tr!(language, "筛选只影响历史显示").into_owned();
@@ -576,16 +608,22 @@ impl Chrome {
             .iter_mut()
             .chain(std::iter::once(&mut self.gear))
             .chain(self.banner_retry.iter_mut())
-            .chain(std::iter::once(&mut self.send))
+            .chain([&mut self.github, &mut self.send])
     }
 
-    pub(super) fn button_list(&self) -> Vec<&ChromeButton> {
+    fn header_buttons(&self) -> impl Iterator<Item = &ChromeButton> {
         self.clear
             .iter()
             .chain(std::iter::once(&self.gear))
             .chain(self.banner_retry.iter())
-            .chain(std::iter::once(&self.send))
-            .collect()
+    }
+
+    pub(super) fn composer_buttons(&self) -> [&ChromeButton; 2] {
+        [&self.github, &self.send]
+    }
+
+    fn button_list(&self) -> impl Iterator<Item = &ChromeButton> {
+        self.header_buttons().chain(self.composer_buttons())
     }
 
     /// Banner buttons live in the banner's coordinates.
@@ -649,13 +687,12 @@ impl Chrome {
     pub(super) fn tooltip(&self, hovered: Option<HistoryTarget>) -> Option<(usize, Rect)> {
         let hovered = hovered?;
         self.button_list()
-            .into_iter()
             .find(|button| button.target == hovered)
             .and_then(|button| Some((button.tooltip?, self.button_bounds(button))))
     }
 
-    /// Focusable controls with their labels and panel bounds.
-    pub(super) fn controls(&self) -> Vec<(HistoryTarget, String, Rect, bool)> {
+    /// The overlay replaces the normal header and captures focus while open.
+    pub(super) fn header_controls(&self) -> Vec<(HistoryTarget, String, Rect, bool)> {
         let mut controls: Vec<_> = self
             .sources
             .controls()
@@ -668,7 +705,7 @@ impl Chrome {
             controls.retain(|(target, _, _, _)| !matches!(target, HistoryTarget::Filter(_)));
             controls.extend(self.menu.controls());
         }
-        for button in self.button_list() {
+        for button in self.header_buttons() {
             controls.push((
                 button.target,
                 button.label.clone(),

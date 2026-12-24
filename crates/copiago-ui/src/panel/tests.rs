@@ -349,6 +349,55 @@ fn keyboard_reveals_disabled_history_buttons_above_session_notices() -> Result<(
 }
 
 #[test]
+fn github_link_stays_left_of_the_composer_action_and_after_the_stream() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let now = Instant::now();
+    let target = HistoryTarget::Action(HistoryAction::OpenGitHub);
+    for (language, dark, label) in [
+        (Language::ZhCn, false, "在 GitHub 上查看 CopiaGo"),
+        (Language::En, true, "View CopiaGo on GitHub"),
+    ] {
+        let mut page = HistoryPage::new(language);
+        let layout = PanelLayout::new(&page, 350.0);
+        let scene = PopupScene::offscreen(layout.bounds())?;
+        scene.set_dark(dark)?;
+        let mut view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+        for action in [HistoryAction::ChooseFiles, HistoryAction::CancelUpload(42)] {
+            if let HistoryAction::CancelUpload(id) = action {
+                page.set_status(crate::history::HistoryStatus {
+                    connection: crate::components::Status::Connected,
+                    upload_id: Some(id),
+                    ..Default::default()
+                });
+                view.refresh(&scene, &page, &layout, now)?;
+            }
+            let controls = view.controls(now);
+            let [.., link, send] = controls.as_slice() else {
+                panic!("missing composer")
+            };
+            assert_eq!(link.target, target);
+            assert_eq!(link.label, label);
+            assert!(link.enabled);
+            assert_eq!(send.target, HistoryTarget::Action(action));
+            let b = link.bounds.unwrap();
+            assert_eq!(b.x, PAD);
+            assert!(b.y >= layout.viewport().bottom() && b.bottom() <= layout.height);
+            assert!(b.right() < send.bounds.unwrap().x);
+            assert_eq!(
+                view.hit(Vector2::new(b.x + 16.0, b.y + 16.0), now),
+                Some(target)
+            );
+            assert_eq!(
+                view.hit(Vector2::new(b.right() + 2.0, b.y + 16.0), now),
+                None
+            );
+            assert_eq!(page.activate(target, now), Some(HistoryAction::OpenGitHub));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_layout_keeps_the_composer_inside_the_work_area() -> Result<()> {
     let _thread = CompositionThread::new()?;
     let page = sample();

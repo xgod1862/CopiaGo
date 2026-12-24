@@ -242,6 +242,7 @@ Apple 连接服务不可用或无法读取设备。修复将请求管理员权�
 正在修复 Apple 连接服务，请完成 Windows 管理员授权。	Repairing the Apple connection service. Approve the Windows administrator prompt.
 复制诊断信息	Copy diagnostics
 反馈问题	Report a problem
+在 GitHub 上查看 CopiaGo	View CopiaGo on GitHub
 遇到问题	Need help?
 诊断信息已复制。可以直接粘贴发给开发者，或点「反馈问题」提交到 GitHub。	Diagnostics copied. Paste them to the developer, or select Report a problem to open a GitHub issue.
 无法复制诊断信息，请稍后重试。	Could not copy diagnostics. Try again later.

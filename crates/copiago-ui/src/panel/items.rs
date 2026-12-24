@@ -46,14 +46,16 @@ pub(super) const TIP_DELETE: usize = 2;
 pub(super) const TIP_SETTINGS: usize = 3;
 pub(super) const TIP_CLEAR: usize = 4;
 const TIP_REVEAL_FILE: usize = 5;
+pub(super) const TIP_GITHUB: usize = 6;
 /// Tooltip labels, indexed by the constants above.
-pub(super) const TOOLTIPS: [&str; 6] = [
+pub(super) const TOOLTIPS: [&str; 7] = [
     "复制",
     "发到 iPhone",
     "删除",
     "设置",
     "清空",
     "在文件资源管理器中显示",
+    "在 GitHub 上查看 CopiaGo",
 ];
 
 /// A button inside an item. Bounds are relative to the item's root.

@@ -770,29 +770,20 @@ impl PanelView {
         let offset = self.scroll.offset_at(now);
         // ScrollLayout applies the viewport origin when placing content.
         let visible = |rect: Rect| layout.visible_bounds(rect, offset);
-        let mut controls = Vec::new();
-        let mut chrome = self.chrome.controls();
-        if self.chrome.overlay_open() {
-            return chrome
-                .into_iter()
-                .map(|(target, label, bounds, enabled)| PanelControl {
-                    target,
-                    label,
-                    bounds: Some(bounds),
-                    enabled,
-                    row: None,
-                })
-                .collect();
-        }
-        let composer = chrome.pop();
-        for (target, label, bounds, enabled) in chrome {
-            controls.push(PanelControl {
+        let mut controls: Vec<_> = self
+            .chrome
+            .header_controls()
+            .into_iter()
+            .map(|(target, label, bounds, enabled)| PanelControl {
                 target,
                 label,
                 bounds: Some(bounds),
                 enabled,
                 row: None,
-            });
+            })
+            .collect();
+        if self.chrome.overlay_open() {
+            return controls;
         }
         let items = self
             .empty
@@ -856,12 +847,12 @@ impl PanelView {
                 }
             }
         }
-        if let Some((target, label, bounds, enabled)) = composer {
+        for button in self.chrome.composer_buttons() {
             controls.push(PanelControl {
-                target,
-                label,
-                bounds: Some(bounds),
-                enabled,
+                target: button.target,
+                label: button.label.clone(),
+                bounds: Some(button.button.bounds()),
+                enabled: button.button.enabled(),
                 row: None,
             });
         }

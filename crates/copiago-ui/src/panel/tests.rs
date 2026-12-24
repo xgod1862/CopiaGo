@@ -295,6 +295,30 @@ fn folding_respects_manual_scroll_and_reduced_motion() -> Result<()> {
 }
 
 #[test]
+fn first_run_offers_only_pc_history_and_requires_an_explicit_click() -> Result<()> {
+    let _thread = CompositionThread::new()?;
+    let now = Instant::now();
+    for language in [Language::ZhCn, Language::En] {
+        let mut page = HistoryPage::new(language);
+        page.open_pc_history();
+        let layout = PanelLayout::new(&page, 350.);
+        let scene = PopupScene::offscreen(layout.bounds())?;
+        let view = PanelView::new(&scene, &page, &layout, MotionPolicy::Reduced, now)?;
+        assert!(!page.enabled(Source::Pc));
+        assert!(!view.controls(now).iter().any(|control| {
+            control.target == HistoryTarget::Action(HistoryAction::Enable(Source::Phone))
+        }));
+        let action = HistoryAction::Enable(Source::Pc);
+        let rect = bounds(&view, now, HistoryTarget::Action(action));
+        let target = view
+            .hit(Vector2::new(rect.x + 8., rect.y + 8.), now)
+            .unwrap();
+        assert_eq!(page.activate(target, now), Some(action));
+    }
+    Ok(())
+}
+
+#[test]
 fn keyboard_reveals_disabled_history_buttons_above_session_notices() -> Result<()> {
     let _thread = CompositionThread::new()?;
     for notices in [0, 6] {

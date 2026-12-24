@@ -541,6 +541,32 @@ fn mixed_sources_sort_by_observation_before_insert_id() {
 }
 
 #[test]
+fn pc_history_distinguishes_recording_from_browsing_old_copies() {
+    let paused = pc_history_hint(false, false);
+    assert_eq!(
+        paused.render(Language::ZhCn),
+        "电脑历史已关闭，可在设置中开启"
+    );
+    assert_eq!(
+        paused.render(Language::En),
+        "PC history is off. Turn it on in Settings."
+    );
+    assert_eq!(
+        pc_history_hint(false, true).render(Language::En),
+        "PC clipboard history is off"
+    );
+    assert_eq!(
+        pc_history_hint(true, true).render(Language::ZhCn),
+        "电脑历史已开启，复制内容后可在这里查看"
+    );
+    assert_eq!(
+        pc_history_hint(true, false).render(Language::En),
+        "History on · encrypted on this PC"
+    );
+    assert_eq!(tr!(Language::En, "使用电脑历史"), "Use PC history");
+}
+
+#[test]
 fn reconnect_action_retries_now_in_both_languages() {
     assert_eq!(retry_label(false), "继续连接");
     let label = TipAction::Reconnect.label();

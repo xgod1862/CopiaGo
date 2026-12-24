@@ -26,7 +26,7 @@ use copiago_core::{
 use copiago_device::{DeviceRunOptions, HostSignal, new_phone_key, phone_dir, phone_keys};
 use copiago_ui::{
     history::{HistoryPage, HistoryTarget, StatusTone},
-    settings_page::{ConnectionState, SettingsState, StartupState},
+    settings_page::{ConnectionState, SettingsOrigin, SettingsState, StartupState},
 };
 use copiago_win::{
     clipboard::Clipboard,
@@ -173,7 +173,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         host.phone.settings.settings().notifications
     ));
     let monitor = watchdog::Watchdog::start();
-    if !minimized || !paired {
+    if !minimized || (!paired && !host.phone.settings.start_in_pc_history()) {
         let _handler = monitor.begin("startup");
         host.show(Screen::History, Instant::now(), "startup");
     }
@@ -375,13 +375,23 @@ impl Host<'_> {
 
     fn show(&mut self, screen: Screen, now: Instant, source: &'static str) {
         diagnostic::context::mark(diagnostic::context::Step::Show);
-        let screen = if screen == Screen::History
-            && !self.any_online()
-            && self.phone.settings.connection().show_guide()
-        {
-            Screen::Guide
-        } else {
-            screen
+        let screen = match screen {
+            Screen::History if self.phone.settings.start_in_pc_history() => {
+                if !self.history_page.local_only() {
+                    self.history_page.open_pc_history();
+                }
+                Screen::History
+            }
+            Screen::History
+                if !self.any_online() && self.phone.settings.connection().show_guide() =>
+            {
+                Screen::Guide
+            }
+            Screen::Settings => {
+                self.phone.settings.settings_origin = SettingsOrigin::Tray;
+                Screen::Settings
+            }
+            _ => screen,
         };
         self.cancel_popup_confirmations();
         self.history_page.reset_for_show();
@@ -432,6 +442,13 @@ impl Host<'_> {
     }
 
     fn navigate(&mut self, screen: Screen, now: Instant) {
+        if screen == Screen::Settings {
+            self.phone.settings.settings_origin = match self.popup.screen() {
+                Screen::Guide => SettingsOrigin::Guide,
+                Screen::History => SettingsOrigin::History,
+                Screen::Settings => return,
+            };
+        }
         self.cancel_popup_confirmations();
         self.publish();
         let result = self.popup.navigate(

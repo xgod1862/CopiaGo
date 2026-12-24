@@ -18,6 +18,7 @@ pub(super) struct PasteFile {
     pub(super) path: PathBuf,
     guard: Option<File>,
     _directory: File,
+    remove_on_drop: bool,
 }
 
 impl PasteFile {
@@ -29,7 +30,8 @@ impl PasteFile {
     }
 
     fn create(root: &Path, png: &[u8]) -> Result<Self> {
-        let directory = clean_directory(root, true)?;
+        let directory = open_directory(root, true)?;
+        cleanup_if_unused(root);
         let path = root.join(format!("CopiaGo-{:032x}.png", GUID::new()?.to_u128()));
         let writer = File::options()
             .write(true)
@@ -40,6 +42,7 @@ impl PasteFile {
             path,
             guard: Some(writer),
             _directory: directory,
+            remove_on_drop: true,
         };
         file.guard.as_mut().unwrap().write_all(png)?;
         // Keep the name pinned while switching from the writer to a read-only
@@ -60,6 +63,10 @@ impl PasteFile {
         drop(pin);
         Ok(file)
     }
+
+    pub(super) fn defer_cleanup(mut self) {
+        self.remove_on_drop = false;
+    }
 }
 
 fn paste_root() -> io::Result<PathBuf> {
@@ -72,12 +79,14 @@ fn paste_root() -> io::Result<PathBuf> {
 /// Startup and uninstall also retry deletion after crashes or sharing violations.
 /// Never create a directory just to clean it, or follow a redirected paste root.
 pub fn cleanup_paste_files() {
-    if let Ok(root) = paste_root() {
-        let _ = clean_directory(&root, false);
+    if let Ok(root) = paste_root()
+        && let Ok(_directory) = open_directory(&root, false)
+    {
+        cleanup_if_unused(&root);
     }
 }
 
-fn clean_directory(root: &Path, create: bool) -> Result<File> {
+fn open_directory(root: &Path, create: bool) -> Result<File> {
     let Some(std::path::Component::Prefix(prefix)) = root.components().next() else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     };
@@ -107,6 +116,21 @@ fn clean_directory(root: &Path, create: bool) -> Result<File> {
     {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     }
+    Ok(directory)
+}
+
+fn cleanup_if_unused(root: &Path) {
+    // A previous instance may have exited with the clipboard still busy.
+    // Check format availability without asking another owner to render data.
+    // SAFETY: Format queries take no pointers and need no clipboard lock.
+    let available = |format| unsafe { super::IsClipboardFormatAvailable(format) != 0 };
+    if available(super::CF_HDROP.into()) && super::Formats::owner_format().map_or(true, available) {
+        return;
+    }
+    remove_stale_files(root);
+}
+
+fn remove_stale_files(root: &Path) {
     // Active files deny deletion, even across independent app instances.
     // Retry abandoned copies after a crash or a reader holding the file open.
     if let Ok(entries) = fs::read_dir(root) {
@@ -118,7 +142,6 @@ fn clean_directory(root: &Path, create: bool) -> Result<File> {
             }
         }
     }
-    Ok(directory)
 }
 
 fn managed_name(name: &str) -> bool {
@@ -130,7 +153,9 @@ fn managed_name(name: &str) -> bool {
 impl Drop for PasteFile {
     fn drop(&mut self) {
         self.guard = None;
-        let _ = fs::remove_file(&self.path);
+        if self.remove_on_drop {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -141,7 +166,7 @@ mod tests {
     #[test]
     fn active_pastes_survive_cleanup_but_abandoned_copies_do_not() {
         let root = std::env::temp_dir().join(format!("CopiaGo-test-{:?}", GUID::new().unwrap()));
-        assert!(clean_directory(&root, false).is_err());
+        assert!(open_directory(&root, false).is_err());
         assert!(!root.exists());
         let first = PasteFile::create(&root, b"one").unwrap();
         let ordinary = root.join("CopiaGo-photo.png");
@@ -153,17 +178,22 @@ mod tests {
             .share_mode(FILE_SHARE_READ)
             .open(&abandoned)
             .unwrap();
-        clean_directory(&root, false).unwrap();
+        remove_stale_files(&root);
         assert!(abandoned.exists());
         drop(locked);
-        clean_directory(&root, false).unwrap();
+        remove_stale_files(&root);
         assert!(!abandoned.exists());
         assert_eq!(fs::read(&ordinary).unwrap(), b"user");
         assert_eq!(fs::read(&first.path).unwrap(), b"one");
         assert!(fs::write(&first.path, b"replace").is_err());
         let other = PasteFile::create(&root, b"two").unwrap();
         assert_ne!(first.path, other.path);
-        drop((first, other));
+        let path = other.path.clone();
+        other.defer_cleanup();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        remove_stale_files(&root);
+        assert!(!path.exists());
+        drop(first);
         fs::remove_file(ordinary).unwrap();
         fs::remove_dir(root).unwrap();
     }

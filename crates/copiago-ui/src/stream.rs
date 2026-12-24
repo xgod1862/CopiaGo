@@ -309,6 +309,17 @@ impl Banner {
     }
 }
 
+/// The PC tab can still contain past copies when recording is off. In that
+/// case the empty-state opt-in is absent, so point to the Settings switch.
+pub fn pc_history_hint(recording: bool, empty: bool) -> Message {
+    match (recording, empty) {
+        (false, true) => message!("电脑剪贴板历史未开启"),
+        (false, false) => message!("电脑历史已关闭，可在设置中开启"),
+        (true, true) => message!("电脑历史已开启，复制内容后可在这里查看"),
+        (true, false) => message!("已开启 · 加密保存在本机"),
+    }
+}
+
 /// The composer's one-line hint, chosen by what blocks sending.
 pub fn composer_hint(connected: bool, sending: bool) -> Message {
     if !connected {

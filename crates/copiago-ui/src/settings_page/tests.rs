@@ -352,6 +352,10 @@ fn appearance_choices_and_guide_render_in_both_palettes() -> windows::core::Resu
     let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
     let now = Instant::now();
     let mut state = SettingsState::load(fixture.path(), "test");
+    state.set_connection(ConnectionState {
+        driver: DriverState::Missing,
+        ..Default::default()
+    });
     state.activate(SettingsAction::ShowFileShortcut, now);
     for (language, theme, caption) in [
         (LanguagePreference::En, ThemePreference::Dark, "Dark"),
@@ -393,9 +397,32 @@ fn appearance_choices_and_guide_render_in_both_palettes() -> windows::core::Resu
                 Some(c.action)
             );
         }
+        view.restore_scroll(0., now)?;
         let guide =
             SettingsView::new(&scene, &animator, &state, SettingsScreen::PairingGuide, now)?;
-        assert!(guide.controls(now).any(|c| c.enabled && c.bounds.is_some()));
+        for (page, action) in [
+            (&guide, SettingsAction::RequestPair),
+            (&guide, SettingsAction::OpenPcHistory),
+            (&guide, SettingsAction::InstallDriver),
+            (&view, SettingsAction::OpenPairingGuide),
+            (&view, SettingsAction::Toggle(SettingSwitch::PcHistory)),
+        ] {
+            let mut controls = page.controls(now).filter(|c| c.action == action);
+            let control = controls.next().unwrap();
+            assert!(control.enabled && controls.next().is_none());
+            if action == SettingsAction::OpenPcHistory {
+                assert_eq!(
+                    control.label,
+                    if language == LanguagePreference::En {
+                        "Use PC history"
+                    } else {
+                        "使用电脑历史"
+                    }
+                );
+            }
+            let rect = control.bounds.unwrap();
+            assert_eq!(page.hit_test(rect.origin(), now), Some(action));
+        }
     }
     Ok(())
 }

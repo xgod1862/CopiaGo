@@ -564,6 +564,40 @@ fn mixed_history() -> HistoryPage {
 }
 
 #[test]
+fn pc_onboarding_clears_stale_filters_and_releases_the_pc_tab_after_pairing() {
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::En);
+    page.set_entries(history(&[1], false), history(&[2], false));
+    page.set_phones(vec![]); // Only a forgotten phone's history remains.
+    page.activate(HistoryTarget::Device(0), now);
+    page.activate(HistoryTarget::Content(ContentFilter::Image), now);
+    assert!(page.visible_rows().is_empty());
+    page.open_pc_history();
+    page.set_phones(vec![]);
+    assert!(page.local_only() && !page.enabled(Source::Pc));
+    assert_eq!(page.filter(), Filter::Pc);
+    assert_eq!(page.device_filter(), None);
+    assert_eq!(page.content_filter(), None);
+    let row = HistoryRowId {
+        source: Source::Pc,
+        id: 2,
+    };
+    assert_eq!(page.visible_rows(), [row]);
+    let copy = HistoryAction::Copy(row);
+    assert_eq!(page.activate(HistoryTarget::Action(copy), now), Some(copy));
+
+    page.set_phones(vec![crate::settings_page::PhoneView {
+        key: 7,
+        title: "iPhone".into(),
+        detail: "USB".into(),
+        online: true,
+        file_busy: false,
+    }]);
+    assert!(!page.local_only());
+    assert_eq!(page.filter(), Filter::All);
+}
+
+#[test]
 fn content_and_source_filters_intersect_and_toggle_independently() {
     let now = Instant::now();
     let mut page = mixed_history();

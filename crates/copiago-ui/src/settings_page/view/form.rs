@@ -35,6 +35,24 @@ enum ChoiceRow {
 
 const FILE_SECTION: (&str, &[Row]) = ("文件怎么存到 iPhone", &[Row::FileModes]);
 
+// Before pairing, keep the PC switch and a way back to setup together.
+const LOCAL_SECTION: (&str, &[Row]) = (
+    "这台电脑",
+    &[
+        Row::Switch(
+            SettingSwitch::PcHistory,
+            "保留电脑剪贴板历史",
+            "仅在本机加密保存。关闭后仍可查看已有记录。",
+        ),
+        Row::Command(
+            SettingsAction::OpenPairingGuide,
+            "连接 iPhone",
+            "用数据线连接并解锁 iPhone",
+            "查看连接步骤",
+        ),
+    ],
+);
+
 const FORM: [(&str, &[Row]); 7] = [
     (
         "自动同步",
@@ -323,8 +341,19 @@ impl Builder<'_> {
                 y,
                 |draw| draw.device_card(device, 0.),
             )? + 14.;
+        } else {
+            y = self.form_section(LOCAL_SECTION, y, confirming)? + 14.;
         }
-        for group in FORM {
+        for mut group in FORM {
+            if state.unpaired() {
+                // The local section owns the only PC toggle; do not ask to
+                // enable both sources while the phone hasn't been paired.
+                match group.1 {
+                    [Row::Switch(SettingSwitch::AllHistory, ..)] => continue,
+                    [rest @ .., Row::Switch(SettingSwitch::PcHistory, ..)] => group.1 = rest,
+                    _ => {}
+                }
+            }
             // Expanded phones own their file controls. Keep the original section
             // for a single phone when its device card is collapsed.
             if matches!(group.1, [Row::FileModes])

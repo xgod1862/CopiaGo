@@ -411,6 +411,11 @@ impl Chrome {
         }
         if !sending && (page.sources_open || page.device_filter().is_some()) {
             hint = tr!(language, "筛选只影响历史显示").into_owned();
+        } else if !sending && page.local_only() && page.filter() == Filter::Pc {
+            hint =
+                crate::stream::pc_history_hint(page.enabled(Source::Pc), page.is_empty(Source::Pc))
+                    .render(language)
+                    .into_owned();
         }
         self.hint
             .set(scene, animator, &hint, scene.theme().muted, !sending)?;

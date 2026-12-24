@@ -535,6 +535,34 @@ mod tests {
     }
 
     #[test]
+    fn unpaired_pc_history_records_only_new_unmarked_copies_during_opt_in() {
+        let mut prefs = Settings::default();
+        let mut sync = ClipboardSync::new(prefs.clone(), 10);
+        assert!(!sync.should_read_windows(11, prefs.pc_history));
+        prefs.pc_history = true;
+        sync.update_settings(prefs.clone(), 12);
+        // Even a pending notification must not import the pre-opt-in clipboard.
+        assert!(!sync.should_read_windows(12, prefs.pc_history));
+        assert!(sync.should_read_windows(13, prefs.pc_history));
+        let note = |marked| copy(ClipboardRead::Text("local".into()), marked);
+        let action = sync
+            .classify_windows(note(false), prefs.pc_history)
+            .unwrap();
+        assert!(action.record && !action.push);
+        assert!(
+            sync.classify_windows(note(true), prefs.pc_history)
+                .is_none()
+        );
+        prefs.pc_history = false;
+        sync.update_settings(prefs.clone(), 14);
+        assert!(!sync.should_read_windows(15, prefs.pc_history));
+        assert!(
+            sync.classify_windows(note(false), prefs.pc_history)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn pc_history_records_types_excluded_from_auto_push_but_skips_marked() {
         let mut sync = ClipboardSync::new(
             Settings {

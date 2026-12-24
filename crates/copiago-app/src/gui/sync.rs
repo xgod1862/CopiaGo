@@ -1970,6 +1970,9 @@ fn history_note(result: io::Result<bool>) -> Message {
 fn clipboard_error(error: ClipboardError, saved_to_history: bool) -> Message {
     Message::new(match error {
         ClipboardError::ImageTooLarge => "图片过大，未同步到电脑",
+        _ if error.is_missing_codec() => {
+            "电脑缺少图片解码组件，未同步。可在 iPhone 上复制截图或导出为 JPEG。HEIC 照片需要 Windows 的 HEIF 图像扩展和 HEVC 视频扩展"
+        }
         ClipboardError::ImageCodec(_) | ClipboardError::InvalidImage => {
             "图片格式无法在电脑上解码，未同步。可在 iPhone 上截图后复制截图，或在「照片」中将图片导出为 JPEG 后再复制"
         }

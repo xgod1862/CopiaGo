@@ -76,47 +76,6 @@ fn jpeg_thumbnail_uses_bounded_memory() {
     print!("{report}");
 }
 
-#[test]
-#[ignore = "measures the offline HEIC decoder in a fresh release process"]
-fn heic_thumbnail_uses_bounded_memory() {
-    if std::env::var_os(THUMBNAIL_CHILD).is_none() {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "image::tests::heic_thumbnail_uses_bounded_memory",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(THUMBNAIL_CHILD, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let request = Request::Thumbnail(96, 96);
-    for bytes in [
-        include_bytes!("fixtures/single-12mp.heic").as_slice(),
-        include_bytes!("fixtures/alpha-grid.heic").as_slice(),
-    ] {
-        assert!(matches!(
-            builtin(bytes, request),
-            Err(ImageError::ImageTooLarge)
-        ));
-    }
-    let (image, _) = builtin(include_bytes!("fixtures/hlg-grid-48mp.heic"), request).unwrap();
-    assert_eq!(image.dimensions(), (96, 72));
-    let png = encode_png(&image).unwrap();
-    let counters = memory_peaks();
-    println!(
-        "png_bytes={} peak_working_set_bytes={} peak_private_commit_bytes={}",
-        png.len(),
-        counters.PeakWorkingSetSize,
-        counters.PeakPagefileUsage
-    );
-    assert!((1..PEAK_LIMIT_BYTES).contains(&counters.PeakWorkingSetSize));
-    assert!((1..PEAK_LIMIT_BYTES).contains(&counters.PeakPagefileUsage));
-}
-
 fn measure_thumbnail() {
     let mut jpeg = Vec::new();
     std::io::stdin()

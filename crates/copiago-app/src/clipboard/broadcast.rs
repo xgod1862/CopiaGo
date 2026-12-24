@@ -152,7 +152,7 @@ fn relay_reuses_the_windows_png_only_for_automatic_pull() {
     let mut sync = connected();
     sync.settings.relay = true;
     sync.settings.pull = true;
-    let bytes = include_bytes!("../../../copiago-win/src/image/fixtures/two-colors.heic");
+    let bytes = include_bytes!("../../../copiago-win/src/image/fixtures/two-colors.jpg");
     assert!(sync.share_image_write());
     // Exercise the same relay extraction without touching the user's paste directory.
     let mut staged = PreparedImage::in_memory(bytes);

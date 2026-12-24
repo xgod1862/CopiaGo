@@ -181,6 +181,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
     let result = host.message_loop(&window, launch.instance.activation_handle(), &monitor);
     // Release desktop resources before stopping the workers.
     drop(host.clipboard);
+    host.images.shutdown();
     drop(host.tray);
     drop(host.events);
     for mut phone in std::iter::once(host.phone).chain(host.peers.into_values()) {

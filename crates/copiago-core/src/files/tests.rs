@@ -89,6 +89,26 @@ fn cleans_up_at_start_after_24h_then_evicts_the_oldest_over_budget() {
 }
 
 #[test]
+fn copying_a_kept_snapshot_renews_retention_before_the_next_download() {
+    let root = TestDir::new();
+    let received = restore_received(root.path(), "photo.png", b"pixels").unwrap();
+    let path = received.path().to_owned();
+    received.keep();
+    let file = local::LocalFile::capture(&path).unwrap();
+    set_modified(
+        path.parent().unwrap(),
+        SystemTime::now() - KEEP_FOR - Duration::from_secs(60),
+    )
+    .unwrap();
+    refresh_received(root.path(), &file).unwrap();
+    let _next = restore_received(root.path(), "next.txt", b"next").unwrap();
+    assert!(path.exists());
+    let outside = root.path().join("other.png");
+    fs::write(&outside, b"other").unwrap();
+    assert!(refresh_received(root.path(), &local::LocalFile::capture(&outside).unwrap()).is_err());
+}
+
+#[test]
 fn reopens_kept_transfers_only_by_a_plain_location() {
     let root = TestDir::new();
     let received = restore_received(root.path(), "报告.pdf", b"content").unwrap();

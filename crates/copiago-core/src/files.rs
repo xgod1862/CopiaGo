@@ -402,6 +402,19 @@ pub fn open_received(data_dir: &Path, location: &str) -> io::Result<ReceivedFile
     })
 }
 
+/// Give a reused history snapshot the same retention as a reopened transfer.
+/// Only refresh our own transfer directory, never the parent of a PC file.
+pub fn refresh_received(data_dir: &Path, file: &local::LocalFile) -> io::Result<()> {
+    file.with_path(|path| {
+        let directory = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let root = path::absolute(data_dir)?.join(RECEIVED);
+        if directory.parent() != Some(plain_directory(&root)?) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        set_modified(plain_directory(directory)?, SystemTime::now())
+    })?
+}
+
 /// Whether a kept transfer is still present, without changing its retention.
 pub fn received_exists(data_dir: &Path, location: &str) -> bool {
     received_file_path(data_dir, location).is_ok()

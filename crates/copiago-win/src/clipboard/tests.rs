@@ -149,6 +149,29 @@ fn tiff_with_orientation(orientation: u32) -> Vec<u8> {
 }
 
 #[test]
+fn stale_copy_is_not_success_and_changed_original_cannot_replace_a_snapshot() {
+    use copiago_core::files::local::LocalFile;
+    assert!(
+        matches!(require_published(false), Err(ClipboardError::Win32(e)) if e.kind() == io::ErrorKind::Interrupted)
+    );
+    let path = std::env::temp_dir().join(format!(
+        "CopiaGo-test-{:?}.png",
+        windows::core::GUID::new().unwrap()
+    ));
+    std::fs::write(&path, PNG).unwrap();
+    let local = LocalFile::capture(&path).unwrap();
+    assert!(PreparedFiles::from_local(local.clone(), Some(PNG)).is_some());
+    assert!(
+        PreparedFiles::new(vec![path.clone(), path.clone()])
+            .image
+            .is_none()
+    );
+    std::fs::write(&path, b"changed").unwrap();
+    assert!(PreparedFiles::from_local(local, Some(PNG)).is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 #[ignore = "replaces the Windows clipboard on the test session"]
 fn native_clipboard_round_trip() {
     let window = TestWindow::new();
@@ -192,12 +215,18 @@ fn native_clipboard_round_trip() {
         )],
     );
     assert_ne!(clipboard.sequence_number(), image_started);
+    assert!(matches!(
+        clipboard.write_text_if_current("history", image_started),
+        Err(ClipboardError::Win32(e)) if e.kind() == io::ErrorKind::Interrupted
+    ));
     // A slow phone image must not clobber a newer user copy.
     let staged = thread::spawn(|| PreparedImage::new(PNG))
         .join()
         .unwrap()
         .unwrap();
+    let discarded = staged.file.as_ref().unwrap().0.path.clone();
     assert!(!clipboard.publish_image(staged, image_started).unwrap());
+    assert!(!discarded.exists());
     assert!(
         matches!(clipboard.read().map(|copy| copy.content), Ok(ClipboardRead::Text(text)) if text == TEXT)
     );
@@ -221,6 +250,16 @@ fn native_clipboard_round_trip() {
             ..
         })
     ));
+    clipboard.clipboard_changed();
+    let paths = OpenClipboardGuard::run(external.0, |open| {
+        assert!(open.available(clipboard.formats.excluded));
+        assert!(open.available(clipboard.formats.drop_effect));
+        open.file_list()
+    })
+    .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].extension().unwrap(), "png");
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), PNG);
     let dib = OpenClipboardGuard::run(external.0, |open| {
         open.with_data(clipboard.formats.png, |data| {
             assert!(image::png_payload(data)? == PNG);
@@ -236,6 +275,8 @@ fn native_clipboard_round_trip() {
     .expect("read written PNG and DIBV5 from native clipboard");
 
     replace(external.0, [(CF_DIBV5.into(), dib)]);
+    clipboard.clipboard_changed();
+    assert!(!paths[0].exists());
     let reader = clipboard.image_reader().expect("DIB-only clipboard");
     let ClipboardRead::Png(png) = thread::spawn(move || reader.read())
         .join()
@@ -246,6 +287,21 @@ fn native_clipboard_round_trip() {
         panic!("DIBV5 clipboard did not return PNG");
     };
     assert_png_pixels(&png, PIXELS);
+
+    // Simulate a failed optional file allocation. Both image formats survive.
+    let mut staged = PreparedImage::new(PNG).unwrap();
+    staged.file = None;
+    assert!(
+        clipboard
+            .publish_image(staged, clipboard.sequence_number())
+            .unwrap()
+    );
+    OpenClipboardGuard::run(external.0, |open| {
+        assert!(open.available(CF_DIBV5.into()) && open.available(clipboard.formats.png));
+        assert!(!open.available(CF_HDROP.into()));
+        Ok(())
+    })
+    .unwrap();
 
     replace(
         external.0,
@@ -381,6 +437,61 @@ fn native_clipboard_round_trip() {
             marked: true
         })
     ));
+
+    let original = std::env::temp_dir().join(format!(
+        "CopiaGo-test-{:?}.PNG",
+        windows::core::GUID::new().unwrap()
+    ));
+    std::fs::write(&original, PNG).unwrap();
+    let files = std::slice::from_ref(&original);
+    let stale = clipboard.sequence_number();
+    let prepared = PreparedFiles::new(files.to_vec());
+    assert!(prepared.image.is_some());
+    assert!(std::fs::write(&original, b"replaced").is_err());
+    clipboard.write_text(TEXT).unwrap();
+    assert!(!clipboard.publish_files(prepared, stale).unwrap());
+    clipboard.write_files(files).unwrap();
+    assert!(clipboard.paste_file.borrow().is_none());
+    OpenClipboardGuard::run(external.0, |open| {
+        assert_eq!(open.file_list()?, files);
+        assert!(open.available(clipboard.formats.excluded));
+        assert!(open.available(clipboard.formats.drop_effect));
+        assert!(open.available(clipboard.formats.png));
+        open.with_data(CF_DIBV5.into(), |data| {
+            assert_dib_pixels(data);
+            Ok(())
+        })
+    })
+    .unwrap();
+    std::fs::write(&original, b"invalid").unwrap();
+    clipboard.write_files(files).unwrap();
+    OpenClipboardGuard::run(external.0, |open| {
+        assert_eq!(open.file_list()?, files);
+        assert!(!open.available(CF_DIBV5.into()));
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_file(original).unwrap();
+
+    clipboard.write_image(PNG).unwrap();
+    let path = clipboard.paste_file.borrow().as_ref().unwrap().path.clone();
+    let formats = clipboard.formats;
+    drop(clipboard);
+    assert!(!path.exists());
+    OpenClipboardGuard::run(external.0, |open| {
+        assert!(!open.available(CF_HDROP.into()));
+        assert!(!open.available(formats.drop_effect));
+        assert!(open.available(formats.excluded));
+        open.with_data(formats.png, |bytes| {
+            assert_eq!(image::png_payload(bytes)?, PNG);
+            Ok(())
+        })?;
+        open.with_data(CF_DIBV5.into(), |data| {
+            assert_dib_pixels(data);
+            Ok(())
+        })
+    })
+    .unwrap();
 
     eprintln!(
         "Native clipboard text, PNG, DIBV5, DIB, files, markers, limits and notifications verified. PNG write: {write_png:?}."

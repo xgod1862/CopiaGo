@@ -48,6 +48,54 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn receive_folder_is_global_and_changes_only_after_confirmation() {
+    let fixture = Fixture::new();
+    let now = Instant::now();
+    let mut a = SettingsState::load(fixture.path(), "");
+    a.bind_profile(fixture.path().join("A"));
+    let mut b = SettingsState::load(fixture.path(), "");
+    b.bind_profile(fixture.path().join("B"));
+    assert!(!a.can_activate(SettingsAction::TemporaryReceipts));
+    assert_eq!(
+        a.activate(SettingsAction::ChooseReceiveFolder, now),
+        Some(SettingsEffect::ChooseReceiveFolder)
+    );
+    assert_eq!(a.settings().receive_folder, None);
+    let path = PathBuf::from(r"D:\中文 目录");
+    assert_eq!(
+        a.complete_receive_folder(path.clone()),
+        Some(SettingsEffect::SettingChanged(
+            SettingsChange::ReceiveFolder(Some(path.clone()))
+        ))
+    );
+    b.reload();
+    assert_eq!(b.settings().receive_folder.as_ref(), Some(&path));
+    assert!(!b.settings().history);
+    assert_eq!(
+        b.activate(SettingsAction::OpenReceiveFolder, now),
+        Some(SettingsEffect::OpenReceiveFolder)
+    );
+    assert_eq!(
+        b.activate(SettingsAction::ChangeReceiveFolder, now),
+        Some(SettingsEffect::ChooseReceiveFolder)
+    );
+    // Cancelling a second picker leaves the original folder unchanged.
+    assert_eq!(
+        Settings::read(fixture.path()).unwrap().receive_folder,
+        Some(path)
+    );
+    assert_eq!(
+        b.activate(SettingsAction::TemporaryReceipts, now),
+        Some(SettingsEffect::SettingChanged(
+            SettingsChange::ReceiveFolder(None)
+        ))
+    );
+    a.reload();
+    assert_eq!(a.settings().receive_folder, None);
+    assert!(!a.can_activate(SettingsAction::OpenReceiveFolder));
+}
+
+#[test]
 fn paired_retry_survives_background_attempts_but_not_setup_or_success() {
     let fixture = Fixture::new();
     let mut state = SettingsState::load(fixture.path(), "test");
@@ -219,6 +267,7 @@ fn writes_each_json_setting_using_the_python_schema() {
             push_types: vec![SyncKind::Text],
             push_marked: false,
             file_ask_mb: 0,
+            receive_folder: None,
             notifications: false,
             update_check: false,
         }

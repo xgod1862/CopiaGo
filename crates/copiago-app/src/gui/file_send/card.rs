@@ -88,7 +88,7 @@ impl CardTrack {
             None => vec![Row {
                 // A bundled ZIP has no single local file corresponding to its status.
                 local_file: match request.paths.as_ref() {
-                    [path] => LocalFile::capture(path),
+                    [path] => request.saved.clone().or_else(|| LocalFile::capture(path)),
                     _ => None,
                 },
                 name: single_name(&request.paths, language),

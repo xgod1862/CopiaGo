@@ -44,6 +44,28 @@ impl LocalFile {
         })
     }
 
+    /// Restore the recorded identity without probing a possibly sleeping drive.
+    /// Only `pin` and `with_path` may expose the path, after checking it again.
+    pub(crate) fn from_history(path: &Path, identity: Identity) -> Option<Self> {
+        local_syntax(path).then(|| Self {
+            path: path.to_owned(),
+            identity,
+        })
+    }
+
+    /// Display name only; does not imply the file is currently available.
+    pub fn file_name(&self) -> &std::ffi::OsStr {
+        self.path.file_name().expect("literal local file path")
+    }
+
+    /// Bind a published copy to the still-exclusive writer, not a fresh path lookup.
+    pub(super) fn published(path: &Path, file: &File) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            identity: file_identity(file)?,
+        })
+    }
+
     pub(crate) fn identity(&self) -> Identity {
         self.identity
     }
@@ -72,15 +94,24 @@ impl LocalFile {
     }
 }
 
-fn local_syntax(path: &Path) -> bool {
+pub(super) fn literal_drive_path(path: &Path) -> bool {
     let Some(s) = path.to_str() else { return false };
     let b = s.as_bytes();
-    b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\"
-        && s[3..].split('\\').all(|part| {
-            !part.is_empty() && !part.ends_with([' ', '.'])
-                && !part.chars().any(is_invalid_filename_char)
-                && !is_reserved_dos_name(part)
-        })
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && &b[1..3] == b":\\"
+        && (b.len() == 3
+            || s[3..].split('\\').all(|part| {
+                !part.is_empty()
+                    && !part.ends_with([' ', '.'])
+                    && !part.chars().any(is_invalid_filename_char)
+                    && !is_reserved_dos_name(part)
+            }))
+}
+
+pub(super) fn local_syntax(path: &Path) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    s.len() > 3 && literal_drive_path(path)
         // Shell shortcuts may resolve to a URL, command or network resource.
         && !s.rsplit_once('.').is_some_and(|(_, ext)| {
             ["lnk", "url", "website", "scf", "appref-ms"]
@@ -88,14 +119,18 @@ fn local_syntax(path: &Path) -> bool {
         })
 }
 
-fn checked_file(path: &Path) -> io::Result<(File, Identity)> {
-    let invalid = io::ErrorKind::InvalidInput;
-    if !local_syntax(path) {
-        return Err(invalid.into());
+pub(super) fn local_drive(path: &Path) -> bool {
+    if !literal_drive_path(path) {
+        return false;
     }
     let drive = [path.as_os_str().as_encoded_bytes()[0] as u16, 58, 92, 0];
     // SAFETY: drive is a NUL-terminated drive root. No mapped network drives.
-    if !matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3) {
+    matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3)
+}
+
+fn checked_file(path: &Path) -> io::Result<(File, Identity)> {
+    let invalid = io::ErrorKind::InvalidInput;
+    if !local_syntax(path) || !local_drive(path) {
         return Err(invalid.into());
     }
     for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -117,6 +152,11 @@ fn checked_file(path: &Path) -> io::Result<(File, Identity)> {
     {
         return Err(invalid.into());
     }
+    let identity = file_identity(&file)?;
+    Ok((file, identity))
+}
+
+fn file_identity(file: &File) -> io::Result<Identity> {
     let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: the file remains open and the output buffer has the required size.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
@@ -125,14 +165,9 @@ fn checked_file(path: &Path) -> io::Result<(File, Identity)> {
     // SAFETY: GetFileInformationByHandle succeeded.
     let info = unsafe { info.assume_init() };
     let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
-    Ok((
-        file,
-        [
-            u64::from(info.dwVolumeSerialNumber),
-            index,
-            meta.creation_time(),
-        ],
-    ))
+    let created = u64::from(info.ftCreationTime.dwHighDateTime) << 32
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    Ok([u64::from(info.dwVolumeSerialNumber), index, created])
 }
 
 #[cfg(test)]

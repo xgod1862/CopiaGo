@@ -24,6 +24,36 @@ fn prepare(
     }
 }
 
+#[test]
+fn saved_receipt_rechecks_identity_when_the_send_worker_opens_it() {
+    let fixture = Fixture::new();
+    let path = fixture.sample("file.txt", b"first");
+    let original = copiago_core::files::local::LocalFile::capture(&path).unwrap();
+    let queued = Request::from_saved(original.clone());
+    let mut request = queued.clone();
+    resolve_saved(&mut request).unwrap();
+    assert_eq!(&*request.paths, std::slice::from_ref(&path));
+    fs::rename(&path, fixture.0.join("moved.txt")).unwrap();
+    fs::write(&path, b"other").unwrap();
+    let mut retry = queued.clone();
+    assert!(resolve_saved(&mut retry).is_err());
+    assert_eq!(&*queued.paths, &[PathBuf::from("file.txt")]);
+    let mut sender = FileSender::new(WindowWaker::default());
+    sender
+        .track
+        .start(1, &queued, None, None, copiago_core::i18n::Language::ZhCn);
+    assert_eq!(
+        sender.refresh_card(false).unwrap().rows[0]
+            .local_file
+            .as_ref(),
+        Some(&original)
+    );
+    assert!(matches!(
+        archive::prepare_payload(&request, 1, || false, |_, _| Ok(())),
+        Err(PrepareError::Changed)
+    ));
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {

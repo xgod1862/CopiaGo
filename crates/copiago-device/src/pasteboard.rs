@@ -131,6 +131,7 @@ trait PasteboardBackend {
     async fn fetch_file(
         &mut self,
         offer: FileOffer,
+        folder: Option<&std::path::Path>,
         progress: &mut dyn FnMut(FileProgress),
     ) -> Result<ReceivedFile, FileTransferError>;
 }
@@ -510,7 +511,7 @@ async fn watch_updates(
                         uploading.set(Some(upload_lane(backend.fork(), file, id, upload_tx.clone())).into());
                     }
                 }
-                Some(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..) | DeviceCommand::FetchOffer(..) | DeviceCommand::AutoFetchOffer(..))) => {
+                Some(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..) | DeviceCommand::FetchOffer { .. })) => {
                     deferred = Some(command);
                 }
                 // The connection manager owns lifecycle commands.
@@ -739,16 +740,20 @@ async fn watch_updates(
                     }
                 }
             }
-            Some(command @ (DeviceCommand::FetchOffer(..) | DeviceCommand::AutoFetchOffer(..)))
-                if downloader.is_some() =>
-            {
-                let (offer, id, _, auto) = command.into_offer();
+            Some(DeviceCommand::FetchOffer {
+                offer,
+                id,
+                folder,
+                auto,
+                ..
+            }) if downloader.is_some() => {
                 let lane = downloader.take().unwrap();
                 fetching.set(
                     Some(fetch_lane(
                         lane,
                         offer,
                         id,
+                        folder,
                         progress_sender.clone(),
                         &sync,
                         auto,
@@ -861,6 +866,7 @@ async fn fetch_lane<B: PasteboardBackend>(
     mut lane: B,
     offer: FileOffer,
     id: u64,
+    folder: Option<std::path::PathBuf>,
     progress: mpsc::UnboundedSender<(u64, FileProgress)>,
     sync: &SyncControl,
     auto: Option<SyncEpoch>,
@@ -868,7 +874,7 @@ async fn fetch_lane<B: PasteboardBackend>(
     let result = sync
         .run(
             auto,
-            lane.fetch_file(offer, &mut |report| {
+            lane.fetch_file(offer, folder.as_deref(), &mut |report| {
                 let _ = progress.send((id, report));
             }),
         )

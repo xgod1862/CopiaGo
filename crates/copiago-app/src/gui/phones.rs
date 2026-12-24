@@ -1,6 +1,7 @@
 //! The desktop owns one clipboard listener. Each phone owns its transport,
 //! command queue, pairing controls, receive offer and file task.
 use super::*;
+use crate::file_task::{Mode, Request};
 use copiago_core::{files, history::StoredClip, i18n::message};
 use copiago_device::DeviceEvent;
 use copiago_ui::{
@@ -346,11 +347,12 @@ impl Host<'_> {
         self.pending_send = Some(PendingSend::Received(row));
     }
 
-    fn received_for_send(&self, row: HistoryRowId) -> io::Result<PathBuf> {
+    fn received_for_send(&self, row: HistoryRowId) -> io::Result<Request<HistoryRowId>> {
         let file = match self.history.get(row.id)? {
             Some(StoredClip::File { name, bytes }) => {
                 files::restore_received(&self.data_dir, &name, &bytes)?
             }
+            Some(StoredClip::Saved(file)) => return Ok(Request::from_saved(file)),
             Some(StoredClip::Received { location }) => {
                 let local = self
                     .history_page
@@ -368,7 +370,7 @@ impl Host<'_> {
         };
         let path = file.path().to_owned();
         file.keep();
-        Ok(path)
+        Ok(Request::new(None, vec![path], Mode::Manual))
     }
 
     pub(super) fn confirm_recipients(&mut self) {
@@ -379,32 +381,35 @@ impl Host<'_> {
         if recipients.is_empty() {
             return;
         }
-        let paths = match send {
+        // The confirmed keys are immutable. Never reassign a lost target.
+        match send {
             PendingSend::Local { paths, row } => {
                 if row.is_some_and(|row| self.history_page.entry(row).is_none()) {
                     return;
                 }
-                paths
+                for key in recipients {
+                    self.with_phone(key, |host| host.send_to_phone(None, paths.clone()));
+                }
             }
             PendingSend::Received(row) => {
                 if self.history_page.entry(row).is_none() {
                     return;
                 }
-                let Ok(path) = self.received_for_send(row) else {
+                let Ok(request) = self.received_for_send(row) else {
                     self.report_send(message!("文件不可用或无法访问"));
                     return;
                 };
-                vec![path]
+                // All targets must send the same version of the receipt.
+                for key in recipients {
+                    self.with_phone(key, |host| host.send_request(request.clone()));
+                }
             }
-        };
-        // The confirmed keys are immutable. Never reassign a lost target.
-        for key in recipients {
-            self.with_phone(key, |host| host.send_to_phone(None, paths.clone()));
         }
     }
 
     pub(super) fn poll_files(&mut self, now: Instant) {
         self.poll_picker(now);
+        self.poll_receive_folder(now);
         let keys: Vec<_> = self
             .phones()
             .filter(|p| p.sender.preparing())

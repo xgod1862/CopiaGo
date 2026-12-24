@@ -276,9 +276,10 @@ impl PasteboardBackend for RsdPasteboard<'_> {
     async fn fetch_file(
         &mut self,
         offer: FileOffer,
+        folder: Option<&Path>,
         progress: &mut dyn FnMut(FileProgress),
     ) -> Result<ReceivedFile, FileTransferError> {
-        file_receive::receive(self.data_dir, offer, async |offer, writer| {
+        file_receive::receive(self.data_dir, folder, offer, async |offer, writer| {
             file_transfer::receive_file(
                 &mut self.adapter,
                 self.port,

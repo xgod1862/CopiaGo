@@ -225,6 +225,65 @@ fn files_over_the_item_limit_are_recorded_by_location_until_cleaned_up() {
 }
 
 #[test]
+fn saved_receipts_remain_bound_to_the_published_file_at_any_size() -> io::Result<()> {
+    let dir = TestDir::new();
+    let history = history(&dir);
+    let folder = dir.path().join("文档 副本");
+    fs::create_dir(&folder)?;
+    let name = "test.bin";
+    fs::write(folder.join(name), b"preexisting")?;
+    for (index, size) in [(1, 7), (2, MAX_ITEM_BYTES as u64 + 1)] {
+        let mut incoming =
+            files::save::Incoming::new(&history.data_dir, Some(&folder), name.into())?;
+        incoming.writer().set_len(size)?;
+        let saved = incoming.sync(size)?.publish()?;
+        let leaf = format!("test ({index}).bin");
+        let path = folder.join(&leaf);
+        assert_eq!(saved.path(), path);
+        let original = saved.saved_file().unwrap().clone();
+        assert!(history.for_phone(index).add_received(name.into(), &saved)?);
+        drop(saved);
+        Settings::update(&history.data_dir, SettingsChange::ReceiveFolder(None))?;
+        let entries = history.entries(Source::Phone)?;
+        let row = entries.iter().find(|e| e.device_key == index).unwrap();
+        assert_eq!(row.size, size);
+        assert_eq!(row.files[0].name, leaf);
+        assert_eq!(row.files[0].local.as_ref(), Some(&original));
+        assert_eq!(row.preview, format!("{leaf}\n{size}").as_bytes());
+        assert!(history.get(row.id)? == Some(StoredClip::Saved(original.clone())));
+        let moved = path.with_extension("moved");
+        fs::rename(&path, &moved)?;
+        // A removable drive can return; an unavailable path isn't pruned.
+        let unavailable = || -> io::Result<()> {
+            let entries = history.entries(Source::Phone)?;
+            let item = entries.iter().find(|e| e.id == row.id).unwrap();
+            // Reading history restores only the recorded identity. Neither a
+            // missing drive nor a replacement can change what the worker pins.
+            let listed = item.files[0].local.as_ref().unwrap();
+            assert_eq!(listed, &original);
+            assert!(listed.with_path(|_| panic!("wrong file")).is_err());
+            let Some(StoredClip::Saved(copy)) = history.get(row.id)? else {
+                panic!("missing saved identity");
+            };
+            assert_eq!(copy, original);
+            assert!(copy.pin().is_err());
+            Ok(())
+        };
+        unavailable()?;
+        fs::write(&path, b"replacement")?;
+        unavailable()?;
+        history.clear_phone(index)?;
+        assert_eq!(fs::metadata(&moved)?.len(), size);
+        assert_eq!(fs::read(&path)?, b"replacement");
+    }
+    history.clear(None)?;
+    files::cleanup(&history.data_dir)?;
+    assert_eq!(fs::read(folder.join(name))?, b"preexisting");
+    assert_eq!(folder.read_dir()?.count(), 5);
+    Ok(())
+}
+
+#[test]
 fn received_file_opens_only_the_original_and_retains_the_copy_payload() {
     let dir = TestDir::new();
     let history = history(&dir);

@@ -233,6 +233,7 @@ impl PasteboardBackend for FakeBackend {
     async fn fetch_file(
         &mut self,
         offer: FileOffer,
+        _folder: Option<&std::path::Path>,
         _progress: &mut dyn FnMut(FileProgress),
     ) -> Result<ReceivedFile, FileTransferError> {
         let Some(Request::Fetch {
@@ -859,10 +860,18 @@ async fn paused_worker_only_downloads_confirmed_files() {
         FileTransferError::Truncated,
     );
     let (tx, _) = mpsc::unbounded_channel();
-    let (backend, _, result) =
-        fetch_lane(backend, offer.clone(), 1, tx.clone(), &sync, Some(before)).await;
+    let (backend, _, result) = fetch_lane(
+        backend,
+        offer.clone(),
+        1,
+        None,
+        tx.clone(),
+        &sync,
+        Some(before),
+    )
+    .await;
     assert!(matches!(result, Err(FileTransferError::OfferExpired)));
-    let (backend, _, result) = fetch_lane(backend, offer, 2, tx, &sync, None).await;
+    let (backend, _, result) = fetch_lane(backend, offer, 2, None, tx, &sync, None).await;
     assert!(matches!(result, Err(FileTransferError::Truncated)));
     backend.verify();
 }
@@ -1144,7 +1153,16 @@ async fn a_download_does_not_hold_up_polls_or_pushes() {
         timed_commands(
             started,
             vec![
-                (0, DeviceCommand::FetchOffer(offer, 3, 0)),
+                (
+                    0,
+                    DeviceCommand::FetchOffer {
+                        offer,
+                        id: 3,
+                        target: 0,
+                        folder: None,
+                        auto: None,
+                    },
+                ),
                 (
                     1_000,
                     DeviceCommand::Push(Clip::Text(PUSH_TEXT.to_owned()), None),

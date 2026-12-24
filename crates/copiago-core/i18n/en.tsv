@@ -513,6 +513,21 @@ ZIP 已保存，请在 iPhone 上轻点解压	ZIP saved. Tap it on your iPhone t
 发送失败，请解锁 iPhone 并检查「CopiaGo保存回执」	Send failed. Unlock your iPhone and check CopiaGo保存回执.
 发送文件	Send files
 选择要发送到 iPhone 的文件	Select files to send to iPhone
+接收文件夹	Receive folder
+所有手机共用，只影响之后接收的文件	Applies to future files from all iPhones
+临时保存	Temporary
+保存到指定文件夹	Save to a folder
+选择接收文件夹	Choose a receive folder
+更改文件夹	Change folder
+打开文件夹	Open folder
+无法保存接收文件夹设置，仍使用原设置	Could not save the folder preference. The previous setting is still in effect.
+此位置不可用，请选择可写的本机文件夹，避开应用数据目录和链接	Choose a writable local folder outside app data. Links are not supported.
+无法打开接收文件夹，请检查磁盘连接或更改文件夹	Could not open the receive folder. Check the drive or choose another folder.
+已保存「{name}」· 可直接粘贴{note}	Saved {name} · Ready to paste{note}
+已保存到接收时的文件夹：{path}{note}	Saved to the original receive folder: {path}{note}
+已保存「{name}」，未写入剪贴板。可在设置 → 接收文件夹中查看{note}	Saved {name}, but not copied to the clipboard. See Settings → Receive folder{note}
+「{name}」未保存。出于安全考虑，不支持保存此文件名或类型	{name} was not saved. For security reasons, this file name or type is not supported.
+「{name}」未保存。请检查磁盘连接、空间和权限，或在设置 → 接收文件夹中重新选择，再从手机复制	{name} was not saved. Check the drive, free space and permissions, or choose another folder in Settings → Receive folder, then copy again on iPhone.
 请先完成文件选择	Finish selecting files first.
 无法打开文件选择窗口，请重试	Could not open the file picker. Try again.
 无法选择文件，请重试	Could not select files. Try again.
@@ -583,6 +598,7 @@ iPhone 已断开，正在自动重连	iPhone disconnected. Reconnecting.
 发到 iPhone	Send to iPhone
 在文件资源管理器中显示	Show in File Explorer
 找不到原文件或无法访问，请检查文件位置和权限	The original file is missing or inaccessible. Check its location and permissions.
+正在处理上一个文件操作，请稍后重试	File operation in progress. Try again soon.
 无法在文件资源管理器中显示文件，请重试	Could not show the file in File Explorer. Try again.
 仅显示首个可用文件夹中的本机文件，其他文件已跳过	Showing local files in the first available folder. Other files were skipped.
 只在电脑上	Only on this PC

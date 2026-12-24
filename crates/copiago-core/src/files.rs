@@ -25,6 +25,9 @@ use crate::{
 };
 
 pub mod local;
+pub mod save;
+mod unique;
+use unique::take_bounded_utf16;
 
 const MIB: u64 = 1024 * 1024;
 /// The pasteboard reply carries a file as XPC data inside dictionaries and arrays, all
@@ -152,24 +155,6 @@ fn is_valid_received_name(name: &str) -> bool {
         return false;
     };
     !stem.is_empty() && !extension.is_empty() && !is_reserved_dos_name(stem)
-}
-
-fn take_bounded_utf16(
-    chars: impl Iterator<Item = char>,
-    max_chars: usize,
-    max_utf16: usize,
-) -> String {
-    let mut out = String::new();
-    let mut utf16_count = 0;
-    for character in chars.take(max_chars) {
-        let units = character.len_utf16();
-        if utf16_count + units > max_utf16 {
-            break;
-        }
-        out.push(character);
-        utf16_count += units;
-    }
-    out
 }
 
 /// Preserves the original suffix, substituting the file type's extension when missing.
@@ -349,16 +334,23 @@ impl SyncedFile {
         self.directory.path = self.final_directory;
         Ok(ReceivedFile {
             path: self.directory.path.join(self.name),
-            directory: self.directory,
+            storage: Storage::Temporary(self.directory),
             bytes: self.bytes,
         })
     }
 }
 
-/// A completed transfer. Retain it after handing the path to the clipboard or another consumer.
+// Only temporary transfers can own a recursive cleanup guard. A saved file
+// survives lost events, a busy clipboard and every history/retention decision.
+enum Storage {
+    Temporary(TransferDirectory),
+    Saved(Option<local::LocalFile>),
+}
+
+/// A completed transfer. Call `keep` to retain a temporary copy for pasting.
 pub struct ReceivedFile {
     path: PathBuf,
-    directory: TransferDirectory,
+    storage: Storage,
     bytes: u64,
 }
 
@@ -372,12 +364,30 @@ impl ReceivedFile {
     }
 
     pub fn keep(mut self) {
-        self.directory.keep = true;
+        if let Storage::Temporary(directory) = &mut self.storage {
+            directory.keep = true;
+        }
+    }
+
+    pub fn is_saved(&self) -> bool {
+        matches!(self.storage, Storage::Saved(_))
+    }
+
+    /// A durable file whose identity was captured before releasing the writer.
+    /// Never reacquire an unavailable identity by trusting the name alone.
+    pub fn saved_file(&self) -> Option<&local::LocalFile> {
+        match &self.storage {
+            Storage::Saved(file) => file.as_ref(),
+            Storage::Temporary(_) => None,
+        }
     }
 
     /// The path relative to the received directory, for reopening with [`open_received`].
     pub fn location(&self) -> Option<String> {
-        let title = self.directory.path.file_name()?.to_str()?;
+        let Storage::Temporary(directory) = &self.storage else {
+            return None;
+        };
+        let title = directory.path.file_name()?.to_str()?;
         let name = self.path.file_name()?.to_str()?;
         Some(format!("{title}/{name}"))
     }
@@ -394,10 +404,10 @@ pub fn open_received(data_dir: &Path, location: &str) -> io::Result<ReceivedFile
     set_modified(&directory, SystemTime::now())?;
     Ok(ReceivedFile {
         path,
-        directory: TransferDirectory {
+        storage: Storage::Temporary(TransferDirectory {
             path: directory,
             keep: true,
-        },
+        }),
         bytes: metadata.len(),
     })
 }

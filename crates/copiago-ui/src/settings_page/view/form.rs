@@ -31,6 +31,7 @@ enum ChoiceRow {
     Theme,
     Content(SyncDirection),
     FileSize,
+    ReceiveFolder,
 }
 
 const FILE_SECTION: (&str, &[Row]) = ("文件怎么存到 iPhone", &[Row::FileModes]);
@@ -90,6 +91,11 @@ const FORM: [(&str, &[Row]); 7] = [
                 ChoiceRow::FileSize,
                 "大文件先问我",
                 "超过这个大小，先问要不要同步",
+            ),
+            Row::Choices(
+                ChoiceRow::ReceiveFolder,
+                "接收文件夹",
+                "所有手机共用，只影响之后接收的文件",
             ),
             Row::Switch(
                 SettingSwitch::History,
@@ -430,7 +436,13 @@ impl Builder<'_> {
                         draw.switch_row(setting, title, note, 0., 0.)
                     }
                     Row::Choices(kind, title, note) => {
-                        draw.choice_row(kind, section, title, note, 0.)
+                        let height = draw.choice_row(kind, section, title, note, 0.)?;
+                        if matches!(kind, ChoiceRow::ReceiveFolder)
+                            && let Some(path) = &draw.state.settings().receive_folder
+                        {
+                            return draw.folder_controls(&path.to_string_lossy(), height);
+                        }
+                        Ok(height)
                     }
                     Row::Command(action, title, note, caption) => {
                         draw.command_row(action, title, note, caption, 0.)
@@ -452,6 +464,9 @@ impl Builder<'_> {
                 format!("{}:{}", settings.history, settings.pc_history)
             }
             Row::Switch(setting, ..) => format!("{:?}", self.state.switch(setting)),
+            Row::Choices(ChoiceRow::ReceiveFolder, ..) => {
+                format!("{:?}", self.state.settings().receive_folder)
+            }
             Row::Choices(kind, ..) => kind
                 .options(self.state)
                 .iter()
@@ -735,6 +750,46 @@ impl Builder<'_> {
         }
         self.body.controls[first_control..].reverse();
         Ok(height)
+    }
+
+    fn folder_controls(&mut self, path: &str, mut y: f32) -> Result<f32> {
+        let text = self.scene.wrapped_text(
+            path,
+            TextStyle {
+                font: Font::Regular,
+                size: NOTE_SIZE,
+                max_width: INNER - 32.,
+                color: self.scene.theme().ink,
+            },
+            3,
+        )?;
+        text.visual.SetOffset(xy(TEXT_X, y))?;
+        self.target(true).Children()?.InsertAtTop(&text.visual)?;
+        y += text.size.Y.ceil() + 8.;
+        let mut x = TEXT_X;
+        for (action, source) in [
+            (SettingsAction::ChangeReceiveFolder, "更改文件夹"),
+            (SettingsAction::OpenReceiveFolder, "打开文件夹"),
+        ] {
+            let caption = tr!(self.language, source);
+            let width = self.measure.width(&caption, Font::Regular, 12.5)?.ceil() + 32.;
+            let button = Button::text(
+                self.scene,
+                Rect::new(x, y, width, 30.),
+                ButtonStyle::Neutral,
+                &caption,
+                self.scene.theme(),
+            )?;
+            self.add_button(
+                button,
+                format!("{caption} · {path}"),
+                action,
+                true,
+                ControlRole::Button,
+            )?;
+            x += width + 8.;
+        }
+        Ok(y + 42.)
     }
 
     /// Two exclusive options. The chosen one shows its own settings below it.
@@ -1107,6 +1162,18 @@ impl ChoiceRow {
                     )
                 })
                 .collect(),
+            Self::ReceiveFolder => vec![
+                (
+                    SettingsAction::TemporaryReceipts,
+                    "临时保存".into(),
+                    settings.receive_folder.is_none(),
+                ),
+                (
+                    SettingsAction::ChooseReceiveFolder,
+                    "保存到指定文件夹".into(),
+                    settings.receive_folder.is_some(),
+                ),
+            ],
             Self::FileSize => FILE_ASK_MB_CHOICES
                 .into_iter()
                 .map(|value| {

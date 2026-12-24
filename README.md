@@ -6,7 +6,9 @@ Copy on your iPhone and paste directly into Windows apps. Pair once over USB, th
 
 **[Download the Windows x64 installer or portable ZIP](https://github.com/xgod1862/CopiaGo/releases/latest)**
 
-**CopiaGo 1.4.3 connects multiple iPhones to one Windows PC.** Copy text or an image on any connected iPhone to paste it on Windows. Turn on **Auto-sync to iPhone** to send permitted text and images from Windows to all connected iPhones. Sync between phones is optional.
+**CopiaGo 1.5.0 lets you pause automatic sync, choose where to save incoming files and zoom in on image previews.** Copy a photo once on your iPhone, then paste it into Paint or as a file in File Explorer. You can also enable PC clipboard history without pairing an iPhone.
+
+One Windows PC can connect to multiple iPhones. Copy text or an image on any connected iPhone to paste it on Windows. Turn on **Auto-sync to iPhone** to send permitted text and images from Windows to all connected iPhones. Sync between phones is optional.
 
 When several iPhones are online, select **Send files** and choose one or more recipients. Filter clipboard history by device and content type together.
 
@@ -98,7 +100,7 @@ In **Settings → My devices**, expand the iPhone and look for **How files are s
 - History for both directions is off by default. Once on, hover over an entry in the tray panel for actions. History stores only encrypted references and file identities for files saved to your folder. Moved or replaced files cannot be opened from history. In temporary mode, entries for files over 32 MiB point to the `received` folder and disappear once those files are cleaned up.
 - When auto-sync to iPhone is on, it includes copies from password managers by default and sends them to all connected iPhones. Turn off **Include password manager copies** in Settings to stop this. PC clipboard history never records them.
 - Click an image in history to preview it. Scroll to zoom, drag to pan, and double-click to switch between fit and actual pixels. Press Esc to return to the same history position.
-- Paste a single synced or history image into Paint or Explorer. CopiaGo reuses an existing photo file when available. For image data alone, even with history off, it keeps an unencrypted PNG in `%LOCALAPPDATA%\CopiaGo-Paste` until the clipboard changes or CopiaGo exits. Startup, the next image copy and uninstall retry cleanup after a crash or file lock. If file creation fails, image pasting still works.
+- Paste a single synced or history image into Paint or Explorer. CopiaGo reuses an existing photo file when available. For image data alone, even with history off, it keeps an unencrypted PNG in `%LOCALAPPDATA%\CopiaGo-Paste`. CopiaGo normally deletes it when the clipboard changes or the app exits. If the clipboard is busy at exit, CopiaGo keeps the file so you can still paste it. After a crash or failed cleanup, CopiaGo retries at startup, on the next image copy and during uninstall. If file creation fails, image pasting still works.
 - CopiaGo uses the Windows system codecs for HEIC-only photos. If a codec is missing, copy a screenshot on your iPhone or export the photo as JPEG.
 - Image pasting depends on what the source app puts on the clipboard. If an app provides only text or a file name, save the image to Photos first and copy it there. Copying videos from the Photos app is not supported yet.
 - When your iPhone leaves the network, CopiaGo reconnects as soon as it is back, without opening the panel.

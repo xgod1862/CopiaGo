@@ -35,6 +35,11 @@ fn main() -> ExitCode {
         (Some("--headless"), None) => run(true, false),
         (Some("--minimized"), None) => run(false, true),
         #[cfg(windows)]
+        (Some("--cleanup-paste-files"), None) => {
+            copiago_win::clipboard::cleanup_paste_files();
+            ExitCode::SUCCESS
+        }
+        #[cfg(windows)]
         (Some(service::REPAIR_FLAG), None) => {
             // The elevated copy started by the "Repair connection service" button. It
             // must not take the single-instance lock held by the running app.

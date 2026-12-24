@@ -1,9 +1,14 @@
 //! Read and write the current Windows clipboard without exposing its contents to logs.
 
+mod file_image;
 mod memory;
+pub use file_image::PreparedFiles;
+pub use paste_file::cleanup_paste_files;
+mod paste_file;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::fmt;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -32,6 +37,7 @@ use crate::image::{self, ImageError};
 pub use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 
 use self::memory::{LockedMemory, OwnedMemory};
+use self::paste_file::PasteFile;
 
 #[derive(Debug)]
 pub enum ClipboardError {
@@ -140,6 +146,7 @@ pub struct ClipboardCopy {
 pub struct Clipboard {
     owner: HWND,
     formats: Formats,
+    paste_file: RefCell<Option<PasteFile>>,
 }
 
 /// Registered format numbers only. No HWND or open clipboard crosses threads.
@@ -151,6 +158,7 @@ pub struct ClipboardReader {
 pub struct PreparedImage {
     dib: OwnedMemory,
     png: OwnedMemory,
+    file: Option<(PasteFile, OwnedMemory)>,
 }
 
 // SAFETY: These are exclusively owned, unlocked process-wide HGLOBALs. All
@@ -158,9 +166,28 @@ pub struct PreparedImage {
 unsafe impl Send for PreparedImage {}
 
 impl PreparedImage {
-    pub fn new(encoded: &[u8]) -> Result<Self> {
+    /// Borrow the already normalized PNG on the preparation thread. In particular
+    /// this avoids decoding a large HEIC a second time for its history thumbnail.
+    pub fn with_png<T>(&mut self, read: impl FnOnce(&[u8]) -> T) -> io::Result<T> {
+        self.png.with_bytes(|bytes| read(bytes))
+    }
+
+    /// Prepare the bitmap and PNG without creating or cleaning Explorer paste files.
+    pub fn in_memory(encoded: &[u8]) -> Result<Self> {
         let (dib, png) = prepare_image_write(encoded)?;
-        Ok(Self { dib, png })
+        Ok(Self {
+            dib,
+            png,
+            file: None,
+        })
+    }
+
+    pub fn new(encoded: &[u8]) -> Result<Self> {
+        let mut image = Self::in_memory(encoded)?;
+        // The encoded PNG already has the same orientation and alpha as the
+        // bitmap. Do all disk work here, before opening the system clipboard.
+        image.file = PasteFile::prepare(&mut image.png).ok();
+        Ok(image)
     }
 }
 
@@ -168,8 +195,23 @@ impl Clipboard {
     pub fn new(owner: HWND) -> Result<Self> {
         check_owner(owner)?;
         let formats = Formats::register()?;
+        cleanup_paste_files();
         add_listener(owner)?;
-        Ok(Self { owner, formats })
+        Ok(Self {
+            owner,
+            formats,
+            paste_file: RefCell::default(),
+        })
+    }
+
+    /// Drop the paste-only PNG on an external copy, even with history and
+    /// outgoing sync disabled. Reading a synthesized format can change the
+    /// sequence while the same clipboard owner still needs the file.
+    pub fn clipboard_changed(&self) {
+        // SAFETY: Only compare the owner HWND, never dereference it.
+        if unsafe { windows_sys::Win32::System::DataExchange::GetClipboardOwner() } != self.owner {
+            self.paste_file.take();
+        }
     }
 
     /// Current clipboard sequence, or zero if the window station denies access.
@@ -351,14 +393,25 @@ impl ClipboardReader {
 
 impl Clipboard {
     pub fn write_text(&self, text: &str) -> Result<()> {
-        let data = encode_text(text)?;
-        self.write([(CF_UNICODETEXT.into(), OwnedMemory::from_bytes(&data)?)])
+        self.write_text_if_current(text, 0)
     }
 
-    /// Publishes an alpha-capable DIBV5 bitmap and a PNG representation.
+    /// Check the sequence under the clipboard lock, after loading and encoding
+    /// the text. Zero preserves the unconditional write used by `write_text`.
+    pub fn write_text_if_current(&self, text: &str, sequence: u32) -> Result<()> {
+        let data = encode_text(text)?;
+        require_published(self.write_if_current(
+            [(CF_UNICODETEXT.into(), OwnedMemory::from_bytes(&data)?)],
+            sequence,
+            None,
+            None,
+        )?)
+    }
+
+    /// Publish DIBV5 and PNG together, with a temporary file when available.
     pub fn write_image(&self, encoded: &[u8]) -> Result<()> {
-        self.publish_image(PreparedImage::new(encoded)?, 0)
-            .map(|_| ())
+        let sequence = self.sequence_number();
+        require_published(self.publish_image(PreparedImage::new(encoded)?, sequence)?)
     }
 
     /// Returns false without emptying the clipboard if another copy won the race.
@@ -366,52 +419,118 @@ impl Clipboard {
         self.write_if_current(
             [(CF_DIBV5.into(), image.dib), (self.formats.png, image.png)],
             sequence,
+            image.file,
+            None,
         )
     }
 
     pub fn write_files(&self, paths: &[PathBuf]) -> Result<()> {
-        let files = encode_file_list(paths)?;
-        self.write([
-            (CF_HDROP.into(), OwnedMemory::from_bytes(&files)?),
+        let sequence = self.sequence_number();
+        require_published(self.publish_files(PreparedFiles::new(paths.to_vec()), sequence)?)
+    }
+
+    /// Keep the original file available even when bitmap preparation failed.
+    /// The read handle stays pinned through the sequence check and publication.
+    pub fn publish_files(&self, files: PreparedFiles, sequence: u32) -> Result<bool> {
+        let list = encode_file_list(&files.paths)?;
+        let drop_formats = [
+            (CF_HDROP.into(), OwnedMemory::from_bytes(&list)?),
             (
                 self.formats.drop_effect,
                 OwnedMemory::from_bytes(&DROPEFFECT_COPY.to_le_bytes())?,
             ),
-        ])
-    }
-
-    fn write(&self, contents: impl IntoIterator<Item = (u32, OwnedMemory)>) -> Result<()> {
-        self.write_if_current(contents, 0).map(|_| ())
+        ];
+        let (image, _pin) = files.image.unzip();
+        self.write_if_current(drop_formats, sequence, None, image)
     }
 
     fn write_if_current(
         &self,
         contents: impl IntoIterator<Item = (u32, OwnedMemory)>,
         sequence: u32,
+        file: Option<(PasteFile, OwnedMemory)>,
+        optional_image: Option<PreparedImage>,
     ) -> Result<bool> {
         // Stage every allocation before replacing the current clipboard.
-        let privacy = [
-            (self.formats.owner, OwnedMemory::from_bytes(b"1")?),
-            (self.formats.excluded, OwnedMemory::from_bytes(b"1")?),
-            (self.formats.history, OwnedMemory::from_bytes(&[0; 4])?),
-            (self.formats.cloud, OwnedMemory::from_bytes(&[0; 4])?),
-        ];
-
+        let privacy = self.privacy()?;
+        let effect = file
+            .as_ref()
+            .and_then(|_| OwnedMemory::from_bytes(&DROPEFFECT_COPY.to_le_bytes()).ok());
+        let mut previous = None;
         OpenClipboardGuard::run(self.owner, |clipboard| {
-            // Check under the open clipboard lock, including after contention retries.
             if sequence != 0 && sequence != self.sequence_number() {
                 return Ok(false);
             }
             clipboard.empty()?;
-            // No content is published if any privacy marker fails.
-            for (format, data) in privacy.into_iter().chain(contents) {
-                if let Err(error) = clipboard.set(format, data) {
-                    let _ = clipboard.empty();
-                    return Err(error.into());
+            previous = self.paste_file.take();
+            clipboard.set_required(privacy)?;
+            // Prefer pixels to attachments. A file copy still succeeds if a
+            // consumer or the OS cannot accept the extra bitmap formats.
+            if let Some(image) = optional_image {
+                let _ = clipboard.set(CF_DIBV5.into(), image.dib);
+                let _ = clipboard.set(self.formats.png, image.png);
+            }
+            clipboard.set_required(contents)?;
+            if let Some((file, list)) = file
+                && clipboard.set(CF_HDROP.into(), list).is_ok()
+            {
+                self.paste_file.replace(Some(file));
+                if let Some(effect) = effect {
+                    let _ = clipboard.set(self.formats.drop_effect, effect);
                 }
             }
             Ok(true)
         })
+    }
+
+    fn privacy(&self) -> Result<[(u32, OwnedMemory); 4]> {
+        Ok([
+            (self.formats.owner, OwnedMemory::from_bytes(b"1")?),
+            (self.formats.excluded, OwnedMemory::from_bytes(b"1")?),
+            (self.formats.history, OwnedMemory::from_bytes(&[0; 4])?),
+            (self.formats.cloud, OwnedMemory::from_bytes(&[0; 4])?),
+        ])
+    }
+
+    /// CF_HDROP has no single-format removal API. While still owning this
+    /// exact paste, retain the two in-memory formats before unlinking its PNG.
+    fn detach_paste_file(&self, file: PasteFile) {
+        let mut detached = false;
+        let _ = OpenClipboardGuard::run(self.owner, |clipboard| {
+            // SAFETY: This only compares HWNDs while holding the clipboard lock.
+            if unsafe { windows_sys::Win32::System::DataExchange::GetClipboardOwner() }
+                != self.owner
+                || !clipboard.available(self.formats.owner)
+                || !clipboard.available(CF_HDROP.into())
+                || clipboard.file_list()? != std::slice::from_ref(&file.path)
+            {
+                detached = true;
+                return Ok(());
+            }
+            let duplicate = |format| {
+                clipboard.with_data(format, |data| Ok((format, OwnedMemory::from_bytes(data)?)))
+            };
+            let privacy = self.privacy()?;
+            let dib = duplicate(CF_DIBV5.into())?;
+            let png = duplicate(self.formats.png)?;
+            clipboard.empty()?;
+            detached = true;
+            clipboard.set_required(privacy)?;
+            clipboard.set_required([dib, png])
+        });
+        // Opening or emptying the clipboard can fail. Never unlink the file
+        // while Explorer can still obtain its path from this paste.
+        if !detached {
+            file.defer_cleanup();
+        }
+    }
+}
+
+fn require_published(published: bool) -> Result<()> {
+    if published {
+        Ok(())
+    } else {
+        Err(io::Error::from(io::ErrorKind::Interrupted).into())
     }
 }
 
@@ -429,6 +548,9 @@ fn prepare_image_write(encoded: &[u8]) -> Result<(OwnedMemory, OwnedMemory)> {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
+        if let Some(file) = self.paste_file.take() {
+            self.detach_paste_file(file);
+        }
         let _ = retry(|| {
             // SAFETY: The listener is removed on the thread on which it was registered.
             check_bool(unsafe { RemoveClipboardFormatListener(self.owner) })
@@ -449,9 +571,13 @@ struct Formats {
 }
 
 impl Formats {
+    fn owner_format() -> io::Result<u32> {
+        register_format(w!("CopiaGo Clipboard Owner"))
+    }
+
     fn register() -> io::Result<Self> {
         Ok(Self {
-            owner: register_format(w!("CopiaGo Clipboard Owner"))?,
+            owner: Self::owner_format()?,
             excluded: register_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
             viewer_ignore: register_format(w!("Clipboard Viewer Ignore"))?,
             history: register_format(w!("CanIncludeInClipboardHistory"))?,
@@ -715,6 +841,16 @@ impl OpenClipboardGuard {
             // SAFETY: The clipboard was successfully opened with the owning HWND.
             check_bool(unsafe { EmptyClipboard() })
         })
+    }
+
+    fn set_required(&self, formats: impl IntoIterator<Item = (u32, OwnedMemory)>) -> Result<()> {
+        for (format, data) in formats {
+            if let Err(error) = self.set(format, data) {
+                let _ = self.empty();
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 
     fn set(&self, format: u32, data: OwnedMemory) -> io::Result<()> {

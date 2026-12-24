@@ -129,7 +129,12 @@ Type: files; Name: "{userprograms}\ClipX.lnk"
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 
+[UninstallRun]
+Filename: "{app}\{#AppExeName}"; Parameters: "--cleanup-paste-files"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "CleanupPasteFiles"
+
 [Run]
+; Also sweep after a silent upgrade that had to terminate a busy old process.
+Filename: "{app}\{#AppExeName}"; Parameters: "--cleanup-paste-files"; Flags: runhidden waituntilterminated runasoriginaluser
 Filename: "{app}\{#AppExeName}"; Description: "{cm:OpenCopiaGo}"; Flags: postinstall nowait skipifsilent runasoriginaluser
 #endif
 

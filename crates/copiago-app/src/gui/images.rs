@@ -2,20 +2,30 @@
 //! destination is retained. The UI owns all decisions to publish or send.
 use std::{collections::VecDeque, io, sync::mpsc, thread, time::Instant};
 
-use copiago_core::history::Source;
+use copiago_core::{
+    history::Source,
+    settings::{SettingsChange, SyncKind},
+};
 
 use super::Host;
 use crate::window::WindowWaker;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
     Phone(i64),
+    File(i64, u64),
     HeldHistory(i64),
     Relay(i64),
     CopyHistory,
     ReadWindows,
     SendHistory,
     Preview,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PendingCopy {
+    pub sequence: u32,
+    revision: u64,
 }
 
 type Work<T> = Box<dyn FnOnce() -> T + Send>;
@@ -26,6 +36,8 @@ pub(super) struct Queue<T> {
     wake: WindowWaker,
     running: Option<(Option<Operation>, mpsc::Receiver<T>)>,
     waiting: VecDeque<(Operation, Work<T>)>,
+    copy_revision: u64,
+    pull_revision: u64,
     phone_history: u64,
     pc_history: u64,
 }
@@ -36,13 +48,78 @@ impl<T: Send + 'static> Queue<T> {
             wake,
             running: None,
             waiting: VecDeque::new(),
+            copy_revision: 0,
+            pull_revision: 0,
             phone_history: 0,
             pc_history: 0,
         }
     }
 
+    /// Discard any late result before process exit so its temporary files
+    /// run their destructors, including cancelled conversions still in flight.
+    pub(super) fn shutdown(&mut self) {
+        self.waiting.clear();
+        if let Some((_, receiver)) = self.running.take() {
+            drop(receiver.recv());
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.running.is_some() || !self.waiting.is_empty()
+    }
+
+    /// Two pending writes can observe the same Windows clipboard sequence.
+    /// Reserve the next publication as soon as a copy or transfer is accepted.
+    /// Older file jobs still need their completion to release the active offer.
+    pub(super) fn begin_copy(&mut self, sequence: u32) -> PendingCopy {
+        self.cancel(Operation::CopyHistory);
+        self.copy_revision = self.copy_revision.wrapping_add(1);
+        PendingCopy {
+            sequence,
+            revision: self.copy_revision,
+        }
+    }
+
+    /// A phone read may have started before the click but not yet reached the
+    /// UI. Reserve both the observation order and the Windows sequence now.
+    pub(super) fn begin_manual_copy(
+        &mut self,
+        sync: &mut crate::clipboard::ClipboardSync,
+        sequence: u32,
+    ) -> PendingCopy {
+        sync.admit_copy(Instant::now());
+        self.begin_copy(sequence)
+    }
+
+    pub(super) fn current_copy(&self, copy: PendingCopy, sequence: u32) -> bool {
+        self.copy_revision == copy.revision
+            && !crate::clipboard::superseded(copy.sequence, sequence)
+    }
+
+    /// A shared conversion may still have phone recipients after Windows pull
+    /// is disabled. Re-enabling pull must not revive its old Windows write.
+    pub(super) fn pull_revision(&self) -> u64 {
+        self.pull_revision
+    }
+
+    pub(super) fn settings_changed(&mut self, change: &SettingsChange) {
+        match change {
+            SettingsChange::AllHistory(false) => {
+                self.invalidate_history(Source::Phone);
+                self.invalidate_history(Source::Pc);
+            }
+            SettingsChange::History(false) => self.invalidate_history(Source::Phone),
+            SettingsChange::PcHistory(false) => self.invalidate_history(Source::Pc),
+            SettingsChange::Pull(false) => self.pull_revision = self.pull_revision.wrapping_add(1),
+            // Both Windows and relay require permission to receive images.
+            SettingsChange::PullTypes(types) if !types.contains(&SyncKind::Image) => {
+                self.cancel_matching(|op| matches!(op, Operation::Phone(_) | Operation::Relay(_)));
+            }
+            SettingsChange::Push(_)
+            | SettingsChange::PushTypes(_)
+            | SettingsChange::PushMarked(_) => self.cancel(Operation::ReadWindows),
+            _ => {}
+        }
     }
 
     pub(super) fn history_revision(&self, source: Source) -> u64 {
@@ -84,16 +161,16 @@ impl<T: Send + 'static> Queue<T> {
         self.waiting.push_back((op, work));
     }
 
-    fn poll(&mut self) -> io::Result<Option<T>> {
+    fn poll(&mut self) -> Result<Option<T>, (Operation, io::Error)> {
         if let Some((active, rx)) = &self.running {
             let result = match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 other => other,
             };
-            let current = active.is_some();
+            let current = *active;
             self.running = None;
-            if current {
-                return result.map(Some).map_err(io::Error::other);
+            if let Some(op) = current {
+                return result.map(Some).map_err(|e| (op, io::Error::other(e)));
             }
             drop(result);
         }
@@ -106,7 +183,8 @@ impl<T: Send + 'static> Queue<T> {
                     if tx.send(work()).is_ok() {
                         wake.wake();
                     }
-                })?;
+                })
+                .map_err(|e| (op, e))?;
             self.running = Some((Some(op), rx));
         }
         Ok(None)
@@ -156,8 +234,18 @@ impl Host<'_> {
             match self.images.poll() {
                 Ok(None) => break,
                 Ok(Some(finish)) => finish(self, now),
-                Err(error) => {
+                Err((op, error)) => {
                     super::report_error("image_worker", &error);
+                    if let Operation::File(key, id) = op {
+                        // A failed worker must not leave a completed transfer
+                        // blocking every subsequent offer from this device.
+                        self.with_phone(key, |host| {
+                            host.on_file_result(
+                                id,
+                                Err(copiago_device::FileTransferError::Destination),
+                            )
+                        });
+                    }
                     self.set_status(
                         copiago_core::i18n::message!("图片处理失败，请重新复制"),
                         copiago_ui::history::StatusTone::Warning,
@@ -184,6 +272,102 @@ mod tests {
             assert!(queue.pending() && start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn newer_image_wins_before_a_file_has_changed_the_system_sequence() {
+        for op in [
+            Operation::CopyHistory,
+            Operation::Phone(1),
+            Operation::Phone(2),
+        ] {
+            let mut queue = Queue::new(WindowWaker::default());
+            let (release, wait) = mpsc::channel();
+            let file = queue.begin_copy(10);
+            queue.push(
+                Operation::File(1, 42),
+                Box::new(move || {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    file
+                }),
+            );
+            assert!(queue.poll().unwrap().is_none());
+            let image = queue.begin_copy(10);
+            queue.push(op, Box::new(move || image));
+            release.send(()).unwrap();
+            // Finish A to release the transfer, but only B may publish.
+            let first = next(&mut queue);
+            assert_eq!(first, file);
+            assert!(!queue.current_copy(first, 10));
+            let second = next(&mut queue);
+            assert_eq!(second, image);
+            assert!(queue.current_copy(second, 10));
+            assert!(!queue.current_copy(second, 11));
+        }
+    }
+
+    #[test]
+    fn late_phone_read_cannot_cancel_or_replace_a_history_copy() {
+        use crate::clipboard::{ClipboardSync, PhoneClip};
+        use copiago_core::{clip::Clip, settings::Settings};
+
+        let mut sync = ClipboardSync::new(Settings::default(), 10);
+        let mut queue = Queue::new(WindowWaker::default());
+        let phone_read = Instant::now() - Duration::from_millis(1);
+        let pending = queue.begin_manual_copy(&mut sync, 10);
+        queue.push(Operation::CopyHistory, Box::new(move || pending));
+        let image = Clip::Image {
+            bytes: vec![1],
+            uti: "public.png".into(),
+        };
+        for sequence in [10, 11] {
+            let (stale, relay) = sync.plan_phone_copy(&image, false, phone_read, true, || sequence);
+            assert!(stale && relay.is_none());
+            assert!(matches!(
+                sync.receive_phone(image.clone(), stale),
+                PhoneClip::Hold(_)
+            ));
+            if sequence == 10 {
+                let copy = next(&mut queue);
+                assert!(queue.current_copy(copy, 10));
+                // An external copy during history decryption would instead win.
+                assert!(!queue.current_copy(copy, 11));
+                sync.mark_written(11);
+                assert!(!sync.should_read_windows(11, true));
+            }
+        }
+        assert!(
+            !sync
+                .plan_phone_copy(&image, false, Instant::now(), false, || 11)
+                .0
+        );
+    }
+
+    #[test]
+    fn deferred_file_preserves_sequence_until_manual_acceptance() {
+        let mut queue = Queue::<()>::new(WindowWaker::default());
+        let first = queue.begin_copy(7);
+        let waiting = queue.begin_copy(7);
+        assert!(!queue.current_copy(first, 7));
+        assert!(!queue.current_copy(waiting, 8));
+        let accepted = queue.begin_copy(8);
+        assert!(queue.current_copy(accepted, 8));
+    }
+
+    #[test]
+    fn shutdown_drops_in_flight_and_waiting_results_without_publishing() {
+        let mut queue = Queue::new(WindowWaker::default());
+        let (tx, rx) = mpsc::channel::<()>();
+        queue.push(Operation::Phone(1), Box::new(move || tx));
+        assert!(queue.poll().unwrap().is_none());
+        queue.cancel(Operation::Phone(1));
+        queue.push(
+            Operation::CopyHistory,
+            Box::new(|| panic!("started during exit")),
+        );
+        queue.shutdown();
+        assert!(!queue.pending());
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
@@ -224,6 +408,47 @@ mod tests {
         tx.send(()).unwrap();
         assert_eq!(next(&mut queue), 3);
         assert_eq!(next(&mut queue), 4);
+        assert!(!queue.pending());
+    }
+
+    #[test]
+    fn multi_device_shared_image_survives_pull_changes_while_images_remain_allowed() {
+        for (change, publish) in [
+            (SettingsChange::Pull(false), false),
+            (SettingsChange::PullTypes(vec![SyncKind::Image]), true),
+        ] {
+            let mut queue = Queue::new(WindowWaker::default());
+            let pending = queue.begin_copy(10);
+            let pull = queue.pull_revision();
+            let (release, wait) = mpsc::channel();
+            queue.push(
+                Operation::Phone(1),
+                Box::new(move || {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    pending
+                }),
+            );
+            assert!(queue.poll().unwrap().is_none());
+            queue.settings_changed(&change);
+            release.send(()).unwrap();
+            let converted = next(&mut queue);
+            // The original recipients still get one current result. Only the
+            // Windows write can be withdrawn, even across an off/on cycle.
+            assert!(queue.current_copy(converted, 10));
+            assert_eq!(pull == queue.pull_revision(), publish);
+            queue.settings_changed(&SettingsChange::Pull(true));
+            assert_eq!(pull == queue.pull_revision(), publish);
+            assert!(!queue.current_copy(converted, 11));
+            assert!(!queue.pending());
+        }
+    }
+
+    #[test]
+    fn multi_device_removing_image_permission_cancels_shared_and_relay_only_jobs() {
+        let mut queue = Queue::new(WindowWaker::default());
+        queue.push(Operation::Phone(1), Box::new(|| ()));
+        queue.push(Operation::Relay(2), Box::new(|| ()));
+        queue.settings_changed(&SettingsChange::PullTypes(vec![SyncKind::Text]));
         assert!(!queue.pending());
     }
 
@@ -356,7 +581,7 @@ mod tests {
         queue.push(
             Operation::Phone(1),
             Box::new(move || {
-                let staged = PreparedImage::new(&bytes);
+                let staged = PreparedImage::in_memory(&bytes);
                 let preview = super::super::sync::prepare_thumbnail(&bytes, true).unwrap();
                 assert!(!preview.is_empty());
                 staged

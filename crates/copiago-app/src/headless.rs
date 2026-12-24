@@ -20,7 +20,7 @@ use copiago_device::{
     ConnState, DeviceCommand, DeviceEvent, DeviceRunOptions, FileTransferError, HostSignal,
     PasteboardError,
 };
-use copiago_win::clipboard::{Clipboard, PreparedImage};
+use copiago_win::clipboard::{Clipboard, PreparedFiles};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use self::files::{Answer, PendingOffer};
@@ -222,6 +222,7 @@ impl Host<'_> {
         }
     }
     fn on_windows_clipboard(&mut self) {
+        self.clipboard.clipboard_changed();
         if !self
             .sync
             .should_read_windows(self.clipboard.sequence_number(), false)
@@ -290,11 +291,13 @@ impl Host<'_> {
                 observed_at,
                 image_trace,
             } => {
+                let sequence = self.clipboard.sequence_number();
+                let shared = matches!(clip, Clip::Image { .. }) && self.sync.share_image_write();
                 let (stale, outgoing) = self.sync.plan_phone_copy(
                     &clip,
                     while_disconnected,
                     observed_at,
-                    !self.peers.is_empty(),
+                    !shared && !self.peers.is_empty(),
                     || self.clipboard.sequence_number(),
                 );
                 peer.pending_offer.clear();
@@ -302,7 +305,7 @@ impl Host<'_> {
                 if let Some(copy) = outgoing {
                     self.broadcast(copy, crate::clipboard::clip_kind(&clip));
                 }
-                self.on_phone_clipboard(clip, stale, image_trace);
+                self.on_phone_clipboard(clip, stale, image_trace, sequence);
             }
             DeviceEvent::FileWriteStarted(_) | DeviceEvent::WifiAttempt { .. } => {}
             DeviceEvent::FileTargetChanged(epoch) => {
@@ -456,8 +459,14 @@ impl Host<'_> {
             Ok(file) if superseded(started, self.clipboard.sequence_number()) => self
                 .log
                 .event("file_superseded", format_args!("bytes={}", file.bytes())),
-            Ok(file) => match self.clipboard.write_files(&[file.path().to_path_buf()]) {
-                Ok(()) => {
+            Ok(file) => match self
+                .clipboard
+                .publish_files(PreparedFiles::new(vec![file.path().to_owned()]), started)
+            {
+                Ok(false) => self
+                    .log
+                    .event("file_superseded", format_args!("bytes={}", file.bytes())),
+                Ok(true) => {
                     self.sync.mark_written(self.clipboard.sequence_number());
                     let bytes = file.bytes();
                     file.keep();
@@ -487,6 +496,7 @@ impl Host<'_> {
         clip: Clip,
         while_disconnected: bool,
         mut trace: copiago_device::ImageTrace,
+        sequence: u32,
     ) {
         match self.sync.receive_phone(clip, while_disconnected) {
             PhoneClip::Ignore => {}
@@ -507,16 +517,23 @@ impl Host<'_> {
             }
             PhoneClip::Write(clip, kind) => {
                 let result = match clip {
-                    Clip::Text(text) => self.clipboard.write_text(&text),
+                    Clip::Text(text) => self.clipboard.write_text(&text).map(|_| true),
                     Clip::Image { bytes, .. } => {
                         let start = Instant::now();
-                        let staged = PreparedImage::new(&bytes);
+                        let relay =
+                            self.sync.share_image_write() && self.peers.values().any(|p| p.online);
+                        let (staged, copy) = crate::clipboard::prepare_phone_image(&bytes, relay);
                         trace.prepared(start.elapsed());
+                        if let Some(copy) = copy
+                            && !superseded(sequence, self.clipboard.sequence_number())
+                        {
+                            self.broadcast(copy, kind);
+                        }
                         staged.and_then(|image| {
                             let start = Instant::now();
-                            let result = self.clipboard.publish_image(image, 0);
+                            let result = self.clipboard.publish_image(image, sequence);
                             trace.published(start.elapsed());
-                            result.map(|_| ())
+                            result
                         })
                     }
                     Clip::File(_) | Clip::OutboundFile { .. } => {
@@ -524,7 +541,10 @@ impl Host<'_> {
                     }
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(false) => self
+                        .log
+                        .event("image_discarded", format_args!("reason=clipboard_changed")),
+                    Ok(true) => {
                         copiago_core::diagnostic::health::synced();
                         self.sync.mark_written(self.clipboard.sequence_number());
                         self.log.event(

@@ -14,7 +14,19 @@ impl Host<'_> {
         if self.pause.policy == policy {
             return;
         }
+        if policy == Pause::Off {
+            self.window.discard_clipboard_updates();
+        }
         let sequence = self.clipboard.sequence_number();
+        // Observe the final copy under the paused epoch even when the menu
+        // delayed its notification. The read tracks rendering under the lock.
+        if policy == Pause::Off {
+            if self.phone.settings.settings().pc_history {
+                self.observe_windows_copy(sequence, now);
+            } else {
+                self.clipboard.clipboard_changed();
+            }
+        }
         self.pause.set(policy);
         let epoch = self.pause.control.current();
         self.clipboard_sync.set_epoch(epoch, sequence);

@@ -378,22 +378,31 @@ impl Host<'_> {
     }
 
     pub(super) fn on_windows_copy(&mut self, now: Instant) {
+        self.observe_windows_copy(self.clipboard.sequence_number(), now);
+    }
+
+    pub(super) fn observe_windows_copy(&mut self, sequence: u32, now: Instant) {
         self.clipboard.clipboard_changed();
         let record = self.phone.settings.settings().pc_history;
-        let sequence = self.clipboard.sequence_number();
         if !self.clipboard_sync.should_read_windows(sequence, record) {
             return;
         }
         self.images.cancel(Operation::ReadWindows);
         let targets = self.online_keys();
         let observed_at = now;
+        let reading = self.clipboard_sync.begin_windows_read();
         if let Some(reader) = self.clipboard.image_reader() {
             let epoch = self.pause.control.current();
+            let op = if epoch.paused() {
+                Operation::PausedHistory
+            } else {
+                Operation::ReadWindows
+            };
             let revision = self.images.history_revision(Source::Pc);
             self.images.submit(
-                Operation::ReadWindows,
+                op,
                 move || {
-                    let read = reader.read();
+                    let read = reader.read_if_current(&reading);
                     let thumbnail = match &read {
                         Ok(ClipboardCopy {
                             content: ClipboardRead::Png(bytes),
@@ -401,10 +410,12 @@ impl Host<'_> {
                         }) => prepare_thumbnail(bytes, record),
                         _ => Ok(Vec::new()),
                     };
-                    (read, thumbnail)
+                    (read, thumbnail, reading)
                 },
-                move |host, (read, thumbnail), now| {
-                    if !superseded(sequence, host.clipboard.sequence_number()) {
+                move |host, (read, thumbnail, reading), now| {
+                    // An obsolete queued read returns Empty under the clipboard
+                    // lock. A completed paused read can still enter local history.
+                    if epoch.paused() || reading.matches(host.clipboard.sequence_number()) {
                         let record = record && host.images.history_revision(Source::Pc) == revision;
                         let targets = if host.pause.control.current().accepts(epoch) {
                             targets
@@ -424,14 +435,8 @@ impl Host<'_> {
             );
             return;
         }
-        self.finish_windows_copy(
-            self.clipboard.read(),
-            record,
-            Ok(Vec::new()),
-            now,
-            targets,
-            observed_at,
-        );
+        let read = self.clipboard.read_if_current(&reading);
+        self.finish_windows_copy(read, record, Ok(Vec::new()), now, targets, observed_at);
     }
 
     fn finish_windows_copy(
@@ -899,10 +904,12 @@ impl Host<'_> {
     ) {
         let key = self.phone.key;
         let epoch = self.phone.history_epoch;
-        let op = if matches!(target, ImageTarget::History(_)) {
-            Operation::CopyHistory
-        } else {
-            Operation::Phone(key)
+        // HeldHistory already owns recording a tray copy. Its manual Windows
+        // publication must survive a pause without re-recording the image.
+        let op = match target {
+            ImageTarget::History(_) => Operation::CopyHistory,
+            ImageTarget::Latest => Operation::UseLatest(key),
+            ImageTarget::Phone { .. } => Operation::Phone(key),
         };
         let record = op == Operation::Phone(key) && self.phone.settings.settings().history;
         let revision = self.images.history_revision(Source::Phone);
@@ -1117,9 +1124,9 @@ impl Host<'_> {
         let Some(clip) = self.clipboard_sync.take_pending() else {
             return;
         };
-        let pending = self
-            .images
-            .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number());
+        // take_pending reserves the click time without invalidating a relay
+        // of this same image, queued before the manual conversion.
+        let pending = self.images.begin_copy(self.clipboard.sequence_number());
         if matches!(&clip, Clip::Image { .. }) {
             self.queue_image(clip, pending, ImageTarget::Latest, ImageTrace::default());
             return;
@@ -1164,6 +1171,14 @@ impl Host<'_> {
                         kind = kind_name(kind)
                     ),
                     StatusTone::Success,
+                );
+            }
+            // The held image may no longer be the newest record. Do not scan
+            // encrypted history on the UI thread or recreate a deleted entry.
+            Err(ClipboardError::Win32(_)) if matches!(clip, Clip::Image { .. }) => {
+                self.set_status(
+                    message!("Windows 剪贴板被占用。请稍后从历史中重新复制这张图片；若找不到，请在 iPhone 上重新复制"),
+                    StatusTone::Warning,
                 );
             }
             Err(error) => {

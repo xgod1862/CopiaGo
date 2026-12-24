@@ -13,7 +13,7 @@ use std::fmt;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::Duration;
 
@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Ole::{
     CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GetWindowThreadProcessId, HWND_MESSAGE,
+};
 use windows_sys::core::PCWSTR;
 use windows_sys::w;
 
@@ -35,6 +37,7 @@ pub use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE;
 
 use crate::image::{self, ImageError};
 pub use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
+pub use crate::read_sequence::ReadSequence;
 
 use self::memory::{LockedMemory, OwnedMemory};
 use self::paste_file::PasteFile;
@@ -191,6 +194,11 @@ impl PreparedImage {
     }
 }
 
+fn current_sequence() -> u32 {
+    // SAFETY: This query takes no pointers and does not open the clipboard.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 impl Clipboard {
     pub fn new(owner: HWND) -> Result<Self> {
         check_owner(owner)?;
@@ -216,15 +224,23 @@ impl Clipboard {
 
     /// Current clipboard sequence, or zero if the window station denies access.
     pub fn sequence_number(&self) -> u32 {
-        // SAFETY: This query takes no pointers and does not open the clipboard.
-        unsafe { GetClipboardSequenceNumber() }
+        current_sequence()
     }
 
     pub fn read(&self) -> Result<ClipboardCopy> {
         ClipboardReader {
             formats: self.formats,
         }
-        .read_for(self.owner)
+        .read_for(self.owner, None)
+    }
+
+    /// Restrict a synchronous listener read to the observed copy, including
+    /// delayed text rendering, without sampling again after CloseClipboard.
+    pub fn read_if_current(&self, sequence: &ReadSequence) -> Result<ClipboardCopy> {
+        ClipboardReader {
+            formats: self.formats,
+        }
+        .read_for(self.owner, Some(sequence))
     }
 
     pub fn image_reader(&self) -> Option<ClipboardReader> {
@@ -241,23 +257,69 @@ impl Clipboard {
     }
 }
 
+/// Windows can let two OpenClipboard(NULL) calls share an open clipboard.
+/// Give each background read a distinct handle so another monitor cannot
+/// close it during GetClipboardData. The worker never calls EmptyClipboard.
+struct MessageWindow(HWND);
+
+impl MessageWindow {
+    fn new() -> io::Result<Self> {
+        // SAFETY: STATIC is a built-in class. HWND_MESSAGE creates a message-only
+        // window on this thread. The optional arguments are null.
+        let handle = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for MessageWindow {
+    fn drop(&mut self) {
+        // SAFETY: This non-Send guard owns the window on its creating thread.
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
 impl ClipboardReader {
-    /// Read-only opens don't need a window and never claim ownership.
     pub fn read(&self) -> Result<ClipboardCopy> {
-        self.read_for(null_mut())
+        let window = MessageWindow::new()?;
+        self.read_for(window.0, None)
+    }
+
+    /// Track delayed rendering while the clipboard is open, not while the
+    /// image is being decoded. A different copy is left for its own listener.
+    pub fn read_if_current(&self, sequence: &ReadSequence) -> Result<ClipboardCopy> {
+        let window = MessageWindow::new()?;
+        self.read_for(window.0, Some(sequence))
     }
 
     /// Shell file references take precedence over any text fallback. The registered PNG
     /// format takes precedence over bitmaps and text, falling back to lower-priority
     /// formats if a higher-priority payload is malformed or unreadable.
-    fn read_for(&self, owner: HWND) -> Result<ClipboardCopy> {
+    fn read_for(&self, owner: HWND, sequence: Option<&ReadSequence>) -> Result<ClipboardCopy> {
         let mut min_tier = ReadTier::Png;
         let mut first_error: Option<ClipboardError> = None;
 
         loop {
             let mut marked = false;
             let mut candidate_error: Option<ClipboardError> = None;
-            let data = OpenClipboardGuard::run(owner, |clipboard| {
+            let mut read = |clipboard: &OpenClipboardGuard| {
                 if clipboard.available(self.formats.owner) {
                     return Ok(Some(ReadData::Own));
                 }
@@ -272,6 +334,12 @@ impl ClipboardReader {
                     };
                 }
                 self.read_candidate(clipboard, min_tier, &mut candidate_error)
+            };
+            let data = OpenClipboardGuard::run(owner, |clipboard| match sequence {
+                Some(sequence) => sequence
+                    .track(current_sequence, || read(clipboard))
+                    .unwrap_or(Ok(Some(ReadData::Empty))),
+                None => read(clipboard),
             })?;
 
             let Some(data) = data else {
@@ -774,7 +842,7 @@ impl OpenClipboardGuard {
 
     fn run<T>(owner: HWND, operation: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         retry(|| {
-            // SAFETY: A window checked at listener registration, or NULL for read-only opens.
+            // SAFETY: A live listener or a message-only window on this thread.
             check_bool(unsafe { OpenClipboard(owner) })
         })?;
         let mut clipboard = Self { needs_close: true };

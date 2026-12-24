@@ -1,13 +1,10 @@
 use std::ffi::OsString;
 use std::mem::MaybeUninit;
 use std::os::windows::ffi::OsStringExt;
-use std::ptr::null;
 use std::time::Instant;
 
 use windows_sys::Win32::UI::Shell::DragQueryFileW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
 
 use super::*;
 
@@ -174,8 +171,8 @@ fn stale_copy_is_not_success_and_changed_original_cannot_replace_a_snapshot() {
 #[test]
 #[ignore = "replaces the Windows clipboard on the test session"]
 fn native_clipboard_round_trip() {
-    let window = TestWindow::new();
-    let external = TestWindow::new();
+    let window = MessageWindow::new().unwrap();
+    let external = MessageWindow::new().unwrap();
     let clipboard = Clipboard::new(window.0).expect("register native Windows clipboard listener");
 
     let before = clipboard.sequence_number();
@@ -206,6 +203,7 @@ fn native_clipboard_round_trip() {
     })
     .expect("read written text and privacy markers from native clipboard");
 
+    delayed_rendering(&clipboard, &external);
     let image_started = clipboard.sequence_number();
     replace(
         external.0,
@@ -278,7 +276,9 @@ fn native_clipboard_round_trip() {
     clipboard.clipboard_changed();
     assert!(!paths[0].exists());
     let reader = clipboard.image_reader().expect("DIB-only clipboard");
-    let ClipboardRead::Png(png) = thread::spawn(move || reader.read())
+    let sequence = ReadSequence::new(clipboard.sequence_number());
+    let worker = sequence.clone();
+    let ClipboardRead::Png(png) = thread::spawn(move || reader.read_if_current(&worker))
         .join()
         .unwrap()
         .expect("read native DIBV5-only bitmap")
@@ -286,6 +286,7 @@ fn native_clipboard_round_trip() {
     else {
         panic!("DIBV5 clipboard did not return PNG");
     };
+    assert!(sequence.matches(clipboard.sequence_number()));
     assert_png_pixels(&png, PIXELS);
 
     // Simulate a failed optional file allocation. Both image formats survive.
@@ -521,6 +522,111 @@ fn native_clipboard_round_trip() {
     );
 }
 
+/// Exercise delayed text and PNG under the same lock as the resume read.
+/// Keep this inside the single opt-in test that owns the system clipboard.
+fn delayed_rendering(clipboard: &Clipboard, external: &MessageWindow) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::WM_RENDERFORMAT,
+    };
+    static COMPETING_OPEN: AtomicBool = AtomicBool::new(true);
+
+    unsafe extern "system" fn render(
+        hwnd: HWND,
+        msg: u32,
+        w: usize,
+        l: isize,
+        _: usize,
+        png: usize,
+    ) -> isize {
+        if msg == WM_RENDERFORMAT && w == png {
+            // A NULL-window monitor must not get in and close the reader's
+            // clipboard. Delayed rendering makes the overlap deterministic.
+            let opened = thread::spawn(|| {
+                // SAFETY: Read-only probe. Close only a successful open.
+                unsafe {
+                    if OpenClipboard(null_mut()) == 0 {
+                        return false;
+                    }
+                    CloseClipboard();
+                    true
+                }
+            })
+            .join()
+            .unwrap_or(true);
+            COMPETING_OPEN.store(opened, Ordering::Relaxed);
+            if let Ok(data) = OwnedMemory::from_bytes(PNG)
+                // SAFETY: Windows requested this format and takes the handle on success.
+                && !unsafe { SetClipboardData(w as u32, data.handle()) }.is_null()
+            {
+                data.transfer();
+            }
+            return 0;
+        }
+        if msg == WM_RENDERFORMAT && w == CF_UNICODETEXT as usize {
+            if let Ok(bytes) = encode_text(TEXT)
+                && let Ok(data) = OwnedMemory::from_bytes(&bytes)
+                // SAFETY: The requester holds the clipboard open. A successful
+                // SetClipboardData transfers this movable allocation to Windows.
+                && !unsafe { SetClipboardData(CF_UNICODETEXT.into(), data.handle()) }.is_null()
+            {
+                data.transfer();
+            }
+            return 0;
+        }
+        // SAFETY: Forward unchanged arguments through the same subclass chain.
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+
+    assert_ne!(
+        // SAFETY: The external test window belongs to this thread. No borrowed context.
+        unsafe { SetWindowSubclass(external.0, Some(render), 1, clipboard.formats.png as usize) },
+        0
+    );
+    OpenClipboardGuard::run(external.0, |open| {
+        open.empty()?;
+        // SAFETY: The owner supplies the text later in WM_RENDERFORMAT.
+        unsafe { SetClipboardData(CF_UNICODETEXT.into(), null_mut()) };
+        Ok(())
+    })
+    .unwrap();
+    let reading = ReadSequence::new(clipboard.sequence_number());
+    assert!(matches!(
+        clipboard.read_if_current(&reading).map(|copy| copy.content),
+        Ok(ClipboardRead::Text(text)) if text == TEXT
+    ));
+    assert!(reading.matches(clipboard.sequence_number()));
+    OpenClipboardGuard::run(external.0, |open| {
+        open.empty()?;
+        // SAFETY: The external owner renders the PNG in the callback above.
+        unsafe { SetClipboardData(clipboard.formats.png, null_mut()) };
+        Ok(())
+    })
+    .unwrap();
+    let image = ReadSequence::new(clipboard.sequence_number());
+    let result = clipboard.image_reader().unwrap().read_if_current(&image);
+    assert!(
+        !COMPETING_OPEN.load(Ordering::Relaxed),
+        "concurrent reader opened the clipboard"
+    );
+    assert!(matches!(result.unwrap().content, ClipboardRead::Png(bytes) if bytes == PNG));
+    assert!(image.matches(clipboard.sequence_number()));
+    assert_ne!(
+        // SAFETY: Remove the callback from the same live window on its owner thread.
+        unsafe { RemoveWindowSubclass(external.0, Some(render), 1) },
+        0
+    );
+    replace(
+        external.0,
+        [(
+            CF_UNICODETEXT.into(),
+            OwnedMemory::from_bytes(&encode_text("next").unwrap()).unwrap(),
+        )],
+    );
+    assert!(!reading.matches(clipboard.sequence_number()));
+}
+
 fn replace(owner: HWND, formats: impl IntoIterator<Item = (u32, OwnedMemory)>) {
     OpenClipboardGuard::run(owner, |open| {
         open.empty()?;
@@ -570,36 +676,7 @@ fn assert_dib_pixels(data: &[u8]) {
     assert!(data.get(DIB_V5_HEADER_BYTES..DIB_V5_HEADER_BYTES + PIXELS.len()) == Some(PIXELS));
 }
 
-struct TestWindow(HWND);
-
-impl TestWindow {
-    fn new() -> Self {
-        // SAFETY: STATIC is a built-in window class. HWND_MESSAGE creates a
-        // message-only child on this thread; the optional pointers are null.
-        let handle = unsafe {
-            CreateWindowExW(
-                0,
-                w!("STATIC"),
-                null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                null_mut(),
-                null(),
-            )
-        };
-        assert!(
-            !handle.is_null(),
-            "create native Windows clipboard test window: {}",
-            io::Error::last_os_error()
-        );
-        Self(handle)
-    }
-
+impl MessageWindow {
     fn wait_for_update(&self) {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut message = MaybeUninit::<MSG>::uninit();
@@ -620,13 +697,6 @@ impl TestWindow {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("native Windows clipboard listener did not receive WM_CLIPBOARDUPDATE");
-    }
-}
-
-impl Drop for TestWindow {
-    fn drop(&mut self) {
-        // SAFETY: The test owns the live window on this thread.
-        unsafe { DestroyWindow(self.0) };
     }
 }
 

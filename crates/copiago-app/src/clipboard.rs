@@ -6,7 +6,9 @@ use copiago_core::{
     settings::{Settings, SyncKind},
 };
 use copiago_device::{DeviceCommand, DeviceEvent, SyncEpoch};
-use copiago_win::clipboard::{ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage};
+use copiago_win::clipboard::{
+    ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage, ReadSequence,
+};
 use tokio::sync::mpsc;
 
 /// A phone copy that goes to both Windows and other phones needs only one
@@ -47,7 +49,11 @@ pub(super) struct ClipboardSync {
     epoch: SyncEpoch,
     await_sequence: bool,
     observed_sequence: u32,
+    windows_read: Option<ReadSequence>,
     latest: Option<std::time::Instant>,
+    // Taking a held copy orders future reads, but does not replace the
+    // observation that is still being converted for the other phones.
+    taken_at: Option<std::time::Instant>,
     written_sequence: Option<u32>,
     last_sent: Option<[u8; 32]>,
     // Retain an eligible phone copy until it is superseded or used manually.
@@ -82,7 +88,9 @@ impl ClipboardSync {
             epoch: SyncEpoch::default(),
             await_sequence: false,
             observed_sequence: sequence,
+            windows_read: None,
             latest: None,
+            taken_at: None,
             written_sequence: None,
             last_sent: None,
             pending_clip: None,
@@ -107,6 +115,7 @@ impl ClipboardSync {
         self.pending_clip = None;
         self.last_sent = None;
         self.latest = None;
+        self.taken_at = None;
         if !epoch.paused() {
             self.observed_sequence = sequence;
             self.await_sequence = sequence == 0;
@@ -117,14 +126,31 @@ impl ClipboardSync {
         !self.epoch.paused() && self.settings.push && self.connected
     }
 
+    /// Reading a delayed format can change the sequence across resume. Keep
+    /// tracking that exact read across epoch changes and until the next copy.
+    pub(super) fn begin_windows_read(&mut self) -> ReadSequence {
+        let read = ReadSequence::new(self.observed_sequence);
+        self.windows_read = Some(read.clone());
+        read
+    }
+
+    fn observed(&self, sequence: u32) -> bool {
+        sequence == self.observed_sequence
+            || self
+                .windows_read
+                .as_ref()
+                .is_some_and(|read| read.matches(sequence))
+    }
+
     pub(super) fn should_read_windows(&mut self, sequence: u32, record: bool) -> bool {
         if sequence != 0 && std::mem::take(&mut self.await_sequence) {
             self.observed_sequence = sequence;
             return false;
         }
-        if sequence == 0 || sequence == self.observed_sequence {
+        if sequence == 0 || self.observed(sequence) {
             return false;
         }
+        self.windows_read = None;
         self.observed_sequence = sequence;
         if Some(sequence) == self.written_sequence {
             return false;
@@ -136,9 +162,10 @@ impl ClipboardSync {
     }
 
     pub(super) fn admit_copy(&mut self, at: std::time::Instant) -> bool {
-        if self.latest.is_some_and(|last| last > at) {
+        if self.latest.max(self.taken_at).is_some_and(|last| last > at) {
             return false;
         }
+        self.taken_at = None;
         self.latest = Some(at);
         true
     }
@@ -265,9 +292,7 @@ impl ClipboardSync {
     }
 
     pub(super) fn local_copy_waiting(&self, sequence: u32) -> bool {
-        sequence != 0
-            && sequence != self.observed_sequence
-            && Some(sequence) != self.written_sequence
+        sequence != 0 && !self.observed(sequence) && Some(sequence) != self.written_sequence
     }
 
     pub(super) fn is_latest(&self, at: std::time::Instant) -> bool {
@@ -314,7 +339,9 @@ impl ClipboardSync {
     }
 
     pub(super) fn take_pending(&mut self) -> Option<Clip> {
-        self.pending_clip.take()
+        let clip = self.pending_clip.take()?;
+        self.taken_at = Some(std::time::Instant::now());
+        Some(clip)
     }
 
     pub(super) fn forget(&mut self) {
@@ -490,6 +517,45 @@ mod tests {
             sync.receive_phone(text(), false),
             PhoneClip::Hold(_)
         ));
+    }
+
+    #[test]
+    fn late_windows_notification_is_recorded_once_under_the_paused_epoch() {
+        for connected in [false, true] {
+            let control = copiago_device::SyncControl::default();
+            let mut sync = ClipboardSync::new(
+                Settings {
+                    push: true,
+                    push_types: vec![SyncKind::Text],
+                    pc_history: true,
+                    ..Settings::default()
+                },
+                10,
+            );
+            sync.connected(connected);
+            control.set_paused(true);
+            let paused = control.current();
+            sync.set_epoch(paused, 10);
+            // On resume, observe the sequence before installing the baseline.
+            assert!(sync.should_read_windows(11, true));
+            let reading = sync.begin_windows_read();
+            let action = sync
+                .classify_windows(copy(ClipboardRead::Text("late".into()), false), true)
+                .unwrap();
+            assert!(action.record && !action.push);
+            control.set_paused(false);
+            sync.set_epoch(control.current(), 11);
+            assert!(!control.current().accepts(paused));
+            assert!(!sync.should_read_windows(11, true));
+            assert!(sync.windows_read.is_some() && reading.matches(11));
+            assert!(sync.should_read_windows(12, true));
+            assert!(sync.windows_read.is_none());
+            let next = sync
+                .classify_windows(copy(ClipboardRead::Text("next".into()), false), true)
+                .unwrap();
+            assert!(next.record);
+            assert_eq!(next.push, connected);
+        }
     }
 
     #[test]

@@ -99,7 +99,7 @@ In **Settings → My devices**, expand the iPhone and look for **How files are s
 - When auto-sync to iPhone is on, it includes copies from password managers by default and sends them to all connected iPhones. Turn off **Include password manager copies** in Settings to stop this. PC clipboard history never records them.
 - Click an image in history to preview it. Scroll to zoom, drag to pan, and double-click to switch between fit and actual pixels. Press Esc to return to the same history position.
 - Paste a single synced or history image into Paint or Explorer. CopiaGo reuses an existing photo file when available. For image data alone, even with history off, it keeps an unencrypted PNG in `%LOCALAPPDATA%\CopiaGo-Paste` until the clipboard changes or CopiaGo exits. Startup, the next image copy and uninstall retry cleanup after a crash or file lock. If file creation fails, image pasting still works.
-- CopiaGo uses the Windows system codecs for HEIC-only photos. If a codec is missing, copy a screenshot on your iPhone or export the photo as JPEG.
+- For HEIC-only photos, CopiaGo tries Windows first. Both the installer and portable builds can decode HEIC offline without installing an HEVC extension.
 - Image pasting depends on what the source app puts on the clipboard. If an app provides only text or a file name, save the image to Photos first and copy it there. Copying videos from the Photos app is not supported yet.
 - When your iPhone leaves the network, CopiaGo reconnects as soon as it is back, without opening the panel.
 

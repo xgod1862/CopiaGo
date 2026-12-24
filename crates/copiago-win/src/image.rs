@@ -29,10 +29,8 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface, w};
 
-/// Maximum encoded image size in bytes.
-pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum original pixel count, including for scaled decoding.
-pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
+use crate::heic::{self, MAX_FULL_DECODE_PIXELS, Request, is_heic};
+pub use crate::heic::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 
 #[derive(Debug)]
 pub enum ImageError {
@@ -161,10 +159,48 @@ impl BgraImage {
     }
 }
 
-/// Decodes the first frame in its stored orientation. HEIC and WebP use optional WIC codecs.
+pub(crate) fn missing_codec(code: i32) -> bool {
+    const MF_E_TOPO_CODEC_NOT_FOUND: i32 = 0xc00d5212_u32 as i32;
+    [
+        windows::Win32::Foundation::WINCODEC_ERR_COMPONENTNOTFOUND.0,
+        windows::Win32::Foundation::WINCODEC_ERR_COMPONENTINITIALIZEFAILURE.0,
+        MF_E_TOPO_CODEC_NOT_FOUND,
+    ]
+    .contains(&code)
+}
+
+fn builtin(bytes: &[u8], request: Request) -> Result<(BgraImage, [u32; 2])> {
+    let (image, original) = heic::decode(bytes, request).map_err(|error| match error {
+        heic::Failure::TooLarge => ImageError::ImageTooLarge,
+        heic::Failure::Invalid => ImageError::InvalidImage,
+    })?;
+    Ok((
+        BgraImage::from_bgra(image.width, image.height, image.into_bgra8())?,
+        original,
+    ))
+}
+
+pub(crate) fn decode_heic(bytes: &[u8]) -> Result<BgraImage> {
+    builtin(bytes, Request::Full).map(|(image, _)| image)
+}
+
+/// Preserve WIC for supported inputs. A codec can fail as late as CopyPixels.
+fn or_builtin<T>(
+    bytes: &[u8],
+    native: Result<T>,
+    fallback: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match native {
+        Err(ImageError::Codec(code)) if missing_codec(code) && is_heic(bytes) => fallback(),
+        other => other,
+    }
+}
+
+/// Decode the first frame, with offline HEIC support when Windows lacks HEVC.
 pub fn decode(encoded: &[u8]) -> Result<BgraImage> {
     let input = EncodedImage::new(encoded)?;
-    input.with_frame(|factory, source, size| read_bgra(factory, source, size))
+    let native = input.with_frame(|factory, source, size| read_bgra(factory, source, size));
+    or_builtin(encoded, native, || decode_heic(encoded))
 }
 
 /// Decodes the first frame to fit within a nonzero pixel box, preserving aspect
@@ -201,7 +237,12 @@ fn decode_to(
         return Err(ImageError::InvalidImage);
     }
     let input = EncodedImage::new(encoded)?;
-    input.with_frame(|factory, source, size| {
+    let request = if allow_thumbnail {
+        Request::Thumbnail(max_width, max_height)
+    } else {
+        Request::Fit(max_width, max_height)
+    };
+    let native = input.with_frame(|factory, source, size| {
         let original = [size.width, size.height];
         let target = size.fit_within(max_width, max_height);
         if target == size {
@@ -228,6 +269,14 @@ fn decode_to(
         } else {
             native_decode_pixels(source, target).unwrap_or(size.pixels())
         };
+        // A missing HEVC decoder may only fail on first pixel access.
+        // Do not materialize a full native frame solely for history.
+        if input.format == GUID_ContainerFormatHeif
+            && (native > MAX_FULL_DECODE_PIXELS
+                || (allow_thumbnail && native > heic::THUMBNAIL_PIXELS))
+        {
+            return builtin(encoded, request);
+        }
         if native > MAX_FULL_DECODE_PIXELS {
             if !allow_thumbnail {
                 return Err(ImageError::ImageTooLarge);
@@ -238,21 +287,37 @@ fn decode_to(
             ));
         }
         Ok((scale_to(factory, source, target)?, original))
-    })
+    });
+    or_builtin(encoded, native, || builtin(encoded, request))
 }
 
 /// Read only the visible source rectangle. Cap the output even when a
 /// zoomed long screenshot spans tens of thousands of source pixels.
 pub fn preview_region(encoded: &[u8], [x, y, w, h]: [u32; 4], limit: u32) -> Result<BgraImage> {
     let input = EncodedImage::new(encoded)?;
-    input.with_frame(|factory, source, size| {
-        let crop = ImageSize::checked(w, h)?;
-        if limit == 0 || x.saturating_add(w) > size.width || y.saturating_add(h) > size.height {
+    let crop = ImageSize::checked(w, h)?;
+    if limit == 0 {
+        return Err(ImageError::InvalidImage);
+    }
+    let target = crop.fit_within(limit.min(4096), limit.min(4096));
+    if target.pixels() > MAX_FULL_DECODE_PIXELS {
+        return Err(ImageError::ImageTooLarge);
+    }
+    let decode_region = || {
+        builtin(
+            encoded,
+            Request::Crop([x, y, w, h], [target.width, target.height]),
+        )
+        .map(|(image, _)| image)
+    };
+    let native = input.with_frame(|factory, source, size| {
+        if x.saturating_add(w) > size.width || y.saturating_add(h) > size.height {
             return Err(ImageError::InvalidImage);
         }
-        let target = crop.fit_within(limit.min(4096), limit.min(4096));
-        if target.pixels() > MAX_FULL_DECODE_PIXELS {
-            return Err(ImageError::ImageTooLarge);
+        // As for the fitted preview, do not force WIC to materialize a
+        // full 48 MP HEIC frame just to scale the visible part.
+        if input.format == GUID_ContainerFormatHeif && size.pixels() > MAX_FULL_DECODE_PIXELS {
+            return decode_region();
         }
         let rect = windows::Win32::Graphics::Imaging::WICRect {
             X: x as i32,
@@ -272,7 +337,8 @@ pub fn preview_region(encoded: &[u8], [x, y, w, h]: [u32; 4], limit: u32) -> Res
         } else {
             scale_to(factory, &clipper, target)
         }
-    })
+    });
+    or_builtin(encoded, native, decode_region)
 }
 
 /// Whether a JPEG's first frame header is progressive (SOF2, SOF6, SOF10, SOF14).
@@ -298,11 +364,6 @@ fn is_progressive_jpeg(data: &[u8]) -> bool {
     }
     false
 }
-
-/// Largest image (in pixels) that scaled decoding may materialize at full size.
-/// About 4 bytes per pixel of decoder scratch keeps the peak under the 30 MB
-/// transient budget (REQUIREMENTS F-IMG-3).
-const MAX_FULL_DECODE_PIXELS: u64 = 6_000_000;
 
 impl ImageSize {
     fn pixels(self) -> u64 {
@@ -449,9 +510,11 @@ pub fn png_for_device(bytes: Vec<u8>) -> Result<Vec<u8>> {
         bytes.truncate(length);
         return Ok(bytes);
     }
-    with_clipboard_source(&bytes, |factory, source, size, _| {
+    let native = with_clipboard_source(&bytes, |factory, source, size, _| {
         encode_source_png(factory, source, size)
-    })?
+    })
+    .and_then(|png| png);
+    or_builtin(&bytes, native, || encode_png(&decode_heic(&bytes)?))
 }
 
 pub(crate) fn validate_png(png: &[u8]) -> Result<()> {
@@ -553,39 +616,6 @@ fn detect_container(encoded: &[u8]) -> Result<GUID> {
     } else {
         Err(ImageError::InvalidImage)
     }
-}
-
-fn is_heic(encoded: &[u8]) -> bool {
-    let Some(header) = encoded.get(..8).filter(|header| &header[4..] == b"ftyp") else {
-        return false;
-    };
-    let (offset, size) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
-        1 => {
-            let Some(larger_size) = encoded.get(8..16) else {
-                return false;
-            };
-            (16, u64::from_be_bytes(larger_size.try_into().unwrap()))
-        }
-        size => (8, u64::from(size)),
-    };
-    let Some(brand_bytes) = usize::try_from(size)
-        .ok()
-        .and_then(|end| encoded.get(offset..end))
-    else {
-        return false;
-    };
-    let (brands, remainder) = brand_bytes.as_chunks::<4>();
-    let [major, _, compatible @ ..] = brands else {
-        return false;
-    };
-    // A generic ISO BMFF or HEIF brand alone does not identify HEVC images.
-    let hevc_brand = |brand: &[u8; 4]| {
-        matches!(
-            brand,
-            b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"hevm" | b"hevs"
-        )
-    };
-    remainder.is_empty() && (hevc_brand(major) || compatible.iter().any(hevc_brand))
 }
 
 struct EncodedImage<'a> {
@@ -766,6 +796,24 @@ pub(crate) fn write_dib_v5(
     size: ImageSize,
     data: &mut [u8],
 ) -> Result<()> {
+    let pixels = dib_buffer(size, data)?;
+    // SAFETY: The destination has enough space for every row at the checked BGRA stride.
+    unsafe { source.CopyPixels(null(), size.stride(), pixels)? };
+    Ok(())
+}
+
+impl BgraImage {
+    pub(crate) fn dib_bytes(&self) -> usize {
+        self.size.dib_bytes()
+    }
+
+    pub(crate) fn write_dib(&self, data: &mut [u8]) -> Result<()> {
+        dib_buffer(self.size, data)?.copy_from_slice(&self.pixels);
+        Ok(())
+    }
+}
+
+fn dib_buffer(size: ImageSize, data: &mut [u8]) -> Result<&mut [u8]> {
     if data.len() != size.dib_bytes() {
         return Err(ImageError::InvalidImage);
     }
@@ -785,9 +833,7 @@ pub(crate) fn write_dib_v5(
     header[56..60].copy_from_slice(&LCS_SRGB.to_le_bytes());
     header[108..112].copy_from_slice(&LCS_GM_IMAGES.to_le_bytes());
 
-    // SAFETY: The destination has enough space for every row at the checked BGRA stride.
-    unsafe { source.CopyPixels(null(), size.stride(), pixels)? };
-    Ok(())
+    Ok(pixels)
 }
 
 pub(crate) fn dib_as_bmp(dib: &[u8]) -> Result<Vec<u8>> {

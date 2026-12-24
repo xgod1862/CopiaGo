@@ -31,12 +31,7 @@ const DIB_V5_HEADER_BYTES: usize = 124;
 const PIXELS: &[u8] = &[0, 0, 0, 0, 81, 89, 91, 128, 255, 17, 0, 255, 0, 143, 21, 75];
 
 #[test]
-fn wic_prepares_jpeg_and_uses_the_optional_heic_codec() {
-    use windows::Win32::Foundation::{
-        WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND,
-    };
-
-    const MF_E_TOPO_CODEC_NOT_FOUND: i32 = 0xc00d5212u32 as i32;
+fn jpeg_and_heic_prepare_with_and_without_a_system_decoder() {
     for (format, input) in [
         (
             "jpeg",
@@ -50,25 +45,7 @@ fn wic_prepares_jpeg_and_uses_the_optional_heic_codec() {
         let started = Instant::now();
         let result = prepare_image_write(input);
         let prepare_ms = started.elapsed().as_secs_f64() * 1_000.0;
-        let (mut dib, mut png) = match result {
-            Ok(prepared) => prepared,
-            Err(ClipboardError::ImageCodec(code))
-                if format == "heic"
-                    && [
-                        WINCODEC_ERR_COMPONENTNOTFOUND.0,
-                        WINCODEC_ERR_COMPONENTINITIALIZEFAILURE.0,
-                        MF_E_TOPO_CODEC_NOT_FOUND,
-                    ]
-                    .contains(&code) =>
-            {
-                println!(
-                    "input={format} bytes={} prepare_ms={prepare_ms:.2} codec_error={code:#010x}",
-                    input.len()
-                );
-                continue;
-            }
-            Err(error) => panic!("failed to prepare {format} for the clipboard: {error}"),
-        };
+        let (mut dib, mut png) = result.unwrap();
         println!(
             "input={format} bytes={} prepare_ms={prepare_ms:.2}",
             input.len()
@@ -93,6 +70,34 @@ fn wic_prepares_jpeg_and_uses_the_optional_heic_codec() {
         let scaled = image::decode_scaled(input, 96, 96).unwrap();
         assert_eq!(scaled.dimensions(), (96, 58));
     }
+
+    // Force the offline path even on CI hosts with both Windows codecs.
+    let bytes = include_bytes!("../image/fixtures/transpose.heic");
+    let missing = || Err(ClipboardError::ImageCodec(0xc00d5212_u32 as i32));
+    let (mut dib, mut png) = finish_image_write(bytes, missing()).unwrap();
+    assert!(matches!(
+        finish_image_write(PNG, missing()),
+        Err(ClipboardError::ImageCodec(_))
+    ));
+    assert!(matches!(
+        finish_image_write(bytes, Err(ClipboardError::ImageTooLarge)),
+        Err(ClipboardError::ImageTooLarge)
+    ));
+    assert!(matches!(
+        finish_image_write(bytes, Err(ClipboardError::ImageCodec(-1))),
+        Err(ClipboardError::ImageCodec(-1))
+    ));
+    assert!(matches!(
+        finish_image_write(&bytes[..100], missing()),
+        Err(ClipboardError::InvalidImage)
+    ));
+    let pixels = png
+        .with_bytes(|bytes| image::decode(bytes))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pixels.dimensions(), (64, 96));
+    dib.with_bytes(|bytes| assert_eq!(&bytes[DIB_V5_HEADER_BYTES..], pixels.pixels()))
+        .unwrap();
 
     let memory = image::tests::memory_peaks();
     println!(

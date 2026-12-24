@@ -190,7 +190,7 @@ impl Host<'_> {
                         return Err(HostError::new("device_thread_exited"));
                     }
                 }
-                WindowEvent::Close | WindowEvent::Tray(_) | WindowEvent::Update => {}
+                WindowEvent::Close | WindowEvent::Tray(..) | WindowEvent::Update => {}
                 WindowEvent::FileAnswer => {
                     if let Some(answer) = self
                         .file_answers

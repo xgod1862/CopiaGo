@@ -499,6 +499,29 @@ fn native_clipboard_round_trip() {
     })
     .unwrap();
 
+    // Another window holds the clipboard through every attempt to detach.
+    let clipboard = Clipboard::new(window.0).unwrap();
+    clipboard.write_image(PNG).unwrap();
+    let path = clipboard.paste_file.borrow().as_ref().unwrap().path.clone();
+    OpenClipboardGuard::run(external.0, |open| {
+        drop(clipboard);
+        assert_eq!(open.file_list()?, std::slice::from_ref(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), PNG);
+        Ok(())
+    })
+    .unwrap();
+    cleanup_paste_files();
+    assert!(path.exists());
+    replace(
+        external.0,
+        [(
+            CF_HDROP.into(),
+            OwnedMemory::from_bytes(&encode_file_list(&test_paths()).unwrap()).unwrap(),
+        )],
+    );
+    cleanup_paste_files();
+    assert!(!path.exists());
+
     eprintln!(
         "Native clipboard text, PNG, DIBV5, DIB, files, markers, limits and notifications verified. PNG write: {write_png:?}."
     );

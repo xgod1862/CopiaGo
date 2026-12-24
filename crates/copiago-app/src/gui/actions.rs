@@ -73,7 +73,8 @@ impl Host<'_> {
                     self.set_status(message!("无法读取历史"), StatusTone::Warning);
                 }
             },
-            HistoryAction::ChooseFiles => self.choose_files(),
+            HistoryAction::ChooseFiles => self.choose_files(None),
+            HistoryAction::ReselectFiles(task, _) => self.choose_files(Some(task)),
             HistoryAction::ConfirmRecipients => self.confirm_recipients(),
             HistoryAction::RetryItem(id, i) => self.with_task(id, |h| h.retry_batch_item(id, i)),
             HistoryAction::RetryFile(id) => self.with_task(id, |h| h.retry_file(id)),
@@ -201,6 +202,25 @@ impl Host<'_> {
                 }
             }
             HistoryAction::CancelUpload(id) => self.with_task(id, |h| h.cancel_upload(id)),
+            HistoryAction::UpdateShortcut(id) => {
+                // Settings stay on the task's owner, even when another paired phone
+                // was last managed. Never redirect a retired task to that phone.
+                let owner = self.phones().find(|p| p.sender.owns(id)).map(|p| p.key);
+                let Some(key) = owner else { return };
+                if self.phone.settings.forgetting() || self.driver_install.is_some() {
+                    return;
+                }
+                if self.phone.key != key || self.phone.settings.managing != Some(key) {
+                    self.manage_phone(key, now);
+                }
+                if self.phone.key == key {
+                    self.phone.settings.managing = Some(key);
+                    // Navigation clears setup. Open it afterwards so the existing
+                    // settings view scrolls to the QR and the legacy-mode button.
+                    self.navigate(Screen::Settings, now);
+                    self.settings_action(SettingsAction::ShowFileShortcut, now);
+                }
+            }
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
             HistoryAction::ResumeSync => self.set_pause(crate::pause::Pause::Off, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),

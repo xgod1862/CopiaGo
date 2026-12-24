@@ -1,4 +1,5 @@
 use super::*;
+use copiago_ui::history::SendMark;
 
 /// Match the signed V2 shortcut's name check before launching it. A rejected
 /// name would otherwise stop Shortcuts silently and look like a 90s timeout.
@@ -67,6 +68,49 @@ pub(super) fn prepare(
     Ok(Payload::Batch(files))
 }
 
+/// A whole-batch claim like “sent, save unconfirmed” requires every item
+/// to agree. A confirmed save still takes precedence in a mixed batch.
+fn batch_mark(results: impl IntoIterator<Item = ItemResult>) -> SendMark {
+    results
+        .into_iter()
+        .map(|result| match result {
+            ItemResult::Saved => SendMark::Saved,
+            ItemResult::Failed | ItemResult::Pending => SendMark::Failed,
+            ItemResult::SaveFailed => SendMark::SaveFailed,
+            ItemResult::Unconfirmed => SendMark::DeliveryUnconfirmed,
+            ItemResult::SaveUnconfirmed => SendMark::SaveUnconfirmed,
+        })
+        .reduce(|a, b| {
+            if a == b {
+                a
+            } else if matches!(a, SendMark::Saved | SendMark::PartiallySaved)
+                || b == SendMark::Saved
+            {
+                SendMark::PartiallySaved
+            } else {
+                SendMark::CheckBatch
+            }
+        })
+        .unwrap_or(SendMark::Failed)
+}
+
+#[test]
+fn history_only_claims_a_whole_batch_was_sent_for_matching_results() {
+    use ItemResult::*;
+    for other in [Pending, Failed, Unconfirmed, SaveFailed] {
+        assert_eq!(batch_mark([SaveUnconfirmed, other]), SendMark::CheckBatch);
+        assert_eq!(batch_mark([other, SaveUnconfirmed]), SendMark::CheckBatch);
+    }
+    assert_eq!(batch_mark([SaveFailed, Pending]), SendMark::CheckBatch);
+    assert_eq!(batch_mark([SaveUnconfirmed; 2]), SendMark::SaveUnconfirmed);
+    assert_eq!(batch_mark([SaveFailed; 2]), SendMark::SaveFailed);
+    assert_eq!(batch_mark([Saved; 2]), SendMark::Saved);
+    assert_eq!(
+        batch_mark([Saved, SaveUnconfirmed, Pending]),
+        SendMark::PartiallySaved
+    );
+}
+
 impl Host<'_> {
     pub(in crate::gui) fn retry_batch_item(&mut self, id: u64, index: usize) {
         if self.phone.settings.settings().file_shortcut
@@ -112,7 +156,10 @@ impl Host<'_> {
         };
         let mut saved = 0;
         let mut failed = 0;
+        let final_download = batch.final_download_result();
+        let mut save_failed = final_download == Some(SaveResult::Failed);
         let mut unknown = 0;
+        let mark = batch_mark(batch.results().map(|(_, result)| result));
         let mut pending = 0;
         let paths = std::sync::Arc::make_mut(&mut request.paths);
         for (i, (_, result)) in batch.results().enumerate() {
@@ -121,12 +168,25 @@ impl Host<'_> {
                     saved += 1;
                     paths[i] = PathBuf::new();
                 }
-                ItemResult::Failed => failed += 1,
-                ItemResult::Unconfirmed => unknown += 1,
+                ItemResult::Failed | ItemResult::SaveFailed => {
+                    failed += 1;
+                    save_failed |= result == ItemResult::SaveFailed;
+                }
+                ItemResult::Unconfirmed | ItemResult::SaveUnconfirmed => unknown += 1,
                 ItemResult::Pending => pending += 1,
             }
         }
         let retry = batch.retry_selection().map(Retry::Item);
+        if retry.is_some()
+            && matches!(phase, Phase::Upload(_))
+            && !self.phone.sender.track.follows(id)
+            && !matches!(cause, "history_removed" | "target_or_mode_changed")
+        {
+            self.phone
+                .sender
+                .track
+                .recover(id, request, Some(batch), &self.history_page, false);
+        }
         let mut notice = message!(
             "已保存 {saved} · 失败 {failed} · 未确认 {unknown} · 未开始 {pending}",
             saved = saved,
@@ -138,10 +198,25 @@ impl Host<'_> {
         // failure. Only a rejected local source has a known failing index.
         if unknown > 0 {
             notice = message!(
-                "请先在 iPhone 上核对未确认项，仅重试缺失文件 · {summary}",
-                summary = notice
+                "{a} · {b}",
+                a = upload::unconfirmed(mark == SendMark::SaveUnconfirmed),
+                b = notice
             );
         }
+        // A dropped receipt exchange does not mean the file transfer failed.
+        // Other items may still have an explicit negative save report.
+        let reason = reason.filter(|_| {
+            !(cause == "disconnected"
+                && (final_download.is_some() || batch.current().is_some_and(|(_, _, sent)| sent)))
+        });
+        let reason = if save_failed {
+            Some(match reason {
+                Some(reason) => message!("{a} · {b}", a = reason, b = upload::save_failed()),
+                None => upload::save_failed(),
+            })
+        } else {
+            reason
+        };
         let rejected = matches!(phase, Phase::Preparing(_))
             .then(|| batch.rejected_source())
             .flatten();
@@ -152,7 +227,7 @@ impl Host<'_> {
         );
         if let Some(reason) = reason
             && retry.is_some()
-            && (unknown == 0 || stage == "prepare" || cause == "no_request" || cause == "failed")
+            && (unknown == 0 || cause != "cancelled")
         {
             notice = if let Some(i) = rejected {
                 message!(
@@ -176,17 +251,7 @@ impl Host<'_> {
             StatusTone::Warning
         };
         if let Some(row) = request.row {
-            use copiago_ui::history::SendMark;
-            let mark = if retry.is_none() {
-                SendMark::Saved
-            } else if saved > 0 {
-                SendMark::PartiallySaved
-            } else if unknown > 0 {
-                SendMark::DeliveryUnconfirmed
-            } else {
-                SendMark::Failed
-            };
-            if retry.is_some() && cause != "cancelled" {
+            if retry.is_some() && cause != "cancelled" && !self.phone.sender.track.follows(id) {
                 self.history_page.file_warning(row, mark, notice.clone());
             } else {
                 self.history_page.mark_send(row, mark);

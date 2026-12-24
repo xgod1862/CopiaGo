@@ -20,8 +20,14 @@ const PERMISSION: Duration = Duration::from_secs(90);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemResult {
     Saved,
+    /// Transfer or preparation failed before the last block left the PC.
     Failed,
+    /// A negative save receipt, not an inference from a download error.
+    SaveFailed,
+    /// The last block may have arrived but its ACK was lost.
     Unconfirmed,
+    /// Transport confirmed the entire response; no definitive save receipt.
+    SaveUnconfirmed,
     Pending,
 }
 
@@ -52,9 +58,10 @@ impl Item {
         match self.receipt.result() {
             Some(SaveResult::Saved) => ItemResult::Saved,
             // A failed retry cannot disprove a previous save whose report was lost.
-            _ if self.previous == ItemResult::Unconfirmed => ItemResult::Unconfirmed,
-            Some(SaveResult::Failed) => ItemResult::Failed,
-            Some(SaveResult::Unconfirmed) => ItemResult::Unconfirmed,
+            _ if self.previous == ItemResult::SaveUnconfirmed => self.previous,
+            Some(SaveResult::Unconfirmed) => ItemResult::SaveUnconfirmed,
+            _ if self.previous == ItemResult::Unconfirmed => self.previous,
+            Some(SaveResult::Failed) => ItemResult::SaveFailed,
             None if self.receipt.may_have_arrived() => ItemResult::Unconfirmed,
             None if self.started.get().is_some() => ItemResult::Failed,
             None => self.previous,
@@ -87,11 +94,21 @@ impl Batch {
             .map(|item| (item.name.as_str(), item.result()))
     }
 
+    /// Transport confirmation and receipt for the last file in this run only.
+    /// On a one-item retry, `results` may still be uncertain about an earlier save.
+    pub fn final_download_result(&self) -> Option<SaveResult> {
+        let last = self.indices().next_back()?;
+        self.items[last].receipt.result()
+    }
+
     /// Keep a failed retry selected so its error appears beside the right name.
     pub fn retry_selection(&self) -> Option<usize> {
         self.only
             .filter(|&i| self.items[i].result() != ItemResult::Saved)
-            .or_else(|| self.results().position(|(_, s)| s == ItemResult::Failed))
+            .or_else(|| {
+                self.results()
+                    .position(|(_, s)| matches!(s, ItemResult::Failed | ItemResult::SaveFailed))
+            })
             .or_else(|| self.results().position(|(_, s)| s != ItemResult::Saved))
     }
 
@@ -344,7 +361,12 @@ impl Session {
             let result = endpoint
                 .run(async {
                     let (mut stream, acks) =
-                        accept_request(&self.adapter, download, &path, Some(&threshold)).await?;
+                        accept_request(&self.adapter, download, &path, Some(&threshold))
+                            .await
+                            .map_err(|error| match error {
+                                Error::AuthorizationTimeout => Error::DownloadTimeout,
+                                other => other,
+                            })?;
                     if item.frozen.get().is_some() {
                         return Err(Error::Cancelled);
                     }
@@ -386,7 +408,11 @@ impl Session {
             result?;
             // Do not continue a script whose receipt exchange failed. Explicit
             // failed reports, like saved reports, do allow the next download.
-            if item.result() == ItemResult::Unconfirmed || !item.receipt.response_confirmed() {
+            if matches!(
+                item.result(),
+                ItemResult::Unconfirmed | ItemResult::SaveUnconfirmed
+            ) || !item.receipt.response_confirmed()
+            {
                 break;
             }
         }

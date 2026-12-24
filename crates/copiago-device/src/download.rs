@@ -42,7 +42,10 @@ pub enum UploadError {
     Cancelled,
     Shortcut,
     ShortcutVersion,
+    /// No valid initial request arrived (manifest or legacy download).
     AuthorizationTimeout,
+    /// The manifest arrived, but the shortcut never requested this file.
+    DownloadTimeout,
     InvalidRequest,
     Read,
     Stalled,

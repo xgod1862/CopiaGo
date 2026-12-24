@@ -85,7 +85,8 @@ impl FileSender {
                 {
                     let status = match result {
                         ItemResult::Saved => message!("已保存到 iPhone"),
-                        ItemResult::Failed => message!("保存失败"),
+                        ItemResult::SaveFailed => message!("保存失败"),
+                        ItemResult::Failed => message!("发送失败"),
                         _ => message!("正在处理…"),
                     };
                     return Some((
@@ -246,23 +247,24 @@ impl Host<'_> {
         if *active != id {
             return;
         }
+        if result == Err(UploadError::ShortcutVersion) {
+            self.phone.sender.track.recover(
+                id,
+                request,
+                self.phone.sender.batch.as_ref(),
+                &self.history_page,
+                true,
+            );
+        }
         if self.phone.sender.batch.is_some() {
-            let reason = result.err().map(|e| match e {
-                UploadError::Shortcut | UploadError::AuthorizationTimeout
-                    if request.mode == Mode::Unified =>
-                {
-                    message!("请解锁 iPhone 并检查新版「CopiaGo传文件」")
-                }
-                UploadError::Shortcut | UploadError::AuthorizationTimeout => {
-                    message!("请解锁 iPhone 并检查「CopiaGo逐个保存」")
-                }
-                error => upload_error(error),
-            });
+            let reason = result.err().map(upload_error);
             let cause = match result {
                 Ok(()) => "finished",
                 Err(UploadError::Disconnected) => "disconnected",
                 Err(UploadError::Cancelled) => "cancelled",
                 Err(UploadError::AuthorizationTimeout) => "no_request",
+                Err(UploadError::DownloadTimeout) => "no_download",
+                Err(UploadError::ShortcutVersion) => "protocol",
                 Err(_) => "failed",
             };
             self.finish_batch(id, reason, cause);
@@ -270,6 +272,13 @@ impl Host<'_> {
         }
         // The worker may be dropped during receipt I/O, even before its last
         // queued progress report arrives. The task's ACK boundary survives.
+        if result.is_err()
+            && let Some(receipt) = &task.receipt
+        {
+            // A connection event can race the worker's final write. Close that
+            // boundary before deciding it is safe to offer a retry.
+            receipt.cancel();
+        }
         let possible = self.phone.sender.delivery_possible();
         let save = task.receipt.as_ref().and_then(SaveReceipt::result);
         let uncertain = possible && save.is_none() && result.is_err();
@@ -291,7 +300,7 @@ impl Host<'_> {
         ));
         if uncertain {
             let row = request.row;
-            let notice = message!("发送结果未确认，请先在 iPhone 上核对，重发可能产生副本");
+            let notice = unconfirmed(false);
             self.phone.sender.track.outcome = Some(RowState::Unconfirmed);
             self.phone
                 .sender
@@ -323,20 +332,15 @@ impl Host<'_> {
                     },
                     StatusTone::Success,
                 ),
-                SaveResult::Failed => (
-                    SendMark::SaveFailed,
-                    message!("已发送，iPhone 保存失败"),
-                    StatusTone::Warning,
-                ),
+                SaveResult::Failed => (SendMark::SaveFailed, save_failed(), StatusTone::Warning),
                 SaveResult::Unconfirmed => (
                     SendMark::SaveUnconfirmed,
-                    message!("已发送，保存未确认"),
+                    unconfirmed(true),
                     StatusTone::Warning,
                 ),
             };
             let row = request.row;
-            let retry = (request.mode == Mode::Unified && save == SaveResult::Failed)
-                .then_some(Retry::Same);
+            let retry = (save == SaveResult::Failed).then_some(Retry::Same);
             let bundle = task.bundle;
             self.phone.sender.track.received(save, bundle);
             self.phone
@@ -371,62 +375,69 @@ impl Host<'_> {
                 } else {
                     FileHint::Sent
                 };
+                // Legacy GET has transport ACKs but no save receipt by design.
                 let notice = if task.bundle {
                     message!(
-                        "已发送 ZIP，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中轻点解压"
+                        "已发送，保存未确认。请到「我的 iPhone → 下载 → CopiaGo」轻点 ZIP 解压，找不到 ZIP 再重试。"
                     )
                 } else {
-                    message!("电脑已发送，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中确认")
+                    unconfirmed(true)
                 };
+                self.phone.sender.track.outcome = Some(RowState::SaveUnconfirmed);
                 self.complete_file(id, hint, notice, false);
             }
             Err(error) => {
-                if matches!(
-                    error,
-                    UploadError::Shortcut | UploadError::AuthorizationTimeout
-                ) && let Some(receipt) = &task.receipt
-                    && receipt.requested()
-                {
-                    let notice = if request.mode == Mode::Unified {
-                        message!("请解锁 iPhone 并检查新版「CopiaGo传文件」")
-                    } else if receipt.is_probe() {
-                        message!("发送失败，请解锁 iPhone 并检查「CopiaGo回调实验」")
-                    } else {
-                        message!("发送失败，请解锁 iPhone 并检查「CopiaGo保存回执」")
-                    };
-                    self.fail_file(id, notice, Some(Retry::Same));
-                    return;
-                }
                 let notice = upload_error(error);
                 let retry = (!matches!(error, UploadError::Cancelled | UploadError::Read))
                     .then_some(Retry::Same);
-                if let Some(row) = self.fail_file(id, notice, retry)
-                    && matches!(
-                        error,
-                        UploadError::Shortcut | UploadError::AuthorizationTimeout
-                    )
-                {
-                    self.history_page.show_file_hint(row, FileHint::Help);
-                }
+                self.fail_file(id, notice, retry);
             }
         }
     }
 }
 
-fn upload_error(error: UploadError) -> Message {
+pub(super) fn unconfirmed(sent: bool) -> Message {
+    let status = if sent {
+        message!("已发送，保存未确认")
+    } else {
+        message!("发送结果未确认")
+    };
+    message!(
+        "{a} · {b}",
+        a = status,
+        b = copiago_ui::stream::batch::check_before_retry()
+    )
+}
+
+pub(super) fn save_failed() -> Message {
+    message!(
+        "iPhone 保存失败。请检查「我的 iPhone → 下载 → CopiaGo」和快捷指令的文件访问权限，再重试失败项。"
+    )
+}
+
+pub(super) fn upload_error(error: UploadError) -> Message {
     match error {
-        UploadError::ShortcutVersion => message!("请更新「CopiaGo传文件」，或在设置中选择旧版"),
+        UploadError::ShortcutVersion => {
+            message!(
+                "逐项保存并确认结果需要新版「CopiaGo传文件」。请扫码更新，或选择「使用旧版」。"
+            )
+        }
         UploadError::Shortcut => {
-            message!("无法启动「CopiaGo传文件」，请在 CopiaGo 设置中重新添加快捷指令")
+            message!("未能确认快捷指令启动。请解锁 iPhone，检查指令名称、报错和授权提示。")
         }
         UploadError::AuthorizationTimeout => {
-            message!("未收到下载请求。请解锁 iPhone，确认已添加快捷指令后重发")
+            message!(
+                "未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若提示找不到文件夹，请检查「文件 → 浏览 → 我的 iPhone → 下载」。"
+            )
+        }
+        UploadError::DownloadTimeout => {
+            message!("已发送清单，未收到本项的下载请求。请在 iPhone 上查看快捷指令报错和授权提示。")
         }
         UploadError::InvalidRequest => message!("下载请求无效，请重新发送文件"),
         UploadError::Disconnected => {
-            message!("文件发送中断，请在 iPhone 连接后重新发送")
+            message!("传输中断。请检查无线连接或数据线，重新连接后重试未发送项。")
         }
-        UploadError::Stalled => message!("文件发送超时，请检查连接后重新发送"),
+        UploadError::Stalled => message!("传输超时。请检查无线连接或数据线，再重试未发送项。"),
         UploadError::Busy => message!("文件正在发送，请稍候"),
         UploadError::Read => message!("无法读取文件，请重新选择文件"),
         UploadError::Cancelled => message!("已取消发送"),

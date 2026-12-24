@@ -182,6 +182,33 @@ async fn queued_manifest_cannot_outlive_the_original_permission_window() {
 }
 
 #[tokio::test]
+async fn a_missing_file_request_after_the_manifest_is_not_a_launch_timeout() {
+    for requested in [false, true] {
+        let (pc, mut phone) = tunnel();
+        let batch = samples(1);
+        let (session, url) = prepare(&pc, &batch).await;
+        let client = async {
+            if requested {
+                assert_eq!(manifest(&mut phone, &url).await.len(), 1);
+            }
+            tokio::time::pause();
+        };
+        let mut progress = |_| panic!("unexpected file send");
+        let (result, ()) = tokio::join!(session.run(1, &mut progress), client);
+        tokio::time::resume();
+        assert_eq!(
+            result,
+            Err(if requested {
+                Error::DownloadTimeout
+            } else {
+                Error::AuthorizationTimeout
+            })
+        );
+        assert_eq!(batch.items[0].result(), ItemResult::Pending);
+    }
+}
+
+#[tokio::test]
 async fn a_stale_request_cannot_start_or_consume_a_new_batch_item() {
     let batch = samples(2);
     let (pc, mut phone) = tunnel();
@@ -274,6 +301,7 @@ async fn retry_only_the_selected_failure_keeps_original_id_and_siblings() {
     assert!(batch.retry(0).is_none());
     assert!(batch.retry(2).is_none());
     assert!(batch.retry(3).is_none());
+    assert_eq!(batch.items[1].result(), ItemResult::SaveFailed);
     assert_eq!(batch.next_retry(1, true), None);
     assert_eq!(batch.retry_selection(), Some(1));
     let next = batch.retry(1).unwrap();
@@ -313,7 +341,7 @@ async fn cancellation_or_worker_loss_after_second_ack_preserves_first_and_unstar
         use ItemResult::*;
         assert_eq!(
             batch.results().map(|(_, r)| r).collect::<Vec<_>>(),
-            [Saved, Unconfirmed, Pending, Pending]
+            [Saved, SaveUnconfirmed, Pending, Pending]
         );
         assert!(batch.retry(0).is_none());
         assert_eq!(batch.next_retry(1, false), Some(3));
@@ -326,13 +354,13 @@ async fn cancellation_or_worker_loss_after_second_ack_preserves_first_and_unstar
         assert_eq!(next.retry_selection(), Some(2));
         assert_eq!(
             next.results().map(|(_, r)| r).collect::<Vec<_>>(),
-            [Saved, Unconfirmed, Failed, Pending]
+            [Saved, SaveUnconfirmed, Failed, Pending]
         );
         let retry = next.retry(3).unwrap();
         round_trip(&retry, None).await;
         assert_eq!(
             retry.results().map(|(_, r)| r).collect::<Vec<_>>(),
-            [Saved, Unconfirmed, Failed, Saved]
+            [Saved, SaveUnconfirmed, Failed, Saved]
         );
     }
 }
@@ -391,7 +419,7 @@ async fn another_items_token_cannot_acknowledge_the_current_file_or_advance_the_
     retry.cancel();
     assert_eq!(
         retry.results().map(|(_, s)| s).collect::<Vec<_>>(),
-        [ItemResult::Unconfirmed, ItemResult::Pending]
+        [ItemResult::SaveUnconfirmed, ItemResult::Pending]
     );
 }
 
@@ -446,8 +474,26 @@ async fn cancellation_after_adapter_ack_does_not_offer_a_known_failure_retry() {
     acks.wait_for(|&n| n == 2).await.unwrap();
     // The adapter has processed the final ACK. The sender has not been polled.
     batch.cancel();
-    assert_eq!(first.result(), ItemResult::Unconfirmed);
+    assert_eq!(first.result(), ItemResult::SaveUnconfirmed);
     assert_eq!(batch.items[1].result(), ItemResult::Pending);
+}
+
+#[tokio::test]
+async fn a_failed_manual_retry_cannot_rule_out_an_earlier_save() {
+    let batch = samples(2);
+    batch.items[0].receipt.mark_sent();
+    batch.cancel();
+    assert_eq!(batch.final_download_result(), None); // The second item never started.
+    let retry = batch.retry(0).unwrap();
+    assert_eq!(retry.final_download_result(), None);
+    round_trip(&retry, Some(0)).await;
+    assert_eq!(retry.final_download_result(), Some(SaveResult::Failed));
+    assert_eq!(retry.items[0].result(), ItemResult::SaveUnconfirmed);
+    assert_eq!(retry.items[1].result(), ItemResult::Pending);
+    let confirmed = retry.retry(0).unwrap();
+    round_trip(&confirmed, None).await;
+    assert_eq!(confirmed.items[0].result(), ItemResult::Saved);
+    assert!(confirmed.retry(0).is_none());
 }
 
 #[test]

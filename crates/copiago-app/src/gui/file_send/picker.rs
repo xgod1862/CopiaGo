@@ -7,6 +7,8 @@ pub(in crate::gui) struct Picker {
     started: Instant,
     invalidated: bool,
     targets: Vec<i64>,
+    /// An unchanged online list alone cannot prove the original task is still valid.
+    reselect: Option<u64>,
 }
 
 impl Picker {
@@ -28,25 +30,43 @@ impl Host<'_> {
         }
     }
 
-    pub(in crate::gui) fn choose_files(&mut self) {
+    /// Resolve the task again when the dialog returns. A retired task or a
+    /// disconnected owner must never fall back to another online phone.
+    fn with_reselect_owner(&mut self, task: u64, run: impl FnOnce(&mut Self)) {
+        let owner = self
+            .phones()
+            .find(|p| p.sender.owns(task) && p.online())
+            .map(|p| p.key);
+        if let Some(key) = owner {
+            self.with_phone(key, run);
+        } else {
+            self.report_send(message!("无法向原 iPhone 发送，请检查连接后重新发起"));
+        }
+    }
+
+    pub(in crate::gui) fn choose_files(&mut self, reselect: Option<u64>) {
         if self.picker.is_some() || self.folder_task.is_some() {
             self.report_send(message!("请先完成文件选择"));
             return;
         }
-        // The Windows dialog belongs to the desktop, not a preferred phone.
+        if let Some(task) = reselect {
+            self.with_reselect_owner(task, |h| h.open_picker(reselect));
+            return;
+        }
+        // Only a new send is free to choose among all online phones.
         let key = self
             .phones()
             .filter(|p| p.online())
             .min_by_key(|p| p.file_busy())
             .map(|p| p.key);
         if let Some(key) = key {
-            self.with_phone(key, |h| h.open_picker());
+            self.with_phone(key, |h| h.open_picker(None));
         } else {
             self.report_send(message!("iPhone 未连接，无法发送"));
         }
     }
 
-    fn open_picker(&mut self) {
+    fn open_picker(&mut self, reselect: Option<u64>) {
         if !self.can_start_file() {
             return;
         }
@@ -79,6 +99,7 @@ impl Host<'_> {
             started,
             invalidated: false,
             targets: self.online_keys(),
+            reselect,
         });
         self.popup.hold_open(true);
         diagnostic::event(format_args!("event=file_picker stage=open"));
@@ -93,6 +114,7 @@ impl Host<'_> {
         };
         let ms = picker.started.elapsed().as_millis();
         let invalidated = picker.invalidated || picker.targets != self.online_keys();
+        let reselect = picker.reselect;
         self.picker = None;
         if self
             .history_notice
@@ -119,6 +141,8 @@ impl Host<'_> {
                 ));
                 if invalidated {
                     self.report_send(message!("连接或发送方式已变化，请重新选择文件"));
+                } else if let Some(task) = reselect {
+                    self.with_reselect_owner(task, |h| h.send_to_phone(None, paths));
                 } else {
                     self.prepare_files(None, paths);
                 }
@@ -143,6 +167,7 @@ fn invalidated_dialog_still_reports_completion_or_thread_exit() {
             started: Instant::now(),
             invalidated: true,
             targets: vec![1, 2],
+            reselect: None,
         };
         assert!(picker.poll().is_none());
         if !closed {

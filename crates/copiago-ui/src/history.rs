@@ -264,10 +264,36 @@ pub enum StatusTone {
     Warning,
 }
 
+/// Desktop-wide sync state, independent of the connection pill and transfers.
+#[derive(Clone, PartialEq)]
+pub enum SyncBanner {
+    Paused(Message),
+    Resuming,
+}
+
+impl SyncBanner {
+    /// Only online phones participate. A disconnect must not leave a permanent
+    /// wait, and one phone's acknowledgement cannot stand in for another's.
+    pub fn for_phones(
+        pause: Option<Message>,
+        mut online_ready: impl Iterator<Item = bool>,
+    ) -> Option<Self> {
+        pause
+            .map(Self::Paused)
+            .or_else(|| online_ready.any(|ready| !ready).then_some(Self::Resuming))
+    }
+
+    pub fn message(&self) -> Message {
+        match self {
+            Self::Paused(text) => text.clone(),
+            Self::Resuming => message!("自动同步恢复中，请等提示消失后再复制"),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct HistoryStatus {
-    /// Desktop-wide pause; independent of the connection pill and transfer cards.
-    pub pause: Option<Message>,
+    pub sync_banner: Option<SyncBanner>,
     pub connection: Status,
     pub device_name: String,
     pub detail: Option<Message>,
@@ -287,7 +313,7 @@ impl Default for HistoryStatus {
             upload_detail: None,
             awaiting_receipt: false,
             can_retry: false,
-            pause: None,
+            sync_banner: None,
         }
     }
 }
@@ -300,6 +326,8 @@ pub struct HistoryOffer {
     pub metadata: String,
     pub reason: Message,
     pub busy: bool,
+    /// Copy a completed local download instead of requesting another transfer.
+    pub downloaded: bool,
     /// A missing percentage on an active transfer means its total is unknown.
     pub percent: Option<u8>,
 }
@@ -415,8 +443,7 @@ pub struct HistoryPage {
     file_hint: Option<(HistoryRowId, u64, FileHint)>,
     pub(crate) shortcut_id: copiago_core::shortcut::ShortcutId,
     shortcut_revision: u64,
-    offer: Option<HistoryOffer>,
-    offer_at: Option<NaiveDateTime>,
+    offers: Vec<(HistoryOffer, NaiveDateTime)>,
     update: Option<UpdateState>,
     update_tip: Option<u64>,
     last_banner: Option<Banner>,
@@ -452,8 +479,7 @@ impl HistoryPage {
             file_hint: None,
             shortcut_id: copiago_core::shortcut::ShortcutId::BUILTIN,
             shortcut_revision: 0,
-            offer: None,
-            offer_at: None,
+            offers: Vec::new(),
             update: None,
             update_tip: None,
             last_banner: None,
@@ -609,9 +635,9 @@ impl HistoryPage {
 
     /// The blocking strip under the header, if any.
     pub fn banner(&self, now: Instant) -> Option<Banner> {
-        if let Some(text) = &self.status.pause {
+        if let Some(sync) = &self.status.sync_banner {
             return Some(Banner {
-                text: text.clone(),
+                text: sync.message(),
                 tone: Tone::Info,
             });
         }
@@ -647,7 +673,7 @@ impl HistoryPage {
 
     /// When the banner first appears or its minute count changes.
     pub fn banner_deadline(&self, now: Instant) -> Option<Instant> {
-        if self.status.pause.is_some() {
+        if self.status.sync_banner.is_some() {
             return None;
         }
         if let Some(since) = self.initial_wait {
@@ -664,15 +690,27 @@ impl HistoryPage {
         Some(since + Duration::from_secs(next))
     }
 
-    pub fn set_offer(&mut self, offer: Option<HistoryOffer>) {
-        if offer.as_ref().map(|o| o.id) != self.offer.as_ref().map(|o| o.id) {
-            self.offer_at = offer.as_ref().map(|_| local_now());
-        }
-        self.offer = offer;
+    /// Keep in-progress transfers and local retries on their own stream rows.
+    /// Refreshing a progress label must not move the row under the pointer.
+    pub fn set_offers(&mut self, offers: Vec<HistoryOffer>) {
+        self.offers = offers
+            .into_iter()
+            .map(|offer| {
+                let at = self
+                    .offers
+                    .iter()
+                    .find(|(old, _)| old.id == offer.id)
+                    .map_or_else(local_now, |(_, at)| *at);
+                (offer, at)
+            })
+            .collect();
     }
 
-    pub fn offer(&self) -> Option<&HistoryOffer> {
-        self.offer.as_ref()
+    pub fn offer(&self, id: u64) -> Option<&HistoryOffer> {
+        self.offers
+            .iter()
+            .find(|(offer, _)| offer.id == id)
+            .map(|(offer, _)| offer)
     }
 
     /// The footer names the update step; clicking it opens the update card in Settings.
@@ -998,14 +1036,12 @@ impl HistoryPage {
                 revision: entry.revision,
             }))
             .collect();
-        if self.accepts_kind("file")
-            && let (Some(offer), Some(at)) = (&self.offer, self.offer_at)
-        {
-            events.push(EventRef {
+        if self.accepts_kind("file") {
+            events.extend(self.offers.iter().map(|(offer, at)| EventRef {
                 key: Key::Offer(offer.id),
-                at,
+                at: *at,
                 revision: offer_revision(offer),
-            });
+            }));
         }
         stream::build(entries, &events, self.filter)
     }
@@ -1472,10 +1508,9 @@ impl HistoryPage {
                     && self.send_mark_for(id) != Some(SendMark::Sending)
             }
             HistoryAction::Enable(source) => !self.list(source).enabled,
-            HistoryAction::RespondToOffer { id, .. } => self
-                .offer
-                .as_ref()
-                .is_some_and(|offer| offer.id == id && !offer.busy),
+            HistoryAction::RespondToOffer { id, .. } => {
+                self.offer(id).is_some_and(|offer| !offer.busy)
+            }
             HistoryAction::FileHint(a) => self.current_file_hint().is_some_and(|hint| {
                 hint.action() == a
                     || a == FileHintAction::Dismiss
@@ -1510,7 +1545,9 @@ impl HistoryPage {
                 card(id).is_some_and(|card| card.action() == Some(CardAction::UpdateShortcut))
             }
             HistoryAction::Retry => self.status.can_retry,
-            HistoryAction::ResumeSync => self.status.pause.is_some(),
+            HistoryAction::ResumeSync => {
+                matches!(self.status.sync_banner, Some(SyncBanner::Paused(_)))
+            }
             HistoryAction::OpenSettings | HistoryAction::ChangeReceiveFolder => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
             HistoryAction::Clear(_) => false,

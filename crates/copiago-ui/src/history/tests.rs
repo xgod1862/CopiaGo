@@ -559,7 +559,7 @@ fn paused_banner_is_immediate_and_stale_resume_clicks_are_ignored() {
     let target = HistoryTarget::Action(HistoryAction::ResumeSync);
     let text = message!("自动同步已暂停，直到手动恢复");
     page.set_status(HistoryStatus {
-        pause: Some(text.clone()),
+        sync_banner: SyncBanner::for_phones(Some(text.clone()), [false].into_iter()),
         connection: Status::Reconnecting,
         can_retry: true,
         ..Default::default()
@@ -569,6 +569,31 @@ fn paused_banner_is_immediate_and_stale_resume_clicks_are_ignored() {
     assert_eq!(page.activate(target, now), Some(HistoryAction::ResumeSync));
     page.set_status(HistoryStatus::default());
     assert_eq!(page.activate(target, now), None);
+}
+
+#[test]
+fn resuming_waits_for_every_online_baseline_without_offering_resume_again() {
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let status = |online: &[bool]| HistoryStatus {
+        sync_banner: SyncBanner::for_phones(None, online.iter().copied()),
+        connection: Status::Connected,
+        ..Default::default()
+    };
+    page.set_status(status(&[true, false]));
+    assert_eq!(
+        page.banner(now).unwrap().text,
+        SyncBanner::Resuming.message()
+    );
+    assert_eq!(
+        page.activate(HistoryTarget::Action(HistoryAction::ResumeSync), now),
+        None
+    );
+    for online in [&[true, true][..], &[true], &[]] {
+        // The second phone acknowledged, disconnected, or all phones left.
+        page.set_status(status(online));
+        assert!(page.banner(now).is_none());
+    }
 }
 
 #[test]
@@ -792,14 +817,33 @@ fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
         ..Default::default()
     });
     page.upsert_card(card(7, false, false, vec![row(RowState::Failed)]));
-    page.set_offer(Some(HistoryOffer {
-        id: 9,
-        name: "sample.txt".into(),
-        metadata: String::new(),
-        reason: Message::new(""),
-        busy: false,
-        percent: None,
-    }));
+    page.set_offers(vec![
+        HistoryOffer {
+            id: 8,
+            name: "already-downloaded.txt".into(),
+            metadata: String::new(),
+            reason: Message::new(""),
+            busy: false,
+            downloaded: true,
+            percent: None,
+        },
+        HistoryOffer {
+            id: 9,
+            name: "sample.txt".into(),
+            metadata: String::new(),
+            reason: Message::new(""),
+            busy: false,
+            downloaded: false,
+            percent: None,
+        },
+    ]);
+    for id in [8, 9] {
+        let action = HistoryAction::RespondToOffer { id, accept: true };
+        assert_eq!(
+            page.activate(HistoryTarget::Action(action), now),
+            Some(action)
+        );
+    }
     page.activate(HistoryTarget::Content(ContentFilter::Text), now);
     assert!(page.stream().is_empty());
     assert_eq!(page.upload_without_card(), Some(7));
@@ -813,6 +857,7 @@ fn file_events_follow_both_filters_and_hidden_uploads_remain_cancellable() {
         page.activate(HistoryTarget::Filter(source), now);
         let items = page.stream();
         assert_eq!(items.iter().any(|item| item.key == Key::Batch(1)), batch);
+        assert_eq!(items.iter().any(|item| item.key == Key::Offer(8)), incoming);
         assert_eq!(items.iter().any(|item| item.key == Key::Offer(9)), incoming);
     }
 }

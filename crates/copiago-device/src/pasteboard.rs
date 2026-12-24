@@ -196,7 +196,7 @@ impl PasteboardState {
         let file = matches!(item, SetItem::File { .. });
         let (change, result) = set_with_timeout(backend, item).await;
         if change.is_some() || result.is_ok() {
-            self.finish_push(change, file);
+            self.finish_push(change, file, self.baseline);
         }
         result
     }
@@ -239,23 +239,29 @@ impl PasteboardState {
         Ok(item)
     }
 
-    fn finish_push(&mut self, change: Option<PasteboardChange>, file: bool) {
-        // A successful file SET supersedes any earlier text/image fingerprint.
-        // The same text copied again on the phone must invalidate paste hints.
+    fn finish_push(&mut self, change: Option<PasteboardChange>, file: bool, baseline: SyncEpoch) {
+        // Even a SET from before resume can echo after it. Keep that identity
+        // independently of which pasteboard snapshot we now consider current.
         if file {
             self.last_push = None;
+        }
+        if let Some(own) = change.as_ref().filter(|own| own.nonce.is_some()) {
+            self.confirmed = true;
+            if self.recent_writes.len() >= 8 {
+                self.recent_writes.pop_front();
+            }
+            self.recent_writes.push_back((own.clone(), Instant::now()));
+        }
+        // Verification or a shortcut reply can arrive after a newer baseline.
+        // Rewinding it would expose the copy made during the pause.
+        if self.baseline != baseline {
+            return;
+        }
+        if file {
             self.remote_shown = false;
         }
-        if let Some(change) = change {
-            if change.nonce.is_some() {
-                self.confirmed = true;
-                if self.recent_writes.len() >= 8 {
-                    self.recent_writes.pop_front();
-                }
-                self.recent_writes
-                    .push_back((change.clone(), Instant::now()));
-            }
-            self.last_change = Some(change);
+        if change.is_some() {
+            self.last_change = change;
         }
     }
 
@@ -483,7 +489,8 @@ async fn watch_updates(
     let mut probing = false;
 
     let mut writing_file = false;
-    let mut writing_epoch = epoch;
+    let mut writing_baseline = state.baseline;
+    let mut manual_set = false;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     let mut retry = None;
     let mut failures = 0;
@@ -491,7 +498,10 @@ async fn watch_updates(
         tokio::select! {
             _ = updates.changed() => {
                 epoch = *updates.borrow_and_update();
-                state.last_push = None;
+                // A manual SET still in flight can be read back before its reply.
+                if !manual_set {
+                    state.last_push = None;
+                }
                 // Each read owns a private service connection. Drop any pending
                 // RESOLVE, but leave the notification, upload and explicit lanes up.
                 reading.set(None.into());
@@ -525,9 +535,10 @@ async fn watch_updates(
                 if change.is_some() || matches!(result, Ok(_) | Err(PasteboardError::RequestTimeout | PasteboardError::ShortcutRejected | PasteboardError::ShortcutUnconfirmed | PasteboardError::FileSuperseded | PasteboardError::FileVerificationFailed)) {
                     writes += 1;
                 }
-                if (writing_file || writing_epoch == epoch) && (change.is_some() || result.is_ok()) {
-                    state.finish_push(change, writing_file);
+                if change.is_some() || result.is_ok() {
+                    state.finish_push(change, writing_file, writing_baseline);
                 }
+                manual_set = false;
                 writing_file = false;
                 if emit(DeviceEvent::PushResult(id, result)).is_break() {
                     return Ok(None);
@@ -709,8 +720,7 @@ async fn watch_updates(
                 if writer.is_some() =>
             {
                 let (clip, id, auto) = command.into_push();
-                writing_epoch = sync.current();
-                if auto.is_some_and(|started| !writing_epoch.accepts(started)) {
+                if auto.is_some_and(|started| !sync.current().accepts(started)) {
                     if emit(DeviceEvent::PushResult(
                         id,
                         Err(PasteboardError::FileCancelled),
@@ -723,7 +733,9 @@ async fn watch_updates(
                 }
                 match state.begin_push(clip, id) {
                     Ok(item) => {
+                        writing_baseline = state.baseline;
                         writing_file = matches!(item, SetItem::File { .. });
+                        manual_set = auto.is_none() && !writing_file;
                         if writing_file
                             && let Some(id) = id
                             && emit(DeviceEvent::FileWriteStarted(id)).is_break()

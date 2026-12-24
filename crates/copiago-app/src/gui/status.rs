@@ -86,6 +86,15 @@ impl Host<'_> {
         {
             return;
         }
+        if event.is_observation()
+            && !self
+                .pause
+                .control
+                .current()
+                .accepts(self.phone.incoming_epoch)
+        {
+            return;
+        }
         if self.phone.outgoing.observe_device_event(&event) {
             self.images.cancel_phone(self.phone.key);
         }
@@ -98,6 +107,7 @@ impl Host<'_> {
         }
 
         match event {
+            DeviceEvent::SyncBoundary(epoch) => self.phone.incoming_epoch = epoch,
             DeviceEvent::WifiAttempt { summary, error } => {
                 let outcome = match error {
                     Some(copiago_device::WifiProbeError::NoEndpoint) => WifiOutcome::NoEndpoint,
@@ -204,9 +214,9 @@ impl Host<'_> {
                 }
                 self.set_status(notice, StatusTone::Warning);
             }
-            DeviceEvent::FileOffer(offer) => {
+            DeviceEvent::FileOffer(offer, observed_at) => {
                 self.invalidate_paste();
-                self.on_file_offer(offer);
+                self.on_file_offer(offer, observed_at);
             }
             DeviceEvent::UploadProgress(id, progress) => {
                 self.phone.sender.update_upload(id, progress)
@@ -519,7 +529,11 @@ impl Host<'_> {
         };
         self.tray.set_icon_state(icon);
         let default = connection.default_detail();
-        let tooltip = if matches!(
+        let pause = self.pause.banner(self.phone.settings.settings().pc_history);
+        self.tray.set_paused(pause.is_some());
+        let tooltip = if let Some(status) = &pause {
+            status.render(language)
+        } else if matches!(
             connection.progress,
             Some((copiago_core::ddi::DdiStage::Download, _))
         ) {
@@ -539,6 +553,7 @@ impl Host<'_> {
         self.tray.set_tooltip(&title);
         self.tray.set_has_latest(self.clipboard_sync.has_pending());
         self.history_page.set_status(HistoryStatus {
+            pause,
             connection: if connected {
                 copiago_ui::components::Status::Connected
             } else {

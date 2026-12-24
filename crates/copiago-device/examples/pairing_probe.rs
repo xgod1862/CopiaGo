@@ -69,7 +69,7 @@ mod windows {
         let cleared = Cell::new(false);
         let result = Cell::new(Err("device worker stopped"));
         runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(125), run_device(&root, options, &mut commands, (), |event| {
+            tokio::time::timeout(Duration::from_secs(125), run_device(&root, options.clone(), &mut commands, (), |event| {
                 let elapsed = started.elapsed().as_millis();
                 let completion = match event {
                     DeviceEvent::Status(ConnState::Pairing, _) => {

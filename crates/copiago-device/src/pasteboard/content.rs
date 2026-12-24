@@ -266,7 +266,9 @@ impl Snapshot {
             self.log_types("event=pasteboard_types");
         }
         let event = match clip {
-            Some(Clip::File(offer)) => Some(DeviceEvent::FileOffer(offer)),
+            Some(Clip::File(offer)) => {
+                Some(DeviceEvent::FileOffer(offer, std::time::Instant::now()))
+            }
             Some(clip) => Some(DeviceEvent::Clip {
                 clip,
                 while_disconnected: false,

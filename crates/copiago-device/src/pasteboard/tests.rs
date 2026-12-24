@@ -452,7 +452,7 @@ async fn files_use_threshold_and_keep_offer_identity() {
                 ),
         )
         .await;
-        let Some(DeviceEvent::FileOffer(offer)) = update.event else {
+        let Some(DeviceEvent::FileOffer(offer, _)) = update.event else {
             panic!("expected a file offer");
         };
         assert_eq!(offer.uti, PDF);
@@ -515,7 +515,7 @@ async fn file_description_races_leave_newer_changes_visible_to_the_next_poll() {
             Language::ZhCn,
             |event| match event {
                 DeviceEvent::Status(..) => ControlFlow::Continue(()),
-                DeviceEvent::FileOffer(offer) => {
+                DeviceEvent::FileOffer(offer, _) => {
                     assert!(offer.change == expected_change);
                     assert_eq!(offer.data.as_deref(), Some(b"matching".as_slice()));
                     ControlFlow::Break(())
@@ -726,6 +726,145 @@ fn timed_commands(
         sleep_until(started + Duration::from_millis(millis)).await;
         commands.pop_front().map(|(_, command)| command)
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_cancels_slow_read_and_rebases_before_draining_deferred_notifications() {
+    let mut state = PasteboardState::default();
+    let sync = state.sync.clone();
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "baseline"))
+        .answer(PullPolicy::AllPromised, snapshot(2, &[TEXT], []))
+        .delay(PullPolicy::PromiseSecondary, 10, text_at(2, "late"))
+        .answer(PullPolicy::AllPromised, text_at(3, "paused"))
+        // Resume plus a pending notification: never request a file description.
+        .answer(PullPolicy::AllPromised, snapshot(4, &[FILE_DESCRIPTOR], []))
+        .answer(PullPolicy::AllPromised, snapshot(4, &[FILE_DESCRIPTOR], []))
+        .answer(PullPolicy::AllPromised, snapshot(5, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(5, "next"));
+    let started = Instant::now();
+    let mut times = VecDeque::from([10, 50, 100, 150]);
+    let mut ready = false;
+    watch(
+        &mut backend,
+        async || {
+            let Some(ms) = times.pop_front() else {
+                return pending().await;
+            };
+            sleep_until(started + Duration::from_millis(ms)).await;
+            match ms {
+                50 => sync.set_paused(true),
+                100 => sync.set_paused(false),
+                _ => (),
+            }
+            Ok(NOTIFICATIONS[0].into())
+        },
+        false,
+        || Language::ZhCn,
+        &mut state,
+        async |_| pending().await,
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => (),
+                DeviceEvent::SyncBoundary(epoch) => {
+                    assert!(sync.current().accepts(epoch));
+                    ready = true;
+                }
+                event => {
+                    assert!(ready);
+                    assert_clip(Some(event), Clip::Text("next".into()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_while_offline_ignores_old_commands_and_reconnect_snapshot_but_allows_manual_io() {
+    let mut state = PasteboardState {
+        last_change: text_at(1, "before").change,
+        ..Default::default()
+    };
+    let before = state.sync.current();
+    state.sync.set_paused(true);
+    state.sync.set_paused(false);
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(2, "private"))
+        .expect_set(SetItem::Text("manual".into()), Duration::ZERO, Ok(None))
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "next"));
+    let started = Instant::now();
+    let mut results = Vec::new();
+    watch(
+        &mut backend,
+        async || {
+            sleep(Duration::from_millis(100)).await;
+            Ok(NOTIFICATIONS[0].into())
+        },
+        true,
+        || Language::ZhCn,
+        &mut state,
+        timed_commands(
+            started,
+            vec![
+                (
+                    10,
+                    DeviceCommand::AutoPush(Clip::Text("old".into()), Some(1), before),
+                ),
+                (
+                    20,
+                    DeviceCommand::Push(Clip::Text("manual".into()), Some(2)),
+                ),
+            ],
+        ),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) | DeviceEvent::SyncBoundary(_) => (),
+                DeviceEvent::PushResult(Some(id), result) => results.push((id, result.is_ok())),
+                event => {
+                    assert_clip(Some(event), Clip::Text("next".into()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(results, [(1, false), (2, true)]);
+    backend.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_worker_only_downloads_confirmed_files() {
+    let sync = SyncControl::default();
+    let before = sync.current();
+    sync.set_paused(true);
+    let offer = FileOffer {
+        name: "sample.pdf".into(),
+        uti: "com.adobe.pdf".into(),
+        size: 1,
+        change: None,
+        data: None,
+    };
+    let backend = FakeBackend::new().expect_fetch(
+        offer.clone(),
+        Duration::ZERO,
+        FileTransferError::Truncated,
+    );
+    let (tx, _) = mpsc::unbounded_channel();
+    let (backend, _, result) =
+        fetch_lane(backend, offer.clone(), 1, tx.clone(), &sync, Some(before)).await;
+    assert!(matches!(result, Err(FileTransferError::OfferExpired)));
+    let (backend, _, result) = fetch_lane(backend, offer, 2, tx, &sync, None).await;
+    assert!(matches!(result, Err(FileTransferError::Truncated)));
+    backend.verify();
 }
 
 #[tokio::test(start_paused = true)]

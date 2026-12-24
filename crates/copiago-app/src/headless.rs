@@ -28,7 +28,11 @@ use crate::{
     VERSION,
     clipboard::{ClipboardSync, PhoneClip, PushQueueError, superseded},
     launch::Launch,
-    window::{ConsoleControl, NetworkNotifications, PowerNotifications, Window, WindowEvent},
+    pause::{Pause, SyncPause},
+    window::{
+        self, ConsoleControl, DesktopMessage, NetworkNotifications, PowerNotifications, Window,
+        WindowEvent,
+    },
     worker::DeviceWorker,
 };
 
@@ -57,7 +61,9 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
         );
     }
     let settings = Settings::load(&data_dir);
+    let pause = SyncPause::load(&data_dir);
     let options = DeviceRunOptions {
+        sync: pause.control.clone(),
         language: settings.language.resolve(),
         ..DeviceRunOptions::default()
     };
@@ -78,7 +84,12 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
     );
     log.event(
         "ready",
-        format_args!("pull={} push={}", settings.pull, settings.push),
+        format_args!(
+            "pull={} push={} paused={}",
+            settings.pull,
+            settings.push,
+            pause.control.current().paused()
+        ),
     );
 
     let (dispatch, events) = mpsc::channel();
@@ -93,7 +104,7 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
             data_dir.clone(),
             DeviceRunOptions {
                 phone_key: Some(key),
-                ..options
+                ..options.clone()
             },
             window.waker(),
             dispatch.clone(),
@@ -104,15 +115,22 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
             Peer {
                 worker,
                 online: false,
-                outgoing: ClipboardSync::new(settings.clone(), 0),
+                incoming_epoch: Default::default(),
+                outgoing: {
+                    let mut outgoing = ClipboardSync::new(settings.clone(), 0);
+                    outgoing.set_epoch(pause.control.current(), 0);
+                    outgoing
+                },
                 pending_offer: PendingOffer::default(),
                 target_epoch: 0,
                 downloads: HashMap::new(),
             },
         );
     }
-    let sync = ClipboardSync::new(settings, clipboard.sequence_number());
+    let mut sync = ClipboardSync::new(settings, clipboard.sequence_number());
+    sync.set_epoch(pause.control.current(), clipboard.sequence_number());
     let mut host = Host {
+        pause,
         clipboard,
         sync,
         peers,
@@ -132,6 +150,7 @@ fn start(launch: Launch, log: &Log) -> Result<(), HostError> {
 }
 
 struct Host<'a> {
+    pause: SyncPause,
     clipboard: Clipboard,
     sync: ClipboardSync,
     peers: HashMap<i64, Peer>,
@@ -142,6 +161,7 @@ struct Host<'a> {
 struct Peer {
     worker: DeviceWorker,
     online: bool,
+    incoming_epoch: copiago_device::SyncEpoch,
     outgoing: ClipboardSync,
     pending_offer: PendingOffer,
     target_epoch: u64,
@@ -151,10 +171,28 @@ struct Peer {
 
 impl Host<'_> {
     fn message_loop(&mut self, window: &Window) -> Result<(), HostError> {
-        while let Some(event) = window
-            .next_event()
-            .map_err(|error| HostError::os("get_message", error))?
-        {
+        loop {
+            if self.pause.policy.expired(std::time::SystemTime::now()) {
+                let sequence = self.clipboard.sequence_number();
+                self.pause.set(Pause::Off);
+                let epoch = self.pause.control.current();
+                self.sync.set_epoch(epoch, sequence);
+                for peer in self.peers.values_mut() {
+                    peer.outgoing.set_epoch(epoch, sequence);
+                }
+                self.log.event("sync_resumed", format_args!(""));
+            }
+            let Some(event) = window.take_event() else {
+                match window::next_message(None, self.pause.policy.deadline())
+                    .map_err(|error| HostError::os("get_message", error))?
+                {
+                    DesktopMessage::Native(message) => window::dispatch(&message),
+                    DesktopMessage::Quit => break,
+                    DesktopMessage::Timeout => (),
+                    DesktopMessage::Activate => unreachable!(),
+                }
+                continue;
+            };
             match event {
                 WindowEvent::Clipboard => self.on_windows_clipboard(),
                 WindowEvent::Device => {
@@ -190,7 +228,8 @@ impl Host<'_> {
                         return Err(HostError::new("device_thread_exited"));
                     }
                 }
-                WindowEvent::Close | WindowEvent::Tray(..) | WindowEvent::Update => {}
+                WindowEvent::Close => break,
+                WindowEvent::Tray(..) | WindowEvent::Update => {}
                 WindowEvent::FileAnswer => {
                     if let Some(answer) = self
                         .file_answers
@@ -271,8 +310,12 @@ impl Host<'_> {
         });
     }
     fn on_device_event(&mut self, peer: &mut Peer, event: DeviceEvent) {
+        if event.is_observation() && !self.pause.control.current().accepts(peer.incoming_epoch) {
+            return;
+        }
         peer.outgoing.observe_device_event(&event);
         match event {
+            DeviceEvent::SyncBoundary(epoch) => peer.incoming_epoch = epoch,
             DeviceEvent::Status(ConnState::Connected { wireless }, _) => {
                 peer.online = true;
                 let transport = if wireless { "wifi" } else { "usb" };
@@ -324,7 +367,7 @@ impl Host<'_> {
                 self.log
                     .event("push_failed", format_args!("reason={error}"));
             }
-            DeviceEvent::FileOffer(offer) => self.on_file_offer(peer, offer),
+            DeviceEvent::FileOffer(offer, _) => self.on_file_offer(peer, offer),
             DeviceEvent::UploadProgress(..) | DeviceEvent::UploadResult(..) => {}
             DeviceEvent::FileProgress(id, progress) => self.log.event(
                 "file_progress",

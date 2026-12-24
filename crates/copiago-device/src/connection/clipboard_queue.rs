@@ -30,7 +30,12 @@ impl ClipboardQueue {
         }
     }
 
-    pub(super) fn send_push(&self, mut clip: Clip, id: Option<u64>) -> Result<(), PasteboardError> {
+    pub(super) fn send_push(
+        &self,
+        mut clip: Clip,
+        id: Option<u64>,
+        auto: Option<crate::SyncEpoch>,
+    ) -> Result<(), PasteboardError> {
         release_cancelled(&mut clip);
         let bytes = charge(&clip);
         let mut pending = self.pending.borrow_mut();
@@ -48,18 +53,27 @@ impl ClipboardQueue {
         if bytes > self.limit - pending.bytes {
             return Err(PasteboardError::PushBusy);
         }
-        pending.commands.push_back(DeviceCommand::Push(clip, id));
+        pending.commands.push_back(match auto {
+            Some(epoch) => DeviceCommand::AutoPush(clip, id, epoch),
+            None => DeviceCommand::Push(clip, id),
+        });
         pending.bytes += bytes;
         self.incoming.notify_one();
         Ok(())
     }
 
     // ActiveSession limits file commands to one outstanding request separately.
-    pub(super) fn send_offer(&self, offer: FileOffer, id: u64, epoch: u64) {
-        self.pending
-            .borrow_mut()
-            .commands
-            .push_back(DeviceCommand::FetchOffer(offer, id, epoch));
+    pub(super) fn send_offer(
+        &self,
+        offer: FileOffer,
+        id: u64,
+        epoch: u64,
+        auto: Option<crate::SyncEpoch>,
+    ) {
+        self.pending.borrow_mut().commands.push_back(match auto {
+            Some(sync) => DeviceCommand::AutoFetchOffer(offer, id, epoch, sync),
+            None => DeviceCommand::FetchOffer(offer, id, epoch),
+        });
         self.incoming.notify_one();
     }
 
@@ -85,7 +99,7 @@ impl ClipboardQueue {
             return pending.upload.take();
         }
         let command = pending.commands.pop_front()?;
-        if let DeviceCommand::Push(clip, _) = &command {
+        if let DeviceCommand::Push(clip, _) | DeviceCommand::AutoPush(clip, ..) = &command {
             // The active SET owns this item, so its storage is no longer queued.
             pending.bytes -= charge(clip);
         }
@@ -141,12 +155,14 @@ mod tests {
         let queue = ClipboardQueue::new(2 * charge(&file(FileWrite::default())) + 2048);
         for id in 1..=2 {
             let write = FileWrite::default();
-            queue.send_push(file(write.clone()), Some(id)).unwrap();
+            queue
+                .send_push(file(write.clone()), Some(id), None)
+                .unwrap();
             assert!(write.cancel());
         }
         assert!(queue.pop(true).is_none());
         queue
-            .send_push(file(FileWrite::default()), Some(3))
+            .send_push(file(FileWrite::default()), Some(3), None)
             .unwrap();
         for id in 1..=3 {
             let Some(DeviceCommand::Push(Clip::OutboundFile { bytes, write, .. }, Some(actual))) =
@@ -170,15 +186,17 @@ mod tests {
             bytes,
             uti: "public.png".into(),
         };
-        queue.send_push(image, None).unwrap();
+        queue.send_push(image, None, None).unwrap();
         assert_eq!(
-            queue.send_push(Clip::Text("next".into()), None),
+            queue.send_push(Clip::Text("next".into()), None, None),
             Err(PasteboardError::PushBusy),
         );
         assert!(
             matches!(queue.recv(false).await, DeviceCommand::Push(Clip::Image { bytes, .. }, None) if bytes == [1])
         );
-        queue.send_push(Clip::Text("next".into()), None).unwrap();
+        queue
+            .send_push(Clip::Text("next".into()), None, None)
+            .unwrap();
         assert!(
             matches!(queue.recv(false).await, DeviceCommand::Push(Clip::Text(text), None) if text == "next")
         );
@@ -188,10 +206,10 @@ mod tests {
     async fn deferred_clipboard_traffic_allows_only_the_upload_lane_to_advance() {
         let queue = ClipboardQueue::new(2048);
         queue
-            .send_push(Clip::Text("first".into()), Some(1))
+            .send_push(Clip::Text("first".into()), Some(1), None)
             .unwrap();
         queue
-            .send_push(Clip::Text("second".into()), Some(2))
+            .send_push(Clip::Text("second".into()), Some(2), None)
             .unwrap();
         assert!(queue.pop(true).is_none());
         let (stop, cancel) = tokio::sync::oneshot::channel();

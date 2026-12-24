@@ -68,7 +68,7 @@ fn enqueue(phones: &mut [Phone], from: Option<usize>, outgoing: Clip) -> Vec<usi
 }
 
 fn take(phone: &mut Phone) -> Clip {
-    let DeviceCommand::Push(clip, None) = phone.rx.try_recv().unwrap() else {
+    let DeviceCommand::AutoPush(clip, None, _) = phone.rx.try_recv().unwrap() else {
         panic!("expected an automatic push");
     };
     clip

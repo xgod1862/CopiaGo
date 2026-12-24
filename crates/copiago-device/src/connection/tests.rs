@@ -242,10 +242,10 @@ async fn queued_file_offer_cannot_follow_a_target_change() {
         change: None,
     };
     assert_eq!(
-        session.queue_file(offer.clone(), 7, 0),
+        session.queue_file(offer.clone(), 7, 0, None),
         Err(FileTransferError::Disconnected)
     );
-    assert_eq!(session.queue_file(offer, 8, 1), Ok(()));
+    assert_eq!(session.queue_file(offer, 8, 1, None), Ok(()));
     assert!(matches!(
         session.commands.recv(false).await,
         DeviceCommand::FetchOffer(_, 8, 1)

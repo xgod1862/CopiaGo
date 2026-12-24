@@ -110,6 +110,7 @@ impl FileCopy {
 
 struct Transfer {
     id: u64,
+    automatic: bool,
     name: String,
     change: Option<PasteboardChange>,
     replaced: bool,
@@ -235,6 +236,13 @@ impl FileUi {
         Some(progress.status(&active.name))
     }
 
+    /// Drop unconfirmed offers and invalidate automatic results, including a
+    /// file already being decoded. A confirmed transfer retains its owner.
+    pub(super) fn stop_automatic(&mut self) -> Option<u64> {
+        self.waiting = None;
+        self.active.take_if(|t| t.automatic).map(|t| t.id)
+    }
+
     pub fn clear(&mut self) {
         self.waiting = None;
         self.active = None;
@@ -252,6 +260,11 @@ struct PendingPush {
     started: Instant,
 }
 impl PushTracker {
+    pub(super) fn stop_automatic(&mut self) {
+        self.pending
+            .retain(|_, push| push.row.is_some() || push.delivery.is_some());
+    }
+
     pub(super) fn interrupt(&mut self, reason: &'static str) {
         for (id, pending) in self.pending.drain() {
             diagnostic::event(format_args!(
@@ -315,6 +328,7 @@ impl Host<'_> {
         let targets = self.online_keys();
         let observed_at = now;
         if let Some(reader) = self.clipboard.image_reader() {
+            let epoch = self.pause.control.current();
             let revision = self.images.history_revision(Source::Pc);
             self.images.submit(
                 Operation::ReadWindows,
@@ -332,6 +346,11 @@ impl Host<'_> {
                 move |host, (read, thumbnail), now| {
                     if !superseded(sequence, host.clipboard.sequence_number()) {
                         let record = record && host.images.history_revision(Source::Pc) == revision;
+                        let targets = if host.pause.control.current().accepts(epoch) {
+                            targets
+                        } else {
+                            Vec::new()
+                        };
                         host.finish_windows_copy(
                             read,
                             record,
@@ -371,7 +390,7 @@ impl Host<'_> {
                     "event=pc_read_failed {}",
                     error.diagnostic_fields()
                 ));
-                if self.clipboard_sync.auto_push() {
+                if !targets.is_empty() && self.clipboard_sync.auto_push() {
                     self.set_status(clipboard_read_error(&error), StatusTone::Warning);
                 }
                 return;
@@ -383,7 +402,9 @@ impl Host<'_> {
             }
             return;
         }
-        if let Some(kind) = self.clipboard_sync.push_filtered(&read) {
+        if !targets.is_empty()
+            && let Some(kind) = self.clipboard_sync.push_filtered(&read)
+        {
             diagnostic::event(format_args!("event=push_filtered kind={}", kind.as_str()));
             self.explain(message!(
                 "电脑上复制了{kind}，但设置中未开启「{kind}」同步到 iPhone。如需同步，请在设置的「自动同步到 iPhone」中勾选「{kind}」",
@@ -401,7 +422,7 @@ impl Host<'_> {
                 self.redraw(now);
             }
         }
-        if action.push {
+        if action.push && !targets.is_empty() {
             self.broadcast_to(action.clip, action.kind, None, None, targets);
         }
     }
@@ -1274,12 +1295,19 @@ impl Host<'_> {
         Ok(())
     }
 
-    pub(super) fn on_file_offer(&mut self, offer: FileOffer) {
+    pub(super) fn on_file_offer(&mut self, offer: FileOffer, observed_at: Instant) {
         if !self.phone.offer.observe_offer(offer.change.as_ref()) {
             return;
         }
         self.clear_waiting_offer();
-        self.consider_offer(offer, None);
+        self.consider_offer(offer, |host| FileCopy {
+            pending: host.images.begin_auto_file(
+                &mut host.clipboard_sync,
+                host.clipboard.sequence_number(),
+                observed_at,
+            ),
+            history: host.file_history(),
+        });
     }
 
     fn file_history(&self) -> Option<(u64, u64)> {
@@ -1292,14 +1320,8 @@ impl Host<'_> {
         })
     }
 
-    fn begin_file_copy(&mut self) -> FileCopy {
-        FileCopy {
-            pending: self.images.begin_copy(self.clipboard.sequence_number()),
-            history: self.file_history(),
-        }
-    }
-
-    fn consider_offer(&mut self, offer: FileOffer, mut auto: Option<FileCopy>) {
+    fn consider_offer(&mut self, offer: FileOffer, reserve: impl FnOnce(&mut Self) -> FileCopy) {
+        let mut auto = None;
         let bytes = offer.size;
         let decision = self.clipboard_sync.decide_offer(bytes);
         let reason = match decision {
@@ -1324,11 +1346,12 @@ impl Host<'_> {
                 return;
             }
             OfferDecision::Receive => {
-                let copy = auto.get_or_insert_with(|| self.begin_file_copy());
+                let copy = reserve(self);
                 if self.phone.offer.active.is_none() {
-                    self.fetch_file(offer, None, *copy);
+                    self.fetch_file(offer, None, copy);
                     return;
                 }
+                auto = Some(copy);
                 message!("同步中…")
             }
             OfferDecision::Confirm(Confirmation::AutoSyncOff) => {
@@ -1370,7 +1393,7 @@ impl Host<'_> {
             id: self.phone.offer.allocate_id(),
             offer,
             reason,
-            auto: auto.filter(|_| decision == OfferDecision::Receive),
+            auto,
         });
     }
 
@@ -1390,7 +1413,12 @@ impl Host<'_> {
         }
         let waiting = self.phone.offer.waiting.take().unwrap();
         if accept {
-            let copy = self.begin_file_copy();
+            let copy = FileCopy {
+                pending: self
+                    .images
+                    .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number()),
+                history: self.file_history(),
+            };
             self.fetch_file(waiting.offer, Some(waiting.id), copy);
         } else {
             self.set_status(
@@ -1406,6 +1434,7 @@ impl Host<'_> {
     }
 
     fn fetch_file(&mut self, offer: FileOffer, id: Option<u64>, copy: FileCopy) {
+        let automatic = id.is_none();
         let id = id.unwrap_or_else(|| self.phone.offer.allocate_id());
         let name = offer.name.clone();
         let short = short_name(&name);
@@ -1420,11 +1449,16 @@ impl Host<'_> {
             .phone
             .worker
             .commands
-            .try_send(DeviceCommand::FetchOffer(
-                offer,
-                id,
-                self.phone.sender.target_epoch,
-            ))
+            .try_send(if automatic {
+                DeviceCommand::AutoFetchOffer(
+                    offer,
+                    id,
+                    self.phone.sender.target_epoch,
+                    self.pause.control.current(),
+                )
+            } else {
+                DeviceCommand::FetchOffer(offer, id, self.phone.sender.target_epoch)
+            })
             .is_err()
         {
             let notice = message!("iPhone 未连接，无法同步文件");
@@ -1446,6 +1480,7 @@ impl Host<'_> {
         };
         self.phone.offer.active = Some(Transfer {
             id,
+            automatic,
             name,
             change,
             replaced: false,
@@ -1521,7 +1556,8 @@ impl Host<'_> {
             return;
         }
         let name = short_name(&active.name);
-        let record = active.copy.record(self.file_history());
+        let record =
+            !self.pause.control.current().paused() && active.copy.record(self.file_history());
         let result = match result {
             Ok((files, received))
                 if !self
@@ -1673,7 +1709,7 @@ impl Host<'_> {
         {
             // Re-evaluate live settings without treating the delayed file as
             // a new copy. Only manual acceptance starts a fresh sequence.
-            self.consider_offer(waiting.offer, waiting.auto);
+            self.consider_offer(waiting.offer, |_| waiting.auto.unwrap());
         }
     }
 }

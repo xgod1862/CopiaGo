@@ -93,8 +93,10 @@ impl HostSignals for () {
 }
 
 /// Language and setup options for the device worker.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct DeviceRunOptions {
+    /// Share one barrier across all workers belonging to a desktop instance.
+    pub sync: crate::SyncControl,
     /// Desktop pairing identity. None retains the diagnostic single-device mode.
     pub phone_key: Option<i64>,
     pub language: Language,
@@ -111,6 +113,7 @@ pub struct DeviceRunOptions {
 impl Default for DeviceRunOptions {
     fn default() -> Self {
         Self {
+            sync: crate::SyncControl::default(),
             phone_key: None,
             language: LanguagePreference::System.resolve(),
             follow_saved_language: false,
@@ -1006,7 +1009,12 @@ struct ActiveSession<'a> {
 }
 
 impl ActiveSession<'_> {
-    fn queue_push(&self, clip: Clip, id: Option<u64>) -> Result<(), PasteboardError> {
+    fn queue_push(
+        &self,
+        clip: Clip,
+        id: Option<u64>,
+        auto: Option<crate::SyncEpoch>,
+    ) -> Result<(), PasteboardError> {
         if !self.ready.get() {
             return Err(PasteboardError::Disconnected);
         }
@@ -1014,12 +1022,18 @@ impl ActiveSession<'_> {
         {
             return Err(PasteboardError::Disconnected);
         }
-        self.commands.send_push(clip, id)?;
+        self.commands.send_push(clip, id, auto)?;
         self.outstanding_pushes.borrow_mut().push_back(id);
         Ok(())
     }
 
-    fn queue_file(&self, offer: FileOffer, id: u64, epoch: u64) -> Result<(), FileTransferError> {
+    fn queue_file(
+        &self,
+        offer: FileOffer,
+        id: u64,
+        epoch: u64,
+        auto: Option<crate::SyncEpoch>,
+    ) -> Result<(), FileTransferError> {
         if !self.ready.get() || epoch != self.target_epoch {
             return Err(FileTransferError::Disconnected);
         }
@@ -1027,7 +1041,7 @@ impl ActiveSession<'_> {
             return Err(FileTransferError::Busy);
         }
         self.outstanding_file.set(Some(id));
-        self.commands.send_offer(offer, id, epoch);
+        self.commands.send_offer(offer, id, epoch, auto);
         Ok(())
     }
 }
@@ -1166,9 +1180,10 @@ impl Phase<'_> {
             {
                 return Err(Interrupted::UsbDetached);
             }
-            Input::Command(DeviceCommand::Push(clip, id)) => {
+            Input::Command(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..))) => {
+                let (clip, id, auto) = command.into_push();
                 let result = match self {
-                    Self::Session(active) => active.queue_push(clip, id),
+                    Self::Session(active) => active.queue_push(clip, id, auto),
                     _ => Err(PasteboardError::Disconnected),
                 };
                 if result.is_err() {
@@ -1191,9 +1206,12 @@ impl Phase<'_> {
                 };
                 emit_event(emit, DeviceEvent::UploadResult(id, Err(error)))?;
             }
-            Input::Command(DeviceCommand::FetchOffer(offer, id, epoch)) => {
+            Input::Command(
+                command @ (DeviceCommand::FetchOffer(..) | DeviceCommand::AutoFetchOffer(..)),
+            ) => {
+                let (offer, id, epoch, auto) = command.into_offer();
                 let result = match self {
-                    Self::Session(active) => active.queue_file(offer, id, epoch),
+                    Self::Session(active) => active.queue_file(offer, id, epoch, auto),
                     _ => Err(FileTransferError::Disconnected),
                 };
                 if let Err(error) = result {

@@ -87,7 +87,7 @@ async fn primary_text_and_mixed_images_retain_their_original_policies() {
         snapshot(1, types, [(TEXT, inline(b"file contents"))]),
     ))
     .await;
-    let Some(DeviceEvent::FileOffer(offer)) = update.event else {
+    let Some(DeviceEvent::FileOffer(offer, _)) = update.event else {
         panic!("text file must stay a file offer");
     };
     assert_eq!(offer.uti, TEXT);

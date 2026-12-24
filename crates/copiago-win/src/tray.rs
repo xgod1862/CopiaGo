@@ -130,6 +130,7 @@ impl Tray {
             action_message,
             labels: RefCell::new(labels.into()),
             has_latest: Cell::new(false),
+            paused: Cell::new(false),
             menu_open: Cell::new(false),
             notifications: Cell::new(true),
             tooltip: Cell::new(fit_utf16("CopiaGo")),
@@ -211,6 +212,11 @@ impl Tray {
         self.state.has_latest.set(available);
     }
 
+    /// Replace automatic sync choices with a single resume action while paused.
+    pub fn set_paused(&self, paused: bool) {
+        self.state.paused.set(paused);
+    }
+
     pub fn set_notifications_enabled(&self, enabled: bool) {
         self.state.notifications.set(enabled);
     }
@@ -254,6 +260,7 @@ struct State {
     action_message: u32,
     labels: RefCell<menu::Labels>,
     has_latest: Cell<bool>,
+    paused: Cell<bool>,
     menu_open: Cell<bool>,
     notifications: Cell<bool>,
     tooltip: Cell<[u16; 128]>,
@@ -471,7 +478,7 @@ impl State {
             return;
         }
         let labels = self.labels.borrow().clone();
-        let menu = Menu::new(&labels, self.has_latest.get());
+        let menu = Menu::new(&labels, self.has_latest.get(), self.paused.get());
         let action = menu.ok().and_then(|menu| menu.track(window, point));
         self.menu_open.set(false);
         if self.closing.get() {

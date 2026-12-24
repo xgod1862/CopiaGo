@@ -41,6 +41,10 @@ pub struct SourceStamp {
 pub struct Request<R> {
     pub row: Option<R>,
     pub paths: Arc<[PathBuf]>,
+    /// Saved receipts carry only the display name in `paths` until the send
+    /// worker resolves this identity. Never recapture a card link by name.
+    #[cfg(windows)]
+    pub saved: Option<copiago_core::files::local::LocalFile>,
     pub mode: Mode,
     sources: Arc<OnceLock<Vec<SourceStamp>>>,
     /// Pin the direct paste's content for a later ZIP retry without keeping the bytes.
@@ -52,10 +56,19 @@ impl<R> Request<R> {
         Self {
             row,
             paths: paths.into(),
+            #[cfg(windows)]
+            saved: None,
             mode,
             sources: Arc::default(),
             direct_digest: Arc::default(),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn from_saved(file: copiago_core::files::local::LocalFile) -> Self {
+        let mut request = Self::new(None, vec![file.file_name().into()], Mode::Manual);
+        request.saved = Some(file);
+        request
     }
 
     /// A direct paste can fit while its Stored ZIP exceeds the clipboard limit.

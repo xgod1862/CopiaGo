@@ -6,72 +6,107 @@ use copiago_core::{
     files::local::{LocalFile, PinnedPath},
     i18n::{Message, message},
 };
-use copiago_ui::history::{HistoryRowId, StatusTone};
+use copiago_ui::history::{FileTarget, HistoryRowId, StatusTone};
 use std::{sync::mpsc, thread};
+
+/// Retire an open link only when its original identity failed validation.
+#[derive(Debug, PartialEq)]
+pub(super) struct ShellNotice(pub Message, pub Option<FileTarget>);
+
+/// A slow Explorer lookup must not prevent opening a different local file.
+#[derive(Clone, Copy)]
+pub(super) enum ShellAction {
+    Reveal,
+    Open,
+}
 
 pub(super) struct RevealFile {
     wake: WindowWaker,
-    pending: Option<mpsc::Receiver<Option<Message>>>,
+    pending: [Option<mpsc::Receiver<Option<ShellNotice>>>; 2],
 }
 
 impl RevealFile {
     pub(super) fn new(wake: WindowWaker) -> Self {
         Self {
             wake,
-            pending: None,
+            pending: [None, None],
         }
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.iter().any(Option::is_some)
+    }
+
+    /// Repeated clicks need feedback in the current viewport. A history tip
+    /// can be offscreen and would leave a stale busy status in the tray.
+    fn busy_feedback(&self, action: ShellAction) -> Option<Message> {
+        self.pending[action as usize]
+            .as_ref()
+            .map(|_| message!("正在处理上一个文件操作，请稍后重试"))
     }
 
     /// Drain on each UI tick, including the fallback timer for a lost wakeup.
-    pub(super) fn poll(&mut self) -> Option<Message> {
-        let result = match self.pending.as_ref()?.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(shell_failed()),
-            Ok(notice) => notice,
-        };
-        self.pending = None;
-        result
+    pub(super) fn poll(&mut self) -> Option<ShellNotice> {
+        for slot in &mut self.pending {
+            let Some(rx) = slot else { continue };
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => Some(ShellNotice(shell_failed(), None)),
+                Ok(notice) => notice,
+            };
+            *slot = None;
+            if result.is_some() {
+                return result;
+            }
+        }
+        None
     }
 }
 
 impl Host<'_> {
-    pub(super) fn reveal_file(&mut self, row: HistoryRowId) {
-        if self.reveal_file.pending() {
+    pub(super) fn run_file_shell(
+        &mut self,
+        action: ShellAction,
+        work: impl FnOnce() -> Option<ShellNotice> + Send + 'static,
+    ) {
+        if let Some(notice) = self.reveal_file.busy_feedback(action) {
+            self.show_feedback(&notice);
             return;
         }
         let (tx, rx) = mpsc::channel();
         let wake = self.reveal_file.wake;
-        let Some(entry) = self.history_page.entry(row) else {
-            return;
-        };
-        let files = entry.files.iter().map(|item| item.local.clone()).collect();
-
         let worker = thread::Builder::new()
-            .name("copiago-reveal-file".into())
+            .name("copiago-file-shell".into())
             .spawn(move || {
-                let notice = match select_local_files(files) {
-                    Err(error) => Some(error),
-                    Ok(selection) => match copiago_win::dialog::reveal_files(&selection.files) {
-                        Err(_) => Some(shell_failed()),
-                        Ok(()) if selection.skipped => {
-                            Some(message!("仅显示首个可用文件夹中的本机文件，其他文件已跳过"))
-                        }
-                        Ok(()) => None,
-                    },
-                };
-                if tx.send(notice).is_ok() {
+                if tx.send(work()).is_ok() {
                     wake.file_answer();
                 }
             });
         if worker.is_ok() {
-            self.reveal_file.pending = Some(rx);
+            self.reveal_file.pending[action as usize] = Some(rx);
         } else {
             self.set_status(shell_failed(), StatusTone::Warning);
         }
+    }
+
+    pub(super) fn reveal_file(&mut self, row: HistoryRowId) {
+        let Some(entry) = self.history_page.entry(row) else {
+            return;
+        };
+        let files = entry.files.iter().map(|item| item.local.clone()).collect();
+        self.run_file_shell(ShellAction::Reveal, move || {
+            let notice = match select_local_files(files) {
+                Err(error) => error,
+                Ok(selection) => match copiago_win::dialog::reveal_files(&selection.files) {
+                    Err(_) => shell_failed(),
+                    Ok(()) if selection.skipped => {
+                        message!("仅显示首个可用文件夹中的本机文件，其他文件已跳过")
+                    }
+                    Ok(()) => return None,
+                },
+            };
+            Some(ShellNotice(notice, None))
+        });
     }
 }
 
@@ -124,19 +159,47 @@ mod tests {
     };
 
     #[test]
+    fn repeated_clicks_only_show_feedback_until_the_same_action_finishes() {
+        for (busy, available) in [
+            (ShellAction::Reveal, ShellAction::Open),
+            (ShellAction::Open, ShellAction::Reveal),
+        ] {
+            let mut task = RevealFile::new(WindowWaker::default());
+            let (tx, rx) = mpsc::channel();
+            task.pending[busy as usize] = Some(rx);
+            for _ in 0..2 {
+                assert!(task.busy_feedback(busy).is_some());
+                assert!(task.busy_feedback(available).is_none());
+            }
+            tx.send(None).unwrap();
+            assert_eq!(task.poll(), None);
+            assert!(task.busy_feedback(busy).is_none());
+        }
+    }
+
+    #[test]
     fn reveal_file_poll_releases_the_slot_even_without_a_wakeup() {
         let mut task = RevealFile::new(WindowWaker::default());
         let (tx, rx) = mpsc::channel();
-        task.pending = Some(rx);
+        task.pending[ShellAction::Reveal as usize] = Some(rx);
         assert_eq!(task.poll(), None);
         assert!(task.pending());
-        tx.send(Some(unavailable())).unwrap();
-        assert_eq!(task.poll(), Some(unavailable()));
+        // An open result can arrive while Explorer is still waking a drive.
+        let (opened, result) = mpsc::channel();
+        task.pending[ShellAction::Open as usize] = Some(result);
+        opened.send(Some(ShellNotice(unavailable(), None))).unwrap();
+        assert_eq!(task.poll(), Some(ShellNotice(unavailable(), None)));
+        assert!(task.pending());
+        assert!(task.pending[ShellAction::Open as usize].is_none());
+        let target = FileTarget::Card { card: 7, index: 0 };
+        tx.send(Some(ShellNotice(unavailable(), Some(target))))
+            .unwrap();
+        assert_eq!(task.poll(), Some(ShellNotice(unavailable(), Some(target))));
         assert!(!task.pending());
         let (tx, rx) = mpsc::channel();
-        task.pending = Some(rx);
+        task.pending[ShellAction::Open as usize] = Some(rx);
         drop(tx);
-        assert_eq!(task.poll(), Some(shell_failed()));
+        assert_eq!(task.poll(), Some(ShellNotice(shell_failed(), None)));
         assert!(!task.pending());
     }
 

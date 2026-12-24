@@ -359,13 +359,17 @@ impl Host<'_> {
     }
 
     pub(super) fn send_to_phone(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
+        self.send_request(Request::new(row, paths, Mode::Manual));
+    }
+
+    pub(super) fn send_request(&mut self, mut request: Request<HistoryRowId>) {
         let settings = self.phone.settings.settings();
-        let mode = if settings.file_shortcut && settings.unified_file_shortcut {
+        request.mode = if settings.file_shortcut && settings.unified_file_shortcut {
             Mode::Unified
         } else {
             Mode::new(settings.file_shortcut, settings.zip_single_file)
         };
-        self.start_file(Request::new(row, paths, mode), None, None);
+        self.start_file(request, None, None);
     }
 
     fn plan_batch(request: &Request<HistoryRowId>) -> Option<Batch> {
@@ -460,7 +464,10 @@ impl Host<'_> {
             .name("file-send".into())
             .spawn(move || {
                 let mut last = None;
-                let result = if let Some(batch) = batch {
+                let mut request = request;
+                let result = if let Err(error) = resolve_saved(&mut request) {
+                    Err(error)
+                } else if let Some(batch) = batch {
                     batch::prepare(&request, &batch, || tx.is_closed())
                 } else if request.mode == Mode::Unified {
                     Err(PrepareError::Unsupported)
@@ -947,6 +954,21 @@ fn check_local_drive(path: &Path) -> Result<(), PrepareError> {
     if !matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3) {
         return Err(PrepareError::NonLocalDrive);
     }
+    Ok(())
+}
+
+/// Resolve only the worker's copy. Capture the version under the original
+/// identity pin; all recipients, preparation modes and retries recheck it.
+fn resolve_saved(request: &mut Request<HistoryRowId>) -> Result<(), PrepareError> {
+    let Some(file) = &request.saved else {
+        return Ok(());
+    };
+    let pin = file.clone().pin()?;
+    let (_, stamp) = open_local(pin.path(), u64::MAX, false)?;
+    if !request.verify_sources(vec![stamp]) {
+        return Err(PrepareError::Changed);
+    }
+    request.paths = [pin.path().to_owned()].into();
     Ok(())
 }
 

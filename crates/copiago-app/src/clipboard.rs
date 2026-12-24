@@ -371,6 +371,10 @@ impl ClipboardSync {
         self.written_sequence = (sequence != 0).then_some(sequence);
     }
 
+    pub(super) fn receive_folder(&self) -> Option<std::path::PathBuf> {
+        self.settings.receive_folder.clone()
+    }
+
     pub(super) fn decide_offer(&self, size: u64) -> OfferDecision {
         if self.epoch.paused() {
             return OfferDecision::Ignore;

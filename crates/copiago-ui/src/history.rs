@@ -93,6 +93,7 @@ pub enum HistoryAction {
     ResumeSync,
     CancelUpload(u64),
     OpenSettings,
+    ChangeReceiveFolder,
     OpenUpdate,
 }
 
@@ -796,8 +797,7 @@ impl HistoryPage {
         )))
     }
 
-    /// A copy can reuse a single original only if its recorded identity
-    /// was still valid when the history row was loaded.
+    /// The copy worker must revalidate the recorded identity before reuse.
     pub fn single_local_file(
         &self,
         row: HistoryRowId,
@@ -857,11 +857,14 @@ impl HistoryPage {
     /// Shows a notice from the app as a tip in the stream. A notice equal to
     /// the newest tip is not repeated.
     pub fn notice(&mut self, text: Message, tone: Tone) {
-        if self
-            .tips
-            .last()
-            .is_some_and(|entry| entry.tip.text == text && entry.tip.tone == tone)
-        {
+        self.actionable_notice(text, tone, None);
+    }
+
+    /// An optional inline recovery action remains usable with history off.
+    pub fn actionable_notice(&mut self, text: Message, tone: Tone, action: Option<TipAction>) {
+        if self.tips.last().is_some_and(|entry| {
+            entry.tip.text == text && entry.tip.tone == tone && entry.tip.action == action
+        }) {
             return;
         }
         let id = self.event_id();
@@ -870,7 +873,7 @@ impl HistoryPage {
                 id,
                 text,
                 tone,
-                action: None,
+                action,
             },
             local_now(),
         );
@@ -1351,6 +1354,7 @@ impl HistoryPage {
                 let action = match self.tip(id)?.action? {
                     TipAction::Reconnect => HistoryAction::Retry,
                     TipAction::ViewUpdate => HistoryAction::OpenUpdate,
+                    TipAction::ChangeReceiveFolder => HistoryAction::ChangeReceiveFolder,
                 };
                 return self.can_activate(action).then_some(action);
             }
@@ -1459,7 +1463,7 @@ impl HistoryPage {
                 }),
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::ResumeSync => self.status.pause.is_some(),
-            HistoryAction::OpenSettings => true,
+            HistoryAction::OpenSettings | HistoryAction::ChangeReceiveFolder => true,
             HistoryAction::OpenUpdate => self.update.is_some(),
             HistoryAction::Clear(_) => false,
         }

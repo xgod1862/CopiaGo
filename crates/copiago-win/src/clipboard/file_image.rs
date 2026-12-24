@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use copiago_core::files::local::LocalFile;
+use copiago_core::files::local::{LocalFile, PinnedPath};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
 use super::{MAX_IMAGE_BYTES, PreparedImage, prepare_image_write};
@@ -14,6 +14,7 @@ use super::{MAX_IMAGE_BYTES, PreparedImage, prepare_image_write};
 /// File-list publication with an optional bitmap prepared on the image worker.
 pub struct PreparedFiles {
     pub(super) paths: Vec<PathBuf>,
+    _saved: Option<PinnedPath>,
     pub(super) image: Option<(PreparedImage, File)>,
 }
 
@@ -44,7 +45,21 @@ impl PreparedFiles {
     }
 
     pub fn plain(paths: Vec<PathBuf>) -> Self {
-        Self { paths, image: None }
+        Self {
+            paths,
+            image: None,
+            _saved: None,
+        }
+    }
+
+    /// Hold the original file through CF_HDROP publication even when the
+    /// optional bitmap is unavailable. Never fall back to an unchecked path.
+    pub fn saved(file: LocalFile) -> std::io::Result<Self> {
+        let pin = file.clone().pin()?;
+        let mut prepared = Self::from_local(file, None)
+            .unwrap_or_else(|| Self::plain(vec![pin.path().to_owned()]));
+        prepared._saved = Some(pin);
+        Ok(prepared)
     }
 
     /// Revalidate a history target. For snapshots also compare the contents:
@@ -79,6 +94,7 @@ impl PreparedFiles {
         Some(Self {
             paths: vec![path.to_owned()],
             image: Some((image, file)),
+            _saved: None,
         })
     }
 }

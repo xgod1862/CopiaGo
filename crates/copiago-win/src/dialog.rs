@@ -17,9 +17,9 @@ use windows::{
         UI::Shell::{
             Common::COMDLG_FILTERSPEC, FOLDERID_Downloads, FOS_ALLOWMULTISELECT,
             FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
-            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog,
-            IFileOpenDialog, IFileSaveDialog, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
-            SIGDN_FILESYSPATH,
+            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+            FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, KF_FLAG_DEFAULT,
+            SHGetKnownFolderItem, SIGDN_FILESYSPATH,
         },
     },
     core::{HRESULT, HSTRING, PCWSTR},
@@ -89,6 +89,38 @@ fn show(request: &SaveRequest) -> windows::core::Result<Option<PathBuf>> {
     }
 }
 
+/// Run on a dedicated STA thread. The caller validates the selected directory
+/// against local storage and cleanup policy before persisting it.
+pub fn choose_folder(title: &str) -> windows::core::Result<Option<PathBuf>> {
+    let _apartment = Apartment::initialize()?;
+    // SAFETY: All COM objects stay on this initialized thread. The result name
+    // is copied and released with the COM task allocator, including on error.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(&HSTRING::from(title))?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_DONTADDTORECENT
+                | FOS_NODEREFERENCELINKS,
+        )?;
+        if let Err(error) = dialog.Show(None) {
+            return if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(Some(PathBuf::from(path?)))
+    }
+}
+
 /// The caller runs this on a dedicated STA thread. Nothing is added to Recent Items.
 /// An empty selection means the user closed the dialog without pressing Send.
 pub fn choose_files(title: &str, confirm: &str) -> windows::core::Result<Vec<PathBuf>> {
@@ -126,6 +158,13 @@ pub fn choose_files(title: &str, confirm: &str) -> windows::core::Result<Vec<Pat
             })
             .collect()
     }
+}
+
+/// Initialize COM for Shell calls on a worker thread. Keep teardown on
+/// that same thread, even when the operation fails.
+pub fn with_shell<T>(work: impl FnOnce() -> T) -> windows::core::Result<T> {
+    let _apartment = Apartment::initialize()?;
+    Ok(work())
 }
 
 struct Apartment(bool);

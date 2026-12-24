@@ -242,13 +242,20 @@ async fn queued_file_offer_cannot_follow_a_target_change() {
         change: None,
     };
     assert_eq!(
-        session.queue_file(offer.clone(), 7, 0, None),
+        session.queue_file(offer.clone(), 7, 0, None, None),
         Err(FileTransferError::Disconnected)
     );
-    assert_eq!(session.queue_file(offer, 8, 1, None), Ok(()));
+    let folder = std::path::PathBuf::from(r"D:\手机 文件");
+    let sync = crate::SyncControl::default();
+    let epoch = sync.current();
+    assert_eq!(
+        session.queue_file(offer, 8, 1, Some(folder.clone()), Some(epoch)),
+        Ok(())
+    );
+    sync.set_paused(true);
     assert!(matches!(
         session.commands.recv(false).await,
-        DeviceCommand::FetchOffer(_, 8, 1)
+        DeviceCommand::FetchOffer { id: 8, target: 1, folder: Some(path), auto: Some(original), .. } if path == folder && original == epoch && !sync.current().accepts(original)
     ));
 }
 

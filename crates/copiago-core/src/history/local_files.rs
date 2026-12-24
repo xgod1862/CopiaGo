@@ -9,8 +9,10 @@ pub struct FileItem {
     pub local: Option<LocalFile>,
 }
 
-// Received files use the existing relative location syntax. PC paths already
-// live in the encrypted payload. Never derive a path from a preview.
+// Temporary receipts use the existing relative syntax. User-owned receipts
+// use an explicit tag and the identity captured at publication. Never derive
+// a path from a preview or let an unverified legacy row acquire a saved path.
+pub(super) const SAVED: &str = "saved:";
 type Origins = (Option<String>, Vec<Option<Identity>>);
 
 pub(super) fn origins(location: Option<String>, paths: &[PathBuf]) -> io::Result<Vec<u8>> {
@@ -22,6 +24,12 @@ pub(super) fn origins(location: Option<String>, paths: &[PathBuf]) -> io::Result
 }
 
 pub(super) fn received_origins(file: &ReceivedFile) -> io::Result<Vec<u8>> {
+    if file.is_saved() {
+        let path = file.path().to_str().ok_or(ErrorKind::InvalidInput)?;
+        let id = file.saved_file().ok_or(ErrorKind::NotFound)?.identity();
+        let origin: Origins = (Some(format!("{SAVED}{path}")), vec![Some(id)]);
+        return protect_history(&Zeroizing::new(serde_json::to_vec(&origin)?));
+    }
     origins(file.location(), &[file.path().to_owned()])
 }
 
@@ -74,6 +82,19 @@ pub(super) fn pc(payload: &[u8], blob: &[u8]) -> Vec<FileItem> {
         .enumerate()
         .map(|(i, path)| item(path, ids.get(i).copied()))
         .collect()
+}
+
+pub(super) fn saved(blob: &[u8]) -> Option<FileItem> {
+    let (location, ids) = decode(blob)?;
+    let [Some(id)] = ids.as_slice() else {
+        return None;
+    };
+    let path = Path::new(location.as_deref()?.strip_prefix(SAVED)?);
+    let file = LocalFile::from_history(path, *id)?;
+    Some(FileItem {
+        name: file.file_name().to_string_lossy().into_owned(),
+        local: Some(file),
+    })
 }
 
 pub(super) fn phone(data_dir: &Path, location: &[u8], blob: &[u8]) -> Vec<FileItem> {

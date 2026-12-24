@@ -57,7 +57,7 @@ pub(super) enum WindowEvent {
     NetworkSettled,
     WorkerExited,
     FileAnswer,
-    Tray(TrayAction),
+    Tray(TrayAction, u32),
     Update,
     Close,
 }
@@ -214,7 +214,9 @@ unsafe extern "system" fn window_proc(
         WM_TIMER if wparam == NETWORK_TIMER => Some(WindowEvent::NetworkSettled),
         WM_APP_WORKER_EXIT => Some(WindowEvent::WorkerExited),
         WM_APP_FILE_ANSWER => Some(WindowEvent::FileAnswer),
-        WM_APP_TRAY => TrayAction::from_wparam(wparam).map(WindowEvent::Tray),
+        WM_APP_TRAY => {
+            TrayAction::from_wparam(wparam).map(|action| WindowEvent::Tray(action, lparam as u32))
+        }
         WM_APP_UPDATE => Some(WindowEvent::Update),
         _ => None,
     };

@@ -33,6 +33,7 @@ use copiago_win::{
     startup,
     tray::{NotificationKind, Tray, TrayAction, TrayMenuLabels},
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 
 use self::{
     driver::DriverInstall,
@@ -46,6 +47,7 @@ use crate::{
     VERSION,
     clipboard::ClipboardSync,
     launch::Launch,
+    tray_click::{Click, TrayClicks},
     window::{
         self, DesktopMessage, NetworkNotifications, PowerNotifications, WM_APP_TRAY, Window,
         WindowEvent,
@@ -159,7 +161,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         last_alert: None,
         copy_hide_at: None,
         hide_after_image: None,
-        last_tray_open: None,
+        tray_clicks: TrayClicks::default(),
         activate: launch.activate,
         isolated: launch.isolated,
     };
@@ -222,7 +224,7 @@ struct Host<'a> {
     last_alert: Option<Message>,
     copy_hide_at: Option<Instant>,
     hide_after_image: Option<copiago_ui::history::HistoryRowId>,
-    last_tray_open: Option<Instant>,
+    tray_clicks: TrayClicks,
     activate: bool,
     isolated: bool,
 }
@@ -248,14 +250,14 @@ impl Host<'_> {
             }
             if let Some(event) = window.take_event() {
                 let _handler = monitor.begin(match event {
-                    WindowEvent::Tray(_) => "tray",
+                    WindowEvent::Tray(..) => "tray",
                     WindowEvent::Clipboard => "clipboard",
                     WindowEvent::Device => "device",
                     _ => "other",
                 });
                 match event {
-                    WindowEvent::Tray(TrayAction::Exit) | WindowEvent::Close => break,
-                    WindowEvent::Tray(action) => self.tray_action(action, now),
+                    WindowEvent::Tray(TrayAction::Exit, _) | WindowEvent::Close => break,
+                    WindowEvent::Tray(action, time) => self.tray_action(action, time, now),
                     WindowEvent::Clipboard => self.on_windows_copy(now),
                     WindowEvent::Device => {
                         let mut changed = false;
@@ -326,8 +328,19 @@ impl Host<'_> {
         Ok(())
     }
 
-    fn tray_action(&mut self, action: TrayAction, now: Instant) {
+    fn tray_action(&mut self, action: TrayAction, time: u32, now: Instant) {
         match action {
+            TrayAction::IconPress | TrayAction::TogglePopup => {
+                // SAFETY: This reads the current user's mouse setting without any pointers.
+                let interval = unsafe { GetDoubleClickTime() };
+                let visible = self.popup.visible();
+                let click = if action == TrayAction::IconPress {
+                    self.tray_clicks.press(time, visible, interval)
+                } else {
+                    self.tray_clicks.select(time, visible, interval)
+                };
+                self.apply_tray_click(click, now);
+            }
             TrayAction::OpenHistory => self.show(Screen::History, now, "tray"),
             TrayAction::OpenSettings => self.show(Screen::Settings, now, "tray"),
             TrayAction::UseLatest => {
@@ -337,6 +350,25 @@ impl Host<'_> {
                 self.redraw(now);
             }
             TrayAction::Exit => unreachable!("handled by the message loop"),
+        }
+    }
+
+    fn apply_tray_click(&mut self, click: Click, now: Instant) {
+        match click {
+            Click::Open => self.show(Screen::History, now, "tray"),
+            Click::Close => self.close_popup(now),
+            Click::Reactivate => {
+                // Explorer can take focus during a double-click. Cancel its pending
+                // dismissal without rebuilding the page or resetting the selection.
+                self.copy_hide_at = None;
+                self.hide_after_image = None;
+                if let Err(error) = self.popup.reactivate(self.activate) {
+                    self.render_failed(error);
+                } else {
+                    diagnostic::event(format_args!("event=popup_reactivated source=tray"));
+                }
+            }
+            Click::Ignore => {}
         }
     }
 
@@ -350,24 +382,6 @@ impl Host<'_> {
         } else {
             screen
         };
-        // A double-click can produce two open actions. Reassert visibility
-        // without rebuilding the panel, resetting selection or starting over.
-        if source == "tray"
-            && self.popup.visible()
-            && self.popup.screen() == screen
-            && self.last_tray_open.is_some_and(|last| {
-                now.saturating_duration_since(last) < std::time::Duration::from_millis(300)
-            })
-        {
-            self.copy_hide_at = None;
-            self.hide_after_image = None;
-            if let Err(error) = self.popup.reactivate(self.activate) {
-                self.render_failed(error);
-            } else {
-                diagnostic::event(format_args!("event=popup_reactivated source=tray"));
-            }
-            return;
-        }
         self.cancel_popup_confirmations();
         self.history_page.reset_for_show();
         self.refresh_entries();
@@ -404,7 +418,6 @@ impl Host<'_> {
         if let Err(error) = result {
             self.render_failed(error);
         } else {
-            self.last_tray_open = (source == "tray").then_some(now);
             let page = match screen {
                 Screen::History => "history",
                 Screen::Settings => "settings",

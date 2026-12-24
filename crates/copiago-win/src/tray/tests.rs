@@ -196,7 +196,7 @@ fn retained_icon_recovers_clicks_when_only_modify_succeeds_on_retry() {
     });
     send_timer(&tray, RETRY_TIMER);
     send_select(&tray, ICON_ID, NIN_SELECT);
-    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+    assert_eq!(host.action(), Some(TrayAction::TogglePopup));
     assert_eq!(host.action(), None);
     let restored = Mock::notices();
     assert_eq!(restored.len(), 3);
@@ -234,7 +234,7 @@ fn retained_icon_accepts_valid_clicks_during_and_after_bounded_retries() {
     send_timer(&tray, RETRY_TIMER);
     assert!(Mock::notices().is_empty());
     send_select(&tray, ICON_ID, NIN_SELECT);
-    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+    assert_eq!(host.action(), Some(TrayAction::TogglePopup));
 
     // A new icon may use a different callback protocol after Explorer restarts.
     Mock::change(|shell| {
@@ -244,16 +244,51 @@ fn retained_icon_accepts_valid_clicks_during_and_after_bounded_retries() {
     taskbar_created(&tray);
     send_select(&tray, ICON_ID, NIN_SELECT);
     assert_eq!(host.action(), None);
-    // SAFETY: A legacy callback uses the icon ID in wParam on this test window.
-    unsafe {
-        SendMessageW(
+    for input in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        // SAFETY: A legacy callback uses the icon ID in wParam on this test window.
+        unsafe { SendMessageW(tray.hwnd(), WM_CALLBACK, ICON_ID as WPARAM, input as LPARAM) };
+    }
+    assert_eq!(host.action(), Some(TrayAction::IconPress));
+    assert_eq!(host.action(), Some(TrayAction::TogglePopup));
+    assert_eq!(host.action(), None);
+}
+
+#[test]
+fn only_one_toggle_per_mouse_selection_and_keyboard_always_opens() {
+    let _mock = Mock::install(Shell::default());
+    let host = HostWindow::new();
+    let (_instance, tray) = host.isolated_tray();
+    for down in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK] {
+        send_select(&tray, ICON_ID, down);
+        send_select(&tray, ICON_ID, WM_LBUTTONUP);
+        send_select(&tray, ICON_ID, NIN_SELECT);
+        assert_eq!(host.action(), Some(TrayAction::IconPress));
+        assert_eq!(host.action(), Some(TrayAction::TogglePopup));
+        assert_eq!(host.action(), None);
+    }
+    send_select(&tray, ICON_ID, NIN_KEYSELECT);
+    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+    assert_eq!(host.action(), None);
+}
+
+#[test]
+fn posted_mouse_callbacks_preserve_the_shell_message_time() {
+    let _mock = Mock::install(Shell::default());
+    let host = HostWindow::new();
+    let (_instance, tray) = host.isolated_tray();
+    for input in [WM_LBUTTONDOWN, NIN_SELECT] {
+        post(
             tray.hwnd(),
             WM_CALLBACK,
-            ICON_ID as WPARAM,
-            WM_LBUTTONUP as LPARAM,
-        )
-    };
-    assert_eq!(host.action(), Some(TrayAction::OpenHistory));
+            0,
+            ((ICON_ID << 16) | input) as LPARAM,
+        );
+        let callback = take_message(tray.hwnd(), WM_CALLBACK, WM_CALLBACK).unwrap();
+        // SAFETY: This message was removed from the test thread's queue.
+        unsafe { DispatchMessageW(&callback) };
+        let action = take_message(host.0, ACTION_MESSAGE, ACTION_MESSAGE).unwrap();
+        assert_eq!(action.lParam as u32, callback.time);
+    }
 }
 
 fn send_select(tray: &Tray, icon: u32, input: u32) {

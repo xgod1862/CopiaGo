@@ -11,6 +11,7 @@ use windows_sys::Win32::{
 };
 
 /// Commands posted to the host with the message supplied to [super::Tray::new].
+/// Keep the existing menu command IDs stable.
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayAction {
@@ -18,6 +19,10 @@ pub enum TrayAction {
     UseLatest,
     OpenSettings,
     Exit,
+    /// Capture the panel state before focus loss can dismiss it.
+    IconPress,
+    /// Only the icon's primary mouse selection toggles the panel.
+    TogglePopup,
 }
 
 impl TrayAction {
@@ -27,6 +32,8 @@ impl TrayAction {
             2 => Some(Self::UseLatest),
             3 => Some(Self::OpenSettings),
             4 => Some(Self::Exit),
+            5 => Some(Self::IconPress),
+            6 => Some(Self::TogglePopup),
             _ => None,
         }
     }

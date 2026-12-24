@@ -6,7 +6,9 @@ Copy on your iPhone and paste directly into Windows apps. Pair once over USB, th
 
 **[Download the Windows x64 installer or portable ZIP](https://github.com/xgod1862/CopiaGo/releases/latest)**
 
-**CopiaGo 1.4.3 connects multiple iPhones to one Windows PC.** Copy text or an image on any connected iPhone to paste it on Windows. Turn on **Auto-sync to iPhone** to send permitted text and images from Windows to all connected iPhones. Sync between phones is optional.
+**CopiaGo 1.5.0 lets you pause automatic sync, choose where to save incoming files and zoom in on image previews.** Copy a photo once on your iPhone, then paste it into Paint or as a file in File Explorer. You can also enable PC clipboard history without pairing an iPhone.
+
+One Windows PC can connect to multiple iPhones. Copy text or an image on any connected iPhone to paste it on Windows. Turn on **Auto-sync to iPhone** to send permitted text and images from Windows to all connected iPhones. Sync between phones is optional.
 
 When several iPhones are online, select **Send files** and choose one or more recipients. Filter clipboard history by device and content type together.
 

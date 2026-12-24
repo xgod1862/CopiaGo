@@ -121,6 +121,7 @@ pub(super) struct Image {
 }
 
 pub(super) struct OfferProgress {
+    id: u64,
     bar: Bar,
     percent: FadeLabel,
     reason: FadeLabel,
@@ -238,8 +239,7 @@ pub(super) fn build(ctx: &Context<'_>, item: &stream::Item) -> Result<Option<Ite
             .transpose(),
         Key::Offer(id) => ctx
             .page
-            .offer()
-            .filter(|offer| offer.id == id)
+            .offer(id)
             .map(|offer| offer_item(ctx, offer))
             .transpose(),
     }
@@ -1245,6 +1245,7 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
             ctx.scene.theme().ink,
         )?;
         let mut progress = OfferProgress {
+            id: offer.id,
             bar,
             percent,
             reason,
@@ -1268,7 +1269,15 @@ fn offer_item(ctx: &Context<'_>, offer: &HistoryOffer) -> Result<ItemVisual> {
         content.Children()?.InsertAtTop(&surface.visual)?;
         let mut right = width - 12.0;
         for (accept, source, style) in [
-            (true, "同步到电脑", ButtonStyle::Primary),
+            (
+                true,
+                if offer.downloaded {
+                    "复制"
+                } else {
+                    "同步到电脑"
+                },
+                ButtonStyle::Primary,
+            ),
             (false, "忽略", ButtonStyle::Neutral),
         ] {
             let caption = ctx.tr(source);
@@ -1329,7 +1338,9 @@ fn update_offer_progress(
 
 /// Moves the incoming file's bar without rebuilding the item.
 pub(super) fn update_offer(ctx: &Context<'_>, item: &mut ItemVisual) -> Result<()> {
-    if let (Some(progress), Some(offer)) = (&mut item.offer, ctx.page.offer()) {
+    if let Some(progress) = &mut item.offer
+        && let Some(offer) = ctx.page.offer(progress.id)
+    {
         update_offer_progress(ctx, progress, offer)?;
     }
     Ok(())

@@ -53,7 +53,7 @@ pub(super) struct ChromeButton {
 #[derive(Clone, PartialEq)]
 struct BannerKey {
     text: String,
-    retry: bool,
+    retry: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -323,7 +323,9 @@ impl Chrome {
         // Banner.
         let banner = page.banner(now).map(|banner| BannerKey {
             text: banner.text.render(language).into_owned(),
-            retry: status.can_retry,
+            retry: status.can_retry.then_some(crate::stream::retry_label(
+                status.connection == Status::Reconnecting,
+            )),
         });
         if banner != self.banner_key {
             let shown_before = self.banner_key.is_some();
@@ -511,8 +513,8 @@ impl Chrome {
         )?;
         let mut text_width = WIDTH - 2.0 * PAD - 40.0;
         self.banner_retry = None;
-        if key.retry {
-            let caption = tr!(self.language, "继续连接").into_owned();
+        if let Some(label) = key.retry {
+            let caption = tr!(self.language, label).into_owned();
             let width = measure.width(&caption, Font::Regular, 12.5)?.ceil() + 22.0;
             let button = Button::text(
                 scene,

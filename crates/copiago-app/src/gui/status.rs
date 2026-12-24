@@ -13,7 +13,10 @@ use copiago_win::tray::{NotificationKind, TrayIconState};
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
 use super::{Host, Screen};
-use crate::service::UsbPresence;
+use crate::{
+    connection_history::{ConnectionHistory, WifiOutcome},
+    service::UsbPresence,
+};
 
 const ICON_GRACE: Duration = Duration::from_secs(30);
 const DISCONNECT_NOTICE: Duration = Duration::from_secs(300);
@@ -21,6 +24,7 @@ const PROGRESS_COMPLETE: Duration = Duration::from_millis(1560);
 
 #[derive(Default)]
 pub(super) struct ConnectionFeedback {
+    pub(super) history: ConnectionHistory,
     pending_device: Option<DeviceInfo>,
     disconnected_at: Option<Instant>,
     last_connected: Option<String>,
@@ -94,7 +98,16 @@ impl Host<'_> {
         }
 
         match event {
+            DeviceEvent::WifiAttempt { summary, error } => {
+                let outcome = match error {
+                    Some(copiago_device::WifiProbeError::NoEndpoint) => WifiOutcome::NoEndpoint,
+                    Some(_) => WifiOutcome::Failed,
+                    None => WifiOutcome::TunnelReady,
+                };
+                self.phone.connection.history.attempt(summary, outcome, now);
+            }
             DeviceEvent::FileTargetChanged(epoch) => {
+                self.phone.connection.history = ConnectionHistory::default();
                 self.phone.offer.clear();
                 self.history_notice = None;
                 self.invalidate_picker();
@@ -217,7 +230,14 @@ impl Host<'_> {
     }
 
     fn connection_status(&mut self, state: ConnState, detail: Message, now: Instant) {
-        let detail = self.network_hint(state, detail);
+        let usb_fallback = matches!(state, ConnState::Connected { wireless: false })
+            && self.phone.connection.history.repeated_failure();
+        let detail = self.network_hint(state, detail, now);
+        let detail = if usb_fallback {
+            Message::new(copiago_ui::settings_page::USB_WIFI_UNAVAILABLE)
+        } else {
+            detail
+        };
         let mut connection = self.phone.settings.connection().clone();
         let previous = connection.phase;
         let phase = connection_phase(state);
@@ -259,9 +279,9 @@ impl Host<'_> {
                 }
             } else if notice.is_some() {
                 // A paired phone reconnecting in the background. The repair controls live
-                // in the guide, which "Continue" opens through the same Hold path.
+                // in the guide, which "Retry now" opens through the same Hold path.
                 detail = message!(
-                    "电脑上的 Apple 设备连接服务不可用，暂时无法通过数据线连接（不影响 Wi-Fi 连接）。需要修复时，请在设置的 iPhone 卡片上点「继续连接」，再按提示操作。"
+                    "电脑上的 Apple 连接服务不可用，暂时无法使用 USB。可在设置中点「立即重试」修复。"
                 );
             }
         }
@@ -301,6 +321,7 @@ impl Host<'_> {
             if self.driver_install.is_none() {
                 connection.driver = DriverState::Ready;
             }
+            self.phone.connection.history.connected(wireless);
             self.clipboard_sync.connected(true);
             let transport = if wireless { "wifi" } else { "usb" };
             diagnostic::event(format_args!("event=connected transport={transport}"));
@@ -329,9 +350,11 @@ impl Host<'_> {
                 connection.first_connection = true;
                 self.phone.connection.awaiting_wireless = !wireless;
                 let message = Message::new(if wireless {
-                    "iPhone 已连接成功。复制即可同步到电脑。"
+                    "已通过 Wi-Fi 连接 iPhone，可以拔掉数据线。"
+                } else if usb_fallback {
+                    copiago_ui::settings_page::USB_WIFI_UNAVAILABLE
                 } else {
-                    "iPhone 已连接成功。现在可以拔掉数据线，之后在同一 Wi-Fi 下自动连接。"
+                    "已通过 USB 连接 iPhone。拔线后会尝试通过 Wi-Fi 连接。"
                 });
                 self.notify(&message, false, NotificationKind::Onboarding);
                 show_guide = !self.popup.visible();
@@ -442,7 +465,7 @@ impl Host<'_> {
             self.phone.connection.notice_sent = true;
             self.notify(
                 &message!(
-                    "iPhone 已断开 {minutes} 分钟，正在自动重连。请确认手机已解锁并在同一局域网",
+                    "iPhone 已断开 {minutes} 分钟，正在自动重连。可在 CopiaGo 中查看连接状态。",
                     minutes = DISCONNECT_NOTICE.as_secs() / 60
                 ),
                 false,
@@ -578,9 +601,8 @@ impl Host<'_> {
         }
     }
 
-    /// While a paired phone is unreachable, names an active VPN or proxy adapter, the most
-    /// common PC-side reason for a phone that never reappears on Wi-Fi.
-    fn network_hint(&mut self, state: ConnState, detail: Message) -> Message {
+    /// An active virtual adapter is a clue, not proof it blocked discovery.
+    fn network_hint(&mut self, state: ConnState, detail: Message, now: Instant) -> Message {
         let adapter = if copiago_device::NETWORK_WAIT_HINTS
             .iter()
             .any(|&hint| detail == Message::new(hint))
@@ -594,18 +616,22 @@ impl Host<'_> {
         if state != ConnState::Connecting || adapter.is_some() {
             self.phone.connection.vpn_adapter_active = adapter.is_some();
         }
-        let Some(adapter) = adapter else {
-            return detail;
-        };
-        let hint = message!(
-            "等待 iPhone 连接。电脑正在使用 VPN 或代理虚拟网卡「{adapter}」，它可能拦截局域网连接；如果一直连不上，请暂时关闭它或开启局域网直连，并确认手机和电脑在同一 Wi-Fi。",
-            adapter = adapter,
-        );
-        if !already_reported || diagnostic::verbose() {
+        if adapter.is_some() && (!already_reported || diagnostic::verbose()) {
             // The adapter name is user-chosen, so only record that one was found.
             diagnostic::event(format_args!("event=vpn_adapter_active"));
         }
-        hint
+        if detail == Message::new(copiago_device::WAITING_FOR_IPHONE) {
+            if self.phone.connection.history.prolonged_search(now) {
+                return message!("仍未发现 iPhone。网络可能限制设备发现，请换 Wi-Fi 或用数据线。");
+            }
+            if let Some(adapter) = adapter {
+                return message!(
+                    "检测到 VPN 或代理网卡「{adapter}」。请检查是否允许局域网连接。",
+                    adapter = adapter
+                );
+            }
+        }
+        detail
     }
 
     pub(super) fn reset_connection_feedback(&mut self) {

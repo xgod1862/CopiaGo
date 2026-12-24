@@ -1,6 +1,6 @@
 //! Wi-Fi RemotePairing and the userspace CoreDevice tunnel.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use tracing::{Dispatch, instrument::WithSubscriber};
 use crate::{
     discovery,
     pasteboard::{PASTEBOARD_SERVICE, PasteboardError, read_rsd_types},
-    wifi_connect::{self, Failure, Handshake},
+    wifi_connect::{self, Failure, Handshake, diagnostics::ScanLog},
 };
 
 mod record;
@@ -190,34 +190,52 @@ pub(crate) async fn open_wifi_tunnel(
     device: &PairedDevice,
     options: WifiProbeOptions,
 ) -> Result<(WifiTunnel, IdentifierMigration), WifiProbeError> {
-    open_wifi_tunnel_timed(device, options, |_| {}).await
+    open_wifi_tunnel_timed(device, options, |_| {}, |_, _| {}).await
 }
 
 pub(crate) async fn open_wifi_tunnel_timed(
     device: &PairedDevice,
     options: WifiProbeOptions,
     mut report_idle: impl FnMut(Duration),
+    mut report_attempt: impl FnMut(String, Option<WifiProbeError>),
 ) -> Result<(WifiTunnel, IdentifierMigration), WifiProbeError> {
     // Upstream debug tracing can include RemotePairing and RSD payloads.
     let started = Instant::now();
+    let scan_log = ScanLog::default();
     wifi_connect::with_summary(
-        async |stats| open(device, options, stats).await,
+        async |stats| open(device, options, stats, &scan_log).await,
         |stats, outcome| {
             if matches!(outcome, Some(Err(_))) && let Some(last) = stats.last_failure {
                 report_idle(last.elapsed());
             }
-            diagnostic::event(format_args!(
-                "event=wifi_connect total_ms={} first_match_ms={:?} candidates={} attempts={} connected={} handshakes={} error={:?} cancelled={} advertisements={}",
+            let error = outcome.and_then(Result::err);
+            let mut fields = format!(
+                "total_ms={} first_match_ms={:?} candidates={} attempts={} connected={} handshakes={} error={error:?} cancelled={} advertisements={}",
                 started.elapsed().as_millis(),
                 stats.first_match.map(|time| (time - started).as_millis()),
                 stats.candidates,
                 stats.attempts,
                 stats.connected,
                 stats.handshakes,
-                outcome.and_then(Result::err),
                 outcome.is_none(),
-                stats.advertisements,
-            ));
+                if options.address.is_some() { 0 } else { stats.advertisements },
+            );
+            if options.address.is_some() {
+                fields.push_str(" source=direct");
+            } else if matches!(error, Some(WifiProbeError::ReadPairingRecord | WifiProbeError::InvalidPairingRecord)) {
+                fields.push_str(" source=none discovery_stage=pairing_record");
+            } else {
+                let _ = write!(fields, " source=mdns {}", scan_log.snapshot());
+            }
+            if let Some((kind, code)) = stats.last_tcp_error {
+                let _ = write!(fields, " last_tcp={kind:?} tcp_code={code:?}");
+            }
+            diagnostic::event(format_args!("event=wifi_connect {fields}"));
+            // A retry, network change or shutdown can cancel the scan. Preserve
+            // the last completed attempt in the UI's per-phone snapshot.
+            if outcome.is_some() {
+                report_attempt(fields, error);
+            }
         },
     )
     .with_subscriber(Dispatch::none())
@@ -228,6 +246,7 @@ async fn open(
     device: &PairedDevice,
     options: WifiProbeOptions,
     stats: &mut wifi_connect::Stats,
+    log: &ScanLog,
 ) -> Result<(WifiTunnel, IdentifierMigration), WifiProbeError> {
     let mut record = record::RemoteRecord::read(&device.path)?;
     let started = Instant::now();
@@ -235,8 +254,15 @@ async fn open(
     let mut scan = if direct.is_some() {
         None
     } else {
-        let irk = record.peer_alt_irk().ok_or(WifiProbeError::NoEndpoint)?;
-        Some(discovery::matched_scan(*irk).map_err(|_| WifiProbeError::Discovery)?)
+        let irk = record
+            .peer_alt_irk()
+            .ok_or(WifiProbeError::InvalidPairingRecord)?;
+        let scan =
+            discovery::matched_scan(*irk, log.clone()).map_err(|_| WifiProbeError::Discovery)?;
+        if log.snapshot().browsers == 0 {
+            return Err(WifiProbeError::Discovery);
+        }
+        Some(scan)
     };
     // An explicit probe bypasses mDNS even when its discovery budget is zero.
     let budget = options
@@ -257,8 +283,12 @@ async fn open(
         stats,
         |attempt, progress, failure, stats| {
             let error = WifiProbeError::from(failure);
+            let tcp = match (progress.step, stats.last_tcp_error) {
+                ("tcp", Some((kind, code))) => format!(" tcp_kind={kind:?} os_code={code:?}"),
+                _ => String::new(),
+            };
             diagnostic::event(format_args!(
-                "event=wifi_endpoint_failed family={} error={error:?} step={} step_ms={} total_ms={} candidate={} candidates={}",
+                "event=wifi_endpoint_failed family={} error={error:?} step={} step_ms={} total_ms={} candidate={} candidates={}{tcp}",
                 if attempt.endpoint.is_ipv4() { "v4" } else { "v6" },
                 progress.step,
                 progress.since.elapsed().as_millis(),

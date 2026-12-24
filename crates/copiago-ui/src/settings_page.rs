@@ -198,6 +198,9 @@ impl ConnectionPhase {
     }
 }
 
+/// USB is usable, but repeated wireless attempts have already failed.
+pub const USB_WIFI_UNAVAILABLE: &str = "已通过 USB 连接。无线连接暂不可用，请保持数据线连接。";
+
 /// Snapshot supplied by the host from device status, prompts, and setup progress.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConnectionState {
@@ -247,6 +250,26 @@ impl ConnectionState {
         self.first_connection && self.device.is_some()
     }
 
+    /// Completion can outlive the transport that finished setup.
+    fn pairing_result(&self) -> (&'static str, &'static str) {
+        match self.phase {
+            ConnectionPhase::Connected { wireless: true } => {
+                ("已通过 Wi-Fi 连接", "现在可以拔掉数据线，继续无线同步。")
+            }
+            ConnectionPhase::Connected { wireless: false } => {
+                let hint = if self.detail.as_ref().and_then(Message::literal_text)
+                    == Some(USB_WIFI_UNAVAILABLE)
+                {
+                    "暂未通过 Wi-Fi 连接，请保持数据线连接。"
+                } else {
+                    "拔掉数据线后，CopiaGo 会尝试通过 Wi-Fi 连接。"
+                };
+                ("已通过 USB 连接", hint)
+            }
+            _ => ("iPhone 暂未连接", ""),
+        }
+    }
+
     pub fn show_guide(&self) -> bool {
         self.device.is_none() || self.pairing_complete() || self.repairing_paired()
     }
@@ -274,9 +297,7 @@ impl ConnectionState {
             ConnectionPhase::Setup => "连接并信任你的 iPhone",
             ConnectionPhase::Pairing | ConnectionPhase::Connecting => "正在连接 iPhone…",
             ConnectionPhase::Connected { wireless: true } => "已连接（无线）",
-            ConnectionPhase::Connected { wireless: false } => {
-                "已连接（USB） · 可以拔掉数据线，之后将通过无线连接"
-            }
+            ConnectionPhase::Connected { wireless: false } => "已通过 USB 连接",
             ConnectionPhase::DeveloperMode => {
                 "需要开启开发者模式：在 iPhone「设置 → 隐私与安全性 → 开发者模式」中开启并重启手机，解锁后点「继续连接」"
             }

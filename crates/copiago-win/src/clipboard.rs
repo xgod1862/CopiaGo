@@ -494,14 +494,17 @@ impl Clipboard {
 
     /// CF_HDROP has no single-format removal API. While still owning this
     /// exact paste, retain the two in-memory formats before unlinking its PNG.
-    fn detach_paste_file(&self, file: &PasteFile) -> Result<()> {
-        OpenClipboardGuard::run(self.owner, |clipboard| {
+    fn detach_paste_file(&self, file: PasteFile) {
+        let mut detached = false;
+        let _ = OpenClipboardGuard::run(self.owner, |clipboard| {
             // SAFETY: This only compares HWNDs while holding the clipboard lock.
             if unsafe { windows_sys::Win32::System::DataExchange::GetClipboardOwner() }
                 != self.owner
                 || !clipboard.available(self.formats.owner)
+                || !clipboard.available(CF_HDROP.into())
                 || clipboard.file_list()? != std::slice::from_ref(&file.path)
             {
+                detached = true;
                 return Ok(());
             }
             let duplicate = |format| {
@@ -511,9 +514,15 @@ impl Clipboard {
             let dib = duplicate(CF_DIBV5.into())?;
             let png = duplicate(self.formats.png)?;
             clipboard.empty()?;
+            detached = true;
             clipboard.set_required(privacy)?;
             clipboard.set_required([dib, png])
-        })
+        });
+        // Opening or emptying the clipboard can fail. Never unlink the file
+        // while Explorer can still obtain its path from this paste.
+        if !detached {
+            file.defer_cleanup();
+        }
     }
 }
 
@@ -540,7 +549,7 @@ fn prepare_image_write(encoded: &[u8]) -> Result<(OwnedMemory, OwnedMemory)> {
 impl Drop for Clipboard {
     fn drop(&mut self) {
         if let Some(file) = self.paste_file.take() {
-            let _ = self.detach_paste_file(&file);
+            self.detach_paste_file(file);
         }
         let _ = retry(|| {
             // SAFETY: The listener is removed on the thread on which it was registered.
@@ -562,9 +571,13 @@ struct Formats {
 }
 
 impl Formats {
+    fn owner_format() -> io::Result<u32> {
+        register_format(w!("CopiaGo Clipboard Owner"))
+    }
+
     fn register() -> io::Result<Self> {
         Ok(Self {
-            owner: register_format(w!("CopiaGo Clipboard Owner"))?,
+            owner: Self::owner_format()?,
             excluded: register_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
             viewer_ignore: register_format(w!("Clipboard Viewer Ignore"))?,
             history: register_format(w!("CanIncludeInClipboardHistory"))?,

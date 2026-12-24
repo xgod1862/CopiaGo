@@ -36,6 +36,8 @@ fn card(task: u64, per_item: bool, finished: bool, rows: Vec<Row>) -> Card {
         note: None,
         per_item,
         retry_zip: false,
+        update_shortcut: false,
+        origin: None,
         finished,
         cancelled: false,
         can_act: true,
@@ -303,6 +305,38 @@ fn pinned_cancel_belongs_to_the_running_task_only() {
 }
 
 #[test]
+fn shortcut_update_is_not_cancel_and_expires_with_the_original_file_revision() {
+    let now = Instant::now();
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut pc = history(&[21], true);
+    pc.entries[0].kind = "pc_files".into();
+    page.set_entries(HistoryList::default(), pc);
+    let source = HistoryRowId {
+        source: Source::Pc,
+        id: 21,
+    };
+    let mut failed = card(44, true, true, vec![row(RowState::NotStarted); 2]);
+    failed.origin = Some((source, page.file_revision(source).unwrap()));
+    failed.can_act = false; // An offline phone need not reconnect to show the QR.
+    let update = HistoryAction::UpdateShortcut(44);
+    let target = HistoryTarget::Action(update);
+    page.upsert_card(failed.clone());
+    assert_eq!(page.activate(target, now), None);
+    failed.update_shortcut = true;
+    page.upsert_card(failed.clone());
+    assert_eq!(page.activate(target, now), Some(update));
+    assert_eq!(page.activate(HistoryTarget::CancelBatch(44), now), None);
+
+    let mut replacement = history(&[21], true);
+    replacement.entries[0].kind = "pc_files".into();
+    replacement.entries[0].preview = b"different files".to_vec();
+    page.set_entries(HistoryList::default(), replacement);
+    page.upsert_card(failed); // A delayed refresh must not revive a retired card.
+    assert!(page.card(1).is_none());
+    assert_eq!(page.activate(target, now), None);
+}
+
+#[test]
 fn file_failure_keeps_the_specific_warning_in_the_stream() {
     let mut page = HistoryPage::new(Language::ZhCn);
     let mut pc = history(&[21], true);
@@ -480,8 +514,31 @@ fn rows_wait_for_the_batch_to_finish_and_rejected_names_reselect() {
     ));
     assert_eq!(
         page.activate(HistoryTarget::CardRow(1, 0), now),
-        Some(HistoryAction::ChooseFiles)
+        Some(HistoryAction::ReselectFiles(7, 0))
     );
+}
+
+#[test]
+fn reselect_keeps_the_original_task_even_when_only_another_phone_can_send() {
+    let now = Instant::now();
+    for state in [RowState::SaveUnconfirmed, RowState::Unconfirmed] {
+        let mut page = HistoryPage::new(Language::ZhCn);
+        let mut offline = card(7, false, true, vec![row(state)]);
+        offline.can_act = false;
+        page.upsert_phone_card(10, offline);
+        let mut online = card(8, false, true, vec![row(RowState::Failed)]);
+        online.id = 2;
+        page.upsert_phone_card(20, online);
+        let target = HistoryTarget::CardRow(1, 0);
+        assert_eq!(
+            page.activate(target, now),
+            Some(HistoryAction::ReselectFiles(7, 0))
+        );
+        assert!(!page.can_activate(HistoryAction::RetryFile(7)));
+        page.retire_phone(10);
+        assert_eq!(page.activate(target, now), None);
+        assert!(!page.can_activate(HistoryAction::ReselectFiles(7, 0)));
+    }
 }
 
 #[test]

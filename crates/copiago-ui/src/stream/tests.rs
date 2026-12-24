@@ -279,6 +279,9 @@ fn card(rows: Vec<Row>, finished: bool) -> Card {
         note: None,
         per_item: true,
         retry_zip: false,
+        update_shortcut: false,
+        #[cfg(windows)]
+        origin: None,
         finished,
         cancelled: false,
         can_act: true,
@@ -368,8 +371,32 @@ fn unconfirmed_rows_warn_before_retry() {
     );
     assert_eq!(
         zh(finished.summary().unwrap()),
-        "请先在 iPhone 上核对未确认项，仅重试缺失文件 · 已保存 1 · 未确认 1"
+        "先核对「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。 · 已保存 1 · 未确认 1"
     );
+}
+
+#[test]
+fn save_receipts_and_transport_results_offer_different_recovery() {
+    let mut result = card(vec![row("a", 1, RowState::Unconfirmed)], true);
+    assert_eq!(zh(result.header()), "发送结果未确认");
+    result.rows[0].state = RowState::SaveUnconfirmed;
+    assert_eq!(zh(result.header()), "已发送，保存未确认");
+    assert_eq!(result.row_action(0), Some(RowAction::RetryAnyway));
+    result.rows.push(row("b", 2, RowState::NotStarted));
+    assert_eq!(zh(result.header()), "发送结果未确认");
+    assert_eq!(zh(result.detail(&result.rows[0])), "已发送，保存未确认");
+    result.rows.pop();
+    result.per_item = false;
+    assert_eq!(result.row_action(0), Some(RowAction::Reselect));
+    result.rows[0].state = RowState::SaveFailed;
+    assert_eq!(zh(result.header()), "保存失败");
+    assert_eq!(result.row_action(0), Some(RowAction::Retry));
+    assert_eq!(result.action(), None);
+    result.rows[0].state = RowState::Failed;
+    assert_eq!(zh(result.header()), "发送失败");
+    result.update_shortcut = true;
+    assert_eq!(result.action(), Some(CardAction::UpdateShortcut));
+    assert_eq!(zh(result.action().unwrap().label()), "扫码更新");
 }
 
 #[test]

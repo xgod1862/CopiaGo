@@ -305,16 +305,11 @@ impl CardVisual {
 
     /// Buttons with their targets, in reading order.
     pub(super) fn buttons(&mut self) -> impl Iterator<Item = (HistoryTarget, &mut Button)> {
-        let task = self.task;
+        let target = self.action_target();
         let card = self.card_id;
         self.action
             .iter_mut()
-            .map(move |button| {
-                (
-                    HistoryTarget::Action(HistoryAction::CancelUpload(task)),
-                    button,
-                )
-            })
+            .map(move |button| (target, button))
             .chain(
                 self.rows
                     .iter_mut()
@@ -428,8 +423,8 @@ fn shape_line(scene: &PopupScene, parent: &ContainerVisual, y: f32) -> Result<()
 
 fn detail_color(scene: &PopupScene, state: RowState) -> Color {
     match state {
-        RowState::Failed | RowState::Rejected => scene.theme().danger,
-        RowState::Unconfirmed => scene.theme().disconnected.text,
+        RowState::Failed | RowState::SaveFailed | RowState::Rejected => scene.theme().danger,
+        RowState::Unconfirmed | RowState::SaveUnconfirmed => scene.theme().disconnected.text,
         _ => scene.theme().muted,
     }
 }
@@ -773,6 +768,13 @@ impl CardVisual {
             .collect()
     }
 
+    fn action_target(&self) -> HistoryTarget {
+        HistoryTarget::Action(match self.shape.action {
+            Some(CardAction::UpdateShortcut) => HistoryAction::UpdateShortcut(self.task),
+            _ => HistoryAction::CancelUpload(self.task),
+        })
+    }
+
     /// Hit rectangles of enabled buttons, relative to the card's parent.
     pub(super) fn hits(&self) -> Vec<(Rect, HistoryTarget)> {
         let origin = self.offset();
@@ -780,10 +782,7 @@ impl CardVisual {
         if let Some(button) = &self.action
             && button.enabled()
         {
-            hits.push((
-                button.bounds().translated(origin),
-                HistoryTarget::Action(HistoryAction::CancelUpload(self.task)),
-            ));
+            hits.push((button.bounds().translated(origin), self.action_target()));
         }
         for (index, row) in self.rows.iter().enumerate() {
             if let Some(rect) = row.button_rect()
@@ -804,7 +803,7 @@ impl CardVisual {
         let mut controls = Vec::new();
         if let (Some(button), Some(action)) = (&self.action, self.shape.action) {
             controls.push((
-                HistoryTarget::Action(HistoryAction::CancelUpload(self.task)),
+                self.action_target(),
                 action.label().render(language).into_owned(),
                 button.bounds().translated(origin),
                 button.enabled(),

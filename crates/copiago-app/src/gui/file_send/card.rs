@@ -1,5 +1,6 @@
 //! The stream card for a send started from the panel or the tray picker.
-//! Sends from a PC history row report on that row instead.
+//! History sends normally report on the source row. A recovery card adds
+//! per-file retry or an update action when that row alone cannot offer it.
 
 use super::*;
 use copiago_core::files::local::LocalFile;
@@ -11,6 +12,8 @@ use copiago_ui::stream::batch::{Card, Row, RowState};
 #[derive(Default)]
 pub(in crate::gui) struct CardTrack {
     card: Option<Card>,
+    /// Snapshot before preparation, so a reused history ID cannot adopt this send.
+    pub(super) history_revision: Option<u64>,
 
     /// Terminal row state of a single-file send, when the result says more than the tone.
     pub(super) outcome: Option<RowState>,
@@ -27,8 +30,8 @@ impl CardTrack {
         self.saved_zip = bundle && save == SaveResult::Saved;
         self.outcome = Some(match save {
             SaveResult::Saved => RowState::Saved,
-            SaveResult::Failed => RowState::Failed,
-            SaveResult::Unconfirmed => RowState::Unconfirmed,
+            SaveResult::Failed => RowState::SaveFailed,
+            SaveResult::Unconfirmed => RowState::SaveUnconfirmed,
         });
     }
 
@@ -57,19 +60,62 @@ impl CardTrack {
         self.batch_reason = None;
         self.rejected = None;
         self.cancelled = false;
-        if request.row.is_some() {
-            return;
-        }
         if let Some(card) = &mut self.card
             && previous.is_some_and(|previous| previous == card.task)
         {
             card.task = task;
             card.finished = false;
             card.retry_zip = false;
+            card.update_shortcut = false;
             card.cancelled = false;
             card.note = None;
             return;
         }
+        if request.row.is_none() {
+            self.build_card(task, request, batch, language, None);
+        }
+    }
+
+    /// Never send a history batch through the row's whole-selection action
+    /// to retry a single item. Keep its recovery controls tied to this revision.
+    pub(super) fn recover(
+        &mut self,
+        task: u64,
+        request: &Request<HistoryRowId>,
+        batch: Option<&Batch>,
+        history: &copiago_ui::history::HistoryPage,
+        update_shortcut: bool,
+    ) {
+        if !self.follows(task)
+            && let Some(row) = request.row
+            && let Some(revision) = self.history_revision
+            && history.file_revision(row) == Some(revision)
+        {
+            self.build_card(
+                task,
+                request,
+                batch,
+                history.language(),
+                Some((row, revision)),
+            );
+        }
+        if let Some(card) = self.card.as_mut().filter(|card| card.task == task) {
+            card.update_shortcut = update_shortcut;
+        }
+    }
+
+    pub(super) fn follows(&self, task: u64) -> bool {
+        self.card.as_ref().is_some_and(|card| card.task == task)
+    }
+
+    fn build_card(
+        &mut self,
+        task: u64,
+        request: &Request<HistoryRowId>,
+        batch: Option<&Batch>,
+        language: Language,
+        origin: Option<(HistoryRowId, u64)>,
+    ) {
         let rows = match batch.filter(|b| b.results().len() > 1) {
             Some(batch) => batch
                 .results()
@@ -78,6 +124,7 @@ impl CardTrack {
                     local_file: request
                         .paths
                         .get(index)
+                        .filter(|_| origin.is_none())
                         .and_then(|path| LocalFile::capture(path)),
                     name: name.to_owned(),
                     size: 0,
@@ -88,7 +135,9 @@ impl CardTrack {
             None => vec![Row {
                 // A bundled ZIP has no single local file corresponding to its status.
                 local_file: match request.paths.as_ref() {
-                    [path] => request.saved.clone().or_else(|| LocalFile::capture(path)),
+                    [path] if origin.is_none() => {
+                        request.saved.clone().or_else(|| LocalFile::capture(path))
+                    }
                     _ => None,
                 },
                 name: single_name(&request.paths, language),
@@ -103,6 +152,8 @@ impl CardTrack {
             task,
             per_item: rows.len() > 1,
             retry_zip: false,
+            update_shortcut: false,
+            origin,
             rows,
             note: None,
             finished: false,
@@ -197,21 +248,19 @@ impl FileSender {
                         );
                         let row = &mut card.rows[0];
                         row.state = state;
-                        row.reason = match state {
-                            RowState::Failed => Some(message.clone()),
-                            RowState::Rejected => Some(message!("文件名不受支持")),
-                            _ => None,
-                        };
-                        // Give actionable instructions the full width of the card.
-                        card.note = (self.track.saved_zip
-                            || matches!(state, RowState::Delivered | RowState::Rejected))
-                        .then(|| message.clone());
+                        row.reason =
+                            (state == RowState::Rejected).then(|| message!("文件名不受支持"));
+                        // The row has room for one short status. Put the full recovery
+                        // steps in the wrapping note, including missing receipts.
+                        card.note = (self.track.saved_zip || state != RowState::Saved)
+                            .then(|| message.clone());
                         card.can_act = can_retry && retry.is_some();
                     }
                 }
             }
             // Cancelled before any result, or replaced by another send.
             _ if !card.finished => {
+                card.update_shortcut = false;
                 card.finished = true;
                 card.cancelled = true;
                 card.can_act = false;
@@ -223,6 +272,7 @@ impl FileSender {
                 }
             }
             _ => {
+                card.update_shortcut = false;
                 card.can_act = false;
             }
         }
@@ -291,7 +341,9 @@ impl FileSender {
                     RowState::Rejected
                 }
                 ItemResult::Failed => RowState::Failed,
+                ItemResult::SaveFailed => RowState::SaveFailed,
                 ItemResult::Unconfirmed => RowState::Unconfirmed,
+                ItemResult::SaveUnconfirmed => RowState::SaveUnconfirmed,
                 ItemResult::Pending if phase.is_some() && attempted.contains(&i) => {
                     RowState::Queued
                 }

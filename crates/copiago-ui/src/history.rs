@@ -13,7 +13,7 @@ use crate::components::Status;
 use crate::settings_page::{UpdateStage, UpdateState};
 use crate::stream::{
     self, Banner, EntryRef, EventRef, Filter, Key, Tip, TipAction, Tone,
-    batch::{Card, RowAction},
+    batch::{Card, CardAction, RowAction},
 };
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -70,6 +70,8 @@ pub enum HistoryAction {
     OpenFile(FileTarget),
     LoadText(HistoryRowId),
     ChooseFiles,
+    /// Pick new sources for the original task's phone, never a new recipient.
+    ReselectFiles(u64, usize),
     RetryFile(u64),
     RetryItem(u64, usize),
     FileHint(FileHintAction),
@@ -92,6 +94,7 @@ pub enum HistoryAction {
     Retry,
     ResumeSync,
     CancelUpload(u64),
+    UpdateShortcut(u64),
     OpenSettings,
     ChangeReceiveFolder,
     OpenUpdate,
@@ -141,8 +144,8 @@ impl FileHint {
         match self {
             Self::BundleSent => [
                 "多个文件已打包发送",
-                "在 iPhone「文件」中打开 下载 › CopiaGo",
-                "轻点 CopiaGo 开头的 ZIP 解压",
+                "打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo",
+                "轻点 ZIP 解压，找不到 ZIP 再重试",
             ],
             Self::Paste => [
                 "在 iPhone 的「文件」里长按空白处粘贴",
@@ -163,12 +166,12 @@ impl FileHint {
             Self::FirstSave => [
                 "iPhone 提示保存文件时，点「允许一次」或「始终允许」",
                 "打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo",
-                "还没添加「CopiaGo传文件」？",
+                "只重试缺失项，以免重复保存",
             ],
             Self::Sent => [
                 "请在 iPhone 上确认文件是否已保存",
                 "打开「文件」，点「浏览」› 我的 iPhone › 下载 › CopiaGo",
-                "还没添加「CopiaGo传文件」？",
+                "只重试缺失项，以免重复保存",
             ],
             Self::Help => [ADD_STEPS[0], ADD_STEPS[1], "添加后，回电脑重新发送文件"],
             Self::Failed => [
@@ -348,9 +351,9 @@ pub enum SendMark {
     /// Queued or waiting for the phone to confirm; the send button is disabled.
     Sending,
     Sent,
-    ShortcutRequested,
     Saved,
     PartiallySaved,
+    CheckBatch,
     SaveFailed,
     SaveUnconfirmed,
     DeliveryUnconfirmed,
@@ -719,11 +722,20 @@ impl HistoryPage {
         self.upsert_phone_card(0, card)
     }
     pub fn upsert_phone_card(&mut self, owner: i64, mut card: Card) {
+        if let Some((row, revision)) = card.origin
+            && self.file_revision(row) != Some(revision)
+        {
+            return;
+        }
         // The sender retains retry data for just one task. Preserve results
         // on superseded cards but retire their buttons and accessibility actions.
         for entry in &mut self.cards {
-            if entry.owner == owner && entry.card.id != card.id && entry.card.can_act {
+            if entry.owner == owner
+                && entry.card.id != card.id
+                && (entry.card.can_act || entry.card.update_shortcut)
+            {
                 entry.card.can_act = false;
+                entry.card.update_shortcut = false;
                 self.revision += 1;
                 entry.revision = self.revision;
             }
@@ -917,6 +929,21 @@ impl HistoryPage {
                 .is_some_and(|item| item.revision == revision)
         });
         self.sent = sent;
+        let mut cards = std::mem::take(&mut self.cards);
+        cards.retain(|entry| {
+            entry
+                .card
+                .origin
+                .is_none_or(|(row, rev)| self.file_revision(row) == Some(rev))
+        });
+        self.cards = cards;
+    }
+
+    /// Bind a recovery card to the exact PC history entry, not just its reusable ID.
+    pub fn file_revision(&self, id: HistoryRowId) -> Option<u64> {
+        self.record(id)
+            .filter(|r| id.source == Source::Pc && r.entry.kind == "pc_files")
+            .map(|r| r.revision)
     }
 
     pub fn filter(&self) -> Filter {
@@ -1233,10 +1260,6 @@ impl HistoryPage {
         self.mark_send(id, SendMark::Sent);
     }
 
-    pub fn shortcut_requested(&mut self, id: HistoryRowId) {
-        self.mark_send(id, SendMark::ShortcutRequested);
-    }
-
     pub fn send_failed(&mut self, id: HistoryRowId) {
         self.mark_send(id, SendMark::Failed);
     }
@@ -1381,7 +1404,7 @@ impl HistoryPage {
             HistoryTarget::CardRow(card, index) => {
                 let card = self.card(card)?;
                 let action = match card.row_action(index)? {
-                    RowAction::Reselect => HistoryAction::ChooseFiles,
+                    RowAction::Reselect => HistoryAction::ReselectFiles(card.task, index),
                     _ if card.per_item => HistoryAction::RetryItem(card.task, index),
                     _ => HistoryAction::RetryFile(card.task),
                 };
@@ -1464,8 +1487,15 @@ impl HistoryPage {
                 .as_ref()
                 .is_some_and(|r| !r.checked.is_empty()),
             HistoryAction::ChooseFiles => true,
+            HistoryAction::ReselectFiles(id, i) => card(id).is_some_and(|card| {
+                card.row_action(i) == Some(RowAction::Reselect)
+                    && card.action_enabled(RowAction::Reselect)
+            }),
             HistoryAction::RetryFile(id) => card(id).is_some_and(|card| {
-                !card.per_item && card.row_action(0).is_some_and(|a| card.action_enabled(a))
+                !card.per_item
+                    && card
+                        .row_action(0)
+                        .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
             HistoryAction::RetryItem(id, i) => card(id).is_some_and(|card| {
                 card.per_item
@@ -1473,10 +1503,12 @@ impl HistoryPage {
                         .row_action(i)
                         .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
-            HistoryAction::CancelUpload(id) => card(id)
-                .map_or(self.status.upload_id == Some(id), |card| {
-                    card.action().is_some()
-                }),
+            HistoryAction::CancelUpload(id) => {
+                card(id).map_or(self.status.upload_id == Some(id), |card| !card.finished)
+            }
+            HistoryAction::UpdateShortcut(id) => {
+                card(id).is_some_and(|card| card.action() == Some(CardAction::UpdateShortcut))
+            }
             HistoryAction::Retry => self.status.can_retry,
             HistoryAction::ResumeSync => self.status.pause.is_some(),
             HistoryAction::OpenSettings | HistoryAction::ChangeReceiveFolder => true,

@@ -26,8 +26,12 @@ pub enum RowState {
     /// clipboard paste. Never shown as saved.
     Delivered,
     Failed,
-    /// The receipt may have been lost, so the file may already be on the iPhone.
+    /// The shortcut explicitly reported that saving failed.
+    SaveFailed,
+    /// The final write or launch may have succeeded, but delivery is uncertain.
     Unconfirmed,
+    /// All bytes were acknowledged, but not the save.
+    SaveUnconfirmed,
     /// The send ended before this file started.
     NotStarted,
     /// The source was refused before sending. Retrying it unchanged would fail
@@ -90,12 +94,14 @@ pub enum Slot {
     Action(RowAction),
 }
 
-/// The card's own action while it runs.
+/// The action offered in the card header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CardAction {
     Cancel,
     /// Everything was sent; only the receipt is outstanding.
     StopWaiting,
+    /// Only offered when this task's manifest request failed the protocol check.
+    UpdateShortcut,
 }
 
 impl CardAction {
@@ -103,6 +109,7 @@ impl CardAction {
         match self {
             Self::Cancel => message!("取消发送"),
             Self::StopWaiting => message!("停止等待"),
+            Self::UpdateShortcut => message!("扫码更新"),
         }
     }
 }
@@ -120,6 +127,10 @@ pub struct Card {
     pub per_item: bool,
     /// The original single file can still be repacked within the clipboard limit.
     pub retry_zip: bool,
+    pub update_shortcut: bool,
+    /// A recovery card for a history send must not outlive the original files.
+    #[cfg(windows)]
+    pub origin: Option<(crate::history::HistoryRowId, u64)>,
     pub finished: bool,
     /// The user cancelled this send.
     pub cancelled: bool,
@@ -141,8 +152,8 @@ impl Card {
         for row in &self.rows {
             match row.state {
                 RowState::Saved => counts.saved += 1,
-                RowState::Failed | RowState::Rejected => counts.failed += 1,
-                RowState::Unconfirmed => counts.unconfirmed += 1,
+                RowState::Failed | RowState::SaveFailed | RowState::Rejected => counts.failed += 1,
+                RowState::Unconfirmed | RowState::SaveUnconfirmed => counts.unconfirmed += 1,
                 RowState::NotStarted => counts.not_started += 1,
                 _ => {}
             }
@@ -193,8 +204,16 @@ impl Card {
             message!("已取消发送")
         } else if counts.saved > 0 {
             message!("部分已保存，请核对后重试")
+        } else if self
+            .rows
+            .iter()
+            .all(|r| r.state == RowState::SaveUnconfirmed)
+        {
+            message!("已发送，保存未确认")
         } else if counts.unconfirmed > 0 {
             message!("发送结果未确认")
+        } else if self.rows.iter().any(|r| r.state == RowState::SaveFailed) {
+            message!("保存失败")
         } else {
             message!("发送失败")
         }
@@ -236,10 +255,7 @@ impl Card {
             summary = message!("{a} · {b}", a = summary, b = part.clone());
         }
         Some(if counts.unconfirmed > 0 {
-            message!(
-                "请先在 iPhone 上核对未确认项，仅重试缺失文件 · {summary}",
-                summary = summary
-            )
+            message!("{a} · {b}", a = check_before_retry(), b = summary)
         } else {
             summary
         })
@@ -247,7 +263,7 @@ impl Card {
 
     pub fn action(&self) -> Option<CardAction> {
         if self.finished {
-            return None;
+            return self.update_shortcut.then_some(CardAction::UpdateShortcut);
         }
         let waiting_only = self
             .rows
@@ -272,8 +288,17 @@ impl Card {
             RowState::Saved => Slot::Saved,
             RowState::Delivered if self.retry_zip => Slot::Action(RowAction::RetryZip),
             RowState::Delivered => Slot::Text(message!("已发送")),
-            RowState::Failed | RowState::NotStarted => Slot::Action(RowAction::Retry),
-            RowState::Unconfirmed => Slot::Action(RowAction::RetryAnyway),
+            RowState::Failed | RowState::SaveFailed | RowState::NotStarted => {
+                Slot::Action(RowAction::Retry)
+            }
+            // Single sends release the source on an uncertain result. Ask for a
+            // fresh selection rather than offering to retry a whole ZIP blindly.
+            RowState::Unconfirmed | RowState::SaveUnconfirmed if !self.per_item => {
+                Slot::Action(RowAction::Reselect)
+            }
+            RowState::Unconfirmed | RowState::SaveUnconfirmed => {
+                Slot::Action(RowAction::RetryAnyway)
+            }
             RowState::Rejected => Slot::Action(RowAction::Reselect),
         }
     }
@@ -320,7 +345,9 @@ impl Card {
             ),
             RowState::Waiting => message!("已发送，等待 iPhone 确认保存"),
             RowState::Failed => row.reason.clone().unwrap_or_else(|| message!("发送失败")),
-            RowState::Unconfirmed => message!("保存未确认，重试可能产生副本"),
+            RowState::SaveFailed => message!("保存失败"),
+            RowState::Unconfirmed => message!("发送结果未确认"),
+            RowState::SaveUnconfirmed => message!("已发送，保存未确认"),
             RowState::NotStarted if self.cancelled => message!("已取消发送"),
             RowState::NotStarted => message!("未开始"),
             RowState::Rejected => row
@@ -329,6 +356,11 @@ impl Card {
                 .unwrap_or_else(|| message!("无法读取文件，请重新选择文件")),
         }
     }
+}
+
+/// Shared by the card and notifications for both kinds of uncertain delivery.
+pub fn check_before_retry() -> Message {
+    message!("先核对「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。")
 }
 
 /// Whole percent, held at 99 until every byte is acknowledged.

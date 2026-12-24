@@ -17,6 +17,7 @@
 
 # Binary assets. Never convert or diff them as text.
 *.ico binary
+*.a8 binary
 *.png binary
 *.jpg binary
 *.gif binary

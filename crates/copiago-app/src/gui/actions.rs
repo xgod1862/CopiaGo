@@ -224,6 +224,11 @@ impl Host<'_> {
             HistoryAction::Retry => self.settings_action(SettingsAction::Retry, now),
             HistoryAction::ResumeSync => self.set_pause(crate::pause::Pause::Off, now),
             HistoryAction::OpenSettings => self.navigate(Screen::Settings, now),
+            HistoryAction::OpenGitHub => {
+                if driver::open_url("https://github.com/xgod1862/CopiaGo").is_err() {
+                    self.set_status(message!("无法打开浏览器"), StatusTone::Warning);
+                }
+            }
             HistoryAction::ChangeReceiveFolder => {
                 self.phone.settings.set_notice(None);
                 self.receive_folder(true);

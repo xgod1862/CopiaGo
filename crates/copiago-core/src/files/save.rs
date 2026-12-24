@@ -204,7 +204,13 @@ fn disposition(file: &File, delete: bool) -> io::Result<()> {
 }
 
 fn rename_exclusive(file: &File, path: &Path) -> io::Result<()> {
-    let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    // The folder and leaf were validated as a literal absolute drive path.
+    // Use extended syntax only at the Win32 boundary: a collision suffix can
+    // push even a short destination past MAX_PATH. Keep normal paths in history.
+    let wide: Vec<_> = r"\\?\"
+        .encode_utf16()
+        .chain(path.as_os_str().encode_wide())
+        .collect();
     let bytes = wide.len() * size_of::<u16>();
     // FILE_RENAME_INFO ends in a variable-length WCHAR array. Zeroing the
     // aligned backing storage sets ReplaceIfExists=FALSE and RootDirectory=NULL.

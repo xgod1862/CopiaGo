@@ -3,6 +3,44 @@ use crate::{settings::SettingsChange, test_support::TestDir};
 use std::{io::Write, sync::Barrier};
 
 #[test]
+fn long_receipts_survive_a_collision_across_max_path() -> io::Result<()> {
+    let dir = TestDir::new();
+    let data = dir.path().join("app");
+    let name = "报告 01📄.txt";
+    let mut folder = dir.path().join("测试 接收");
+    // Count UTF-16 code units, excluding the trailing NUL. The first receipt
+    // fits the legacy limit, but even the first collision suffix exceeds it.
+    let len = folder.join(name).as_os_str().encode_wide().count();
+    if len < 258 {
+        folder.push("长".repeat(258 - len));
+    }
+    fs::create_dir_all(&folder)?;
+    check_folder(&data, &folder)?;
+    for (leaf, bytes) in [(name, b"one"), ("报告 01📄 (1).txt", b"two")] {
+        let mut incoming = Incoming::new(&data, Some(&folder), name.into()).unwrap();
+        incoming.writer().write_all(bytes)?;
+        let saved = incoming.sync(3)?.publish()?;
+        assert_eq!(saved.path(), folder.join(leaf));
+        saved.saved_file().unwrap().with_path(|path| {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        })?;
+    }
+    assert_eq!(fs::read(folder.join(name))?, b"one");
+    assert_eq!(folder.read_dir()?.count(), 2);
+
+    let deep = folder.join("深".repeat(64));
+    fs::create_dir(&deep)?;
+    check_folder(&data, &deep)?;
+    let empty = Incoming::new(&data, Some(&deep), "empty.pdf".into())
+        .unwrap()
+        .sync(0)?
+        .publish()?;
+    assert_eq!(empty.path(), deep.join("empty.pdf"));
+    assert_eq!(fs::metadata(empty.path())?.len(), 0);
+    Ok(())
+}
+
+#[test]
 fn concurrent_receipts_do_not_clobber_files_or_join_retention() -> io::Result<()> {
     let dir = TestDir::new();
     let data = dir.path().join("app");

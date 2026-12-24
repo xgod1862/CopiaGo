@@ -2,8 +2,7 @@ name: Rust CI
 
 on:
   pull_request:
-    # Stacked PRs target the preceding feature branch until it lands on main.
-    branches: [main, 'codex/pr-*']
+    # Stacked PRs can target any feature branch.
     paths-ignore:
       - 'docs/**'
       - '*.md'

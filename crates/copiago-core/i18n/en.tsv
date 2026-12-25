@@ -57,6 +57,17 @@ iPhone 剪贴板历史未开启	iPhone clipboard history is off
 请保持电脑联网、iPhone 解锁和数据线连接。	Keep your PC online and your iPhone connected and unlocked.
 确认连接方式	Check the connection
 通过 USB 即可同步，确认已无线连接后可拔线。	Sync over USB. Unplug once CopiaGo connects over Wi-Fi.
+为什么需要开发者模式？	Why is Developer Mode required?
+用于调用苹果的系统剪贴板服务，	It lets CopiaGo use Apple’s clipboard service.
+实现双向同步，无需在手机上安装 App。	Sync both ways without installing an iPhone app.
+会访问哪些数据？	What data does CopiaGo access?
+仅用于设备连接、剪贴板同步和文件传输，	Device info, clipboard content and files you transfer.
+不主动读取其他无关内容。	CopiaGo doesn’t read unrelated content.
+我的数据安全吗？	How is my data protected?
+同步内容在已配对设备间加密直传，不经过云端。	Transfers are direct and encrypted. No cloud relay.
+同一局域网内未配对的设备无法读取。	Only paired devices on your network can read them.
+无遥测，不上传个人内容。	No telemetry or uploads of personal content.
+请仅与信任的电脑配对，不再使用时可随时关闭开发者模式。	Only pair with a PC you trust. You can turn off Developer Mode when you stop using CopiaGo.
 我已开启，继续连接	Developer Mode is on. Continue
 继续连接	Continue
 连接并信任你的 iPhone	Connect and trust your iPhone

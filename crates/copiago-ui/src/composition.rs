@@ -534,7 +534,12 @@ pub struct PopupScene {
 impl PopupScene {
     #[cfg(test)]
     pub(crate) fn offscreen(bounds: PopupBounds) -> Result<Self> {
-        let placement = Placement::new(POINT::default(), bounds, DEFAULT_DPI)?;
+        Self::offscreen_at_dpi(bounds, DEFAULT_DPI)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offscreen_at_dpi(bounds: PopupBounds, dpi: u32) -> Result<Self> {
+        let placement = Placement::new(POINT::default(), bounds, dpi)?;
         Self::new(&Compositor::new()?, Rc::default(), placement)
     }
 

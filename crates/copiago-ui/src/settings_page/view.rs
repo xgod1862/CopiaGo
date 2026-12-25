@@ -162,7 +162,17 @@ impl SettingsView {
                 || matches!(next_layout.content, ContentKey::Guide { .. });
             self.body
                 .refresh(scene, animator, state, &next_layout, geometry, frame, now)?;
-            if geometry.inline && (geometry.lines != self.geometry.lines || !self.geometry.inline) {
+            // A reader may be at the end of the privacy notes when the next
+            // pairing step appears. Keep the active instructions in view.
+            let guide_step_changed = matches!(
+                (&self.layout.content, &next_layout.content),
+                (ContentKey::Guide { phase: old, .. }, ContentKey::Guide { phase: new, .. })
+                    if old != new
+            );
+            if guide_step_changed
+                || geometry.inline
+                    && (geometry.lines != self.geometry.lines || !self.geometry.inline)
+            {
                 self.body.scroll.scroll_to(animator, 0., now)?;
             }
             self.visual.SetSize(Vector2::new(WIDTH, geometry.height))?;
@@ -351,6 +361,7 @@ enum ContentKey {
     },
     Guide {
         phase: ConnectionPhase,
+        unpaired: bool,
         offer_pc_history: bool,
         complete: bool,
         result: (&'static str, &'static str),
@@ -386,6 +397,7 @@ impl LayoutKey {
             },
             SettingsScreen::PairingGuide => ContentKey::Guide {
                 phase: connection.phase,
+                unpaired: state.unpaired(),
                 offer_pc_history: state.can_activate(SettingsAction::OpenPcHistory),
                 complete: connection.pairing_complete(),
                 result: connection.pairing_result(),

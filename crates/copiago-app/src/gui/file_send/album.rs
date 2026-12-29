@@ -50,10 +50,18 @@ fn choose_destination(
 }
 
 pub(super) struct Choice {
-    pub(super) row: Option<HistoryRowId>,
+    origin: Option<HistoryOrigin<HistoryRowId>>,
     epoch: u64,
-    revision: Option<u64>,
     rx: mpsc::Receiver<Result<Option<Request<HistoryRowId>>, PrepareError>>,
+}
+
+impl FileSender {
+    /// Disconnect the answer channel even if the native prompt is still open.
+    pub(super) fn revoke_destination(&mut self, row: Option<HistoryRowId>) -> bool {
+        self.destination
+            .take_if(|d| d.origin.as_ref().is_some_and(|o| o.affected(row)))
+            .is_some()
+    }
 }
 
 impl Host<'_> {
@@ -88,11 +96,8 @@ impl Host<'_> {
             .map_or_else(|| "iPhone".to_owned(), |view| view.title);
         let (tx, rx) = mpsc::channel();
         let choice = Choice {
-            row: request.row,
+            origin: request.origin.clone(),
             epoch: self.phone.sender.target_epoch,
-            revision: request
-                .row
-                .and_then(|row| self.history_page.file_revision(row)),
             rx,
         };
         let wake = self.phone.sender.wake;
@@ -138,12 +143,8 @@ impl Host<'_> {
         };
         let unchanged = self.phone.online()
             && self.phone.sender.target_epoch == choice.epoch
-            && self.phone.settings.settings().save_photos
-            && choice.row.is_none_or(|row| {
-                self.history_page
-                    .file_revision(row)
-                    .is_some_and(|r| Some(r) == choice.revision)
-            });
+            && self.phone.settings.settings().save_photos;
+        // start_file rechecks every history row, including standalone cards.
         self.phone.sender.destination = None;
         match result {
             Ok(Some(request)) if unchanged => self.start_file(request, None, None),
@@ -205,4 +206,56 @@ impl Host<'_> {
         request.save_photos = true;
         self.start_file(request, None, None);
     }
+}
+
+#[test]
+fn deleting_a_sibling_revokes_an_open_destination_even_without_a_status_row() {
+    use copiago_core::history::{Entry, Source};
+    use copiago_ui::history::{HistoryList, HistoryPage};
+    let fixture = super::tests::Fixture::new();
+    let pins = ["a.png", "b.png"].map(|name| {
+        let path = fixture.sample(name, b"image");
+        copiago_core::files::local::LocalFile::capture(&path)
+            .unwrap()
+            .pin()
+            .unwrap()
+    });
+    let row = |id| HistoryRowId {
+        source: Source::Pc,
+        id,
+    };
+    let pictures = |ids: &[i64]| HistoryList {
+        enabled: true,
+        entries: ids
+            .iter()
+            .map(|&id| Entry {
+                id,
+                kind: "image".into(),
+                image_group: 11,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_entries(HistoryList::default(), pictures(&[2, 1]));
+    let origin =
+        HistoryOrigin::capture([row(1), row(2)], |r| page.file_source_revision(r)).unwrap();
+    let request = pinned_files(pins.into(), origin).unwrap();
+    assert!(request.row.is_none());
+    let mut sender = FileSender::new(WindowWaker::default());
+    let (tx, rx) = mpsc::channel();
+    sender.destination = Some(Choice {
+        epoch: 0,
+        origin: request.origin.clone(),
+        rx,
+    });
+    assert!(!sender.revoke_destination(Some(row(3))));
+    assert!(sender.revoke_destination(Some(row(1))));
+    assert!(tx.send(Ok(Some(request.clone()))).is_err());
+    // Even without explicit cancellation, prune and ID reuse invalidate the selection.
+    let origin = request.origin.unwrap();
+    page.set_entries(HistoryList::default(), pictures(&[2]));
+    assert!(!origin.current(|r| page.file_source_revision(r)));
+    page.set_entries(HistoryList::default(), pictures(&[2, 1]));
+    assert!(!origin.current(|r| page.file_source_revision(r)));
 }

@@ -37,9 +37,37 @@ pub struct SourceStamp {
     pub size: u64,
 }
 
+/// A standalone transfer card can still refer to history. Keep the exact
+/// selection and its revisions through destination choices, reconnect and retry.
+#[derive(Clone)]
+pub struct HistoryOrigin<R>(Arc<[(R, u64)]>);
+
+impl<R: Copy + Eq> HistoryOrigin<R> {
+    pub fn capture(
+        rows: impl IntoIterator<Item = R>,
+        revision: impl Fn(R) -> Option<u64>,
+    ) -> Option<Self> {
+        let rows = rows
+            .into_iter()
+            .map(|row| Some((row, revision(row)?)))
+            .collect::<Option<Vec<_>>>()?;
+        (!rows.is_empty()).then(|| Self(rows.into()))
+    }
+
+    pub fn current(&self, revision: impl Fn(R) -> Option<u64>) -> bool {
+        self.0.iter().all(|&(row, rev)| revision(row) == Some(rev))
+    }
+
+    pub fn affected(&self, deleted: Option<R>) -> bool {
+        deleted.is_none_or(|deleted| self.0.iter().any(|&(row, _)| row == deleted))
+    }
+}
+
 #[derive(Clone)]
 pub struct Request<R> {
+    /// Optional inline status row, independent of the source of the files.
     pub row: Option<R>,
+    pub origin: Option<HistoryOrigin<R>>,
     pub paths: Arc<[PathBuf]>,
     /// Saved receipts carry only the display name in `paths` until the send
     /// worker resolves this identity. Never recapture a card link by name.
@@ -62,6 +90,7 @@ impl<R> Request<R> {
     pub fn new(row: Option<R>, paths: Vec<PathBuf>, mode: Mode) -> Self {
         Self {
             row,
+            origin: None,
             paths: paths.into(),
             #[cfg(windows)]
             saved: None,
@@ -178,12 +207,15 @@ impl<R: Copy + Eq, P, M> Task<R, P, M> {
     }
 
     pub fn belongs_to_history(&self, deleted: Option<R>) -> bool {
-        let row = match self {
-            Self::Active { request, .. } => request.row,
-            Self::Finished { row, .. } => *row,
-            Self::Idle => None,
+        let (row, request) = match self {
+            Self::Active { request, .. } => (request.row, Some(request)),
+            Self::Finished { row, retry, .. } => (*row, retry.as_ref().map(|(_, request)| request)),
+            Self::Idle => return false,
         };
-        row.is_some() && (deleted.is_none() || row == deleted)
+        (row.is_some() && (deleted.is_none() || row == deleted))
+            || request
+                .and_then(|r| r.origin.as_ref())
+                .is_some_and(|o| o.affected(deleted))
     }
 
     /// Invalidate both active work and completed retries when the user changes
@@ -295,6 +327,41 @@ mod tests {
         changed: None,
         size: 5,
     };
+
+    #[test]
+    fn standalone_history_sends_revoke_the_full_selection_including_retries() {
+        for (rows, retry) in [(vec![5], Retry::Same), (vec![5, 6, 7], Retry::Item(2))] {
+            let mut files = Request::new(None, vec!["file".into(); rows.len()], Mode::Unified);
+            assert!(files.verify_sources(vec![SAMPLE; rows.len()]));
+            files.origin = HistoryOrigin::capture(rows.iter().copied(), |row| Some(row + 50));
+            let mut task = SendTask::Active {
+                id: 9,
+                request: files.clone(),
+                phase: Arc::new(()),
+            };
+            for row in &rows {
+                assert!(task.belongs_to_history(Some(*row)));
+            }
+            assert!(task.finish(9, Some(retry), "disconnected"));
+            assert!(task.belongs_to_history(None));
+            assert!(!task.belongs_to_history(Some(8)));
+            let retry = task.retry(9).unwrap();
+            assert!(retry.row.is_none());
+            // Each confirmation or individual retry must reject even a missing
+            // sibling and a newly inserted entry with the same SQLite ID.
+            for row in rows {
+                assert!(task.belongs_to_history(Some(row)));
+                for request in [&files, &retry] {
+                    let origin = request.origin.as_ref().unwrap();
+                    assert!(origin.current(|id| Some(id + 50)));
+                    assert!(!origin.current(|id| (id != row).then_some(id + 50)));
+                    assert!(!origin.current(|id| Some(id + 50 + u64::from(id == row))));
+                }
+            }
+            task.retire();
+            assert!(task.retry(9).is_none());
+        }
+    }
 
     #[test]
     fn individual_retry_cannot_send_a_replacement_or_unchecked_source() {

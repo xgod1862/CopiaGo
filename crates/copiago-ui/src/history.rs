@@ -993,6 +993,18 @@ impl HistoryPage {
             .map(|r| r.revision)
     }
 
+    /// Selections may span multiple PC image rows. Filtering the list must not
+    /// invalidate a send, but removing or reusing any of its row IDs must.
+    pub fn file_source_revision(&self, id: HistoryRowId) -> Option<u64> {
+        self.record(id)
+            .filter(|r| {
+                id.source == Source::Pc
+                    && (r.entry.kind == "pc_files"
+                        || (r.entry.kind == "image" && r.entry.image_group != 0))
+            })
+            .map(|r| r.revision)
+    }
+
     pub fn filter(&self) -> Filter {
         self.filter
     }

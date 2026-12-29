@@ -762,7 +762,9 @@ impl Host<'_> {
                     self.report_send(message!("找不到原文件，请重新选择文件"));
                     return;
                 };
-                let revision = self.history_page.file_revision(row);
+                let Some(origin) = self.file_origin([row]) else {
+                    return;
+                };
                 self.images.submit(
                     Operation::SendHistory,
                     move || {
@@ -770,16 +772,11 @@ impl Host<'_> {
                             .into_iter()
                             .map(|f| f.pin())
                             .collect::<io::Result<_>>()
-                            .and_then(crate::gui::file_send::pinned_files)
+                            .and_then(|pins| crate::gui::file_send::pinned_files(pins, origin))
                     },
-                    move |host, request, _| {
-                        if revision.is_none() || host.history_page.file_revision(row) != revision {
-                            return;
-                        }
-                        match request {
-                            Ok(request) => host.confirm_local_request(request),
-                            Err(_) => host.report_send(message!("文件已更改，请重新选择文件")),
-                        }
+                    move |host, request, _| match request {
+                        Ok(request) => host.confirm_local_request(request),
+                        Err(_) => host.report_send(message!("文件已更改，请重新选择文件")),
                     },
                 );
                 return;

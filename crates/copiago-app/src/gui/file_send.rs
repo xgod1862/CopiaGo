@@ -12,7 +12,7 @@ mod tests;
 mod upload;
 
 use super::Host;
-use crate::file_task::{Mode, Request, Retry, SourceStamp, Task};
+use crate::file_task::{HistoryOrigin, Mode, Request, Retry, SourceStamp, Task};
 use crate::window::WindowWaker;
 use copiago_core::{
     clip::{Clip, FileDelivery, FileWrite, MAX_OUTBOUND_BYTES},
@@ -277,16 +277,32 @@ impl FileSender {
 }
 
 impl Host<'_> {
+    pub(super) fn file_origin(
+        &self,
+        rows: impl IntoIterator<Item = HistoryRowId>,
+    ) -> Option<HistoryOrigin<HistoryRowId>> {
+        HistoryOrigin::capture(rows, |row| self.history_page.file_source_revision(row))
+    }
+
+    /// History may have been pruned while a native confirmation was open.
+    /// Never silently narrow a previously confirmed selection.
+    pub(super) fn check_file_history(&mut self, request: &Request<HistoryRowId>) -> bool {
+        let Some(origin) = &request.origin else {
+            return true;
+        };
+        if !self.popup.visible() {
+            self.refresh_entries();
+        }
+        if origin.current(|row| self.history_page.file_source_revision(row)) {
+            return true;
+        }
+        self.report_send(message!("历史记录已变化，请重新选择文件"));
+        false
+    }
+
     pub(super) fn remove_file_history(&mut self, row: Option<HistoryRowId>) {
-        if self
-            .phone
-            .sender
-            .destination
-            .as_ref()
-            .and_then(|d| d.row)
-            .is_some_and(|origin| row.is_none_or(|row| row == origin))
-        {
-            self.phone.sender.destination = None;
+        if self.phone.sender.revoke_destination(row) {
+            self.report_send(message!("历史记录已变化，请重新选择文件"));
         }
         if !self.phone.sender.task.belongs_to_history(row) {
             return;
@@ -304,7 +320,10 @@ impl Host<'_> {
         } else if !self.phone.sender.cancel_before_write() {
             self.phone.sender.task.detach_source();
         } else {
+            // A finished retry and an unrelated destination dialog can coexist.
+            let other_choice = self.phone.sender.destination.take();
             self.phone.sender.cancel("history_removed");
+            self.phone.sender.destination = other_choice;
         }
     }
 
@@ -435,7 +454,9 @@ impl Host<'_> {
         batch: Option<Batch>,
         previous: Option<u64>,
     ) {
-        if !self.can_start_file() {
+        // All paths, including an album confirmation and both retry actions,
+        // pass this point before opening the files or allocating an upload.
+        if !self.check_file_history(&request) || !self.can_start_file() {
             return;
         }
         let batch = batch.or_else(|| Self::plan_batch(&request));
@@ -1014,6 +1035,7 @@ pub(super) fn inspect_selection(request: &Request<HistoryRowId>) -> Result<u64, 
 /// the gap between preparation, recipient selection and a later retry.
 pub(super) fn pinned_files(
     pins: Vec<copiago_core::files::local::PinnedPath>,
+    origin: HistoryOrigin<HistoryRowId>,
 ) -> io::Result<Request<HistoryRowId>> {
     let mut stamps = Vec::with_capacity(pins.len());
     let mut paths = Vec::with_capacity(pins.len());
@@ -1023,7 +1045,8 @@ pub(super) fn pinned_files(
         stamps.push(stamp);
         paths.push(pin.path().to_owned());
     }
-    let request = Request::new(None, paths, Mode::Manual);
+    let mut request = Request::new(None, paths, Mode::Manual);
+    request.origin = Some(origin);
     if !request.verify_sources(stamps) {
         return Err(io::ErrorKind::InvalidData.into());
     }

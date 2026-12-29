@@ -548,6 +548,7 @@ iPhone 保存失败。请检查「照片」或「我的 iPhone → 下载 → Co
 无法读取文件，请重新选择文件	Could not read the file. Select the files again.
 请先把云端文件下载到电脑，再选择发送	Download the cloud file to your PC, then select it again.
 请先将文件另存到本机，再选择发送	Save the file locally on this PC, then select it again.
+历史记录已变化，请重新选择文件	History changed. Select the files again.
 文件已更改，请重新选择文件	File changed. Select the files again.
 打包失败，请重新选择文件	Could not create the ZIP. Select the files again.
 iPhone 剪贴板服务没有响应，请在重新连接后重试	The iPhone clipboard service did not respond. Retry after reconnecting.

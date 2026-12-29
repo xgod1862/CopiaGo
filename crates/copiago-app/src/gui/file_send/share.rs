@@ -7,8 +7,22 @@ use crate::lan::{self, Control, Download, Event, Network};
 use copiago_core::i18n::{Language, tr};
 
 pub(in crate::gui) struct Share {
+    origin: Option<HistoryOrigin<HistoryRowId>>,
     control: Control,
     worker: thread::JoinHandle<()>,
+}
+
+impl Share {
+    pub(in crate::gui) fn remove_history(&self, row: Option<HistoryRowId>) -> bool {
+        if !self.worker.is_finished()
+            && !self.control.stopped()
+            && self.origin.as_ref().is_some_and(|o| o.affected(row))
+        {
+            self.control.cancel();
+            return true;
+        }
+        false
+    }
 }
 
 impl Drop for Share {
@@ -42,6 +56,7 @@ impl Host<'_> {
         let language = self.phone.settings.language();
         let control = Control::default();
         let cancel = control.clone();
+        let origin = request.origin.clone();
         match thread::Builder::new()
             .name("local-download".into())
             .spawn(move || {
@@ -51,7 +66,13 @@ impl Host<'_> {
                     dialog::show(request, result, language, cancel);
                 }
             }) {
-            Ok(worker) => self.lan_share = Some(Share { control, worker }),
+            Ok(worker) => {
+                self.lan_share = Some(Share {
+                    control,
+                    worker,
+                    origin,
+                })
+            }
             Err(_) => self.share_notice(message!("无法打开扫码传文件窗口")),
         }
     }

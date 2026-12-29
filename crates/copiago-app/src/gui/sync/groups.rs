@@ -276,6 +276,7 @@ fn restore_group(
     history: &history::History,
     ids: &[i64],
     action: ImageGroupAction,
+    origin: Option<crate::file_task::HistoryOrigin<HistoryRowId>>,
 ) -> Result<GroupUse, ClipboardError> {
     let mut items = Vec::with_capacity(ids.len());
     let mut pins = Vec::with_capacity(ids.len());
@@ -306,7 +307,7 @@ fn restore_group(
         )?)?)),
         ImageGroupAction::Send => Ok(GroupUse::Send(Clip::Images(normalized_images(&items)?))),
         ImageGroupAction::Originals => Ok(GroupUse::Originals(
-            crate::gui::file_send::pinned_files(pins)?,
+            crate::gui::file_send::pinned_files(pins, origin.ok_or(ClipboardError::InvalidImage)?)?,
         )),
     }
 }
@@ -334,11 +335,16 @@ impl Host<'_> {
             (Operation::SendHistory, None)
         };
         let history = self.history.clone();
+        let origin = if action == ImageGroupAction::Originals {
+            self.file_origin(ids.iter().map(|&id| HistoryRowId { id, ..row }))
+        } else {
+            None
+        };
         let requested = Instant::now();
         let sequence = self.clipboard.sequence_number();
         self.images.submit(
             op,
-            move || (restore_group(&history, &ids, action), ids),
+            move || (restore_group(&history, &ids, action, origin), ids),
             move |host, (result, ids), now| {
                 // Clear, deletion and SQLite row-ID reuse all invalidate the
                 // original selection. Never resurrect a removed sibling.
@@ -348,6 +354,9 @@ impl Host<'_> {
                     .is_none_or(|entry| entry.image_group != group)
                     || host.history_page.image_group(row) != ids
                 {
+                    if action == ImageGroupAction::Originals {
+                        host.report_send(message!("历史记录已变化，请重新选择文件"));
+                    }
                     return;
                 }
                 match result {
@@ -392,12 +401,8 @@ impl Host<'_> {
                                 .render(host.phone.settings.language())
                                 .into_owned();
                             host.history_page.pick_recipients(title, targets);
-                            host.pending_send = Some(crate::gui::phones::PendingSend::Originals {
-                                row,
-                                group,
-                                ids,
-                                request,
-                            });
+                            host.pending_send =
+                                Some(crate::gui::phones::PendingSend::Local(request));
                         }
                     }
                     Err(error) => host.report_send(group_error(error)),

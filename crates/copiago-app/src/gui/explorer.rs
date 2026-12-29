@@ -82,6 +82,20 @@ impl Explorer {
         state
     }
 
+    /// Dropping the matching answer channel makes an already open dialog
+    /// harmless. Keep unrelated Explorer selections and reconnects intact.
+    pub(super) fn remove_history(&mut self, row: Option<HistoryRowId>) -> bool {
+        let removed = |files: &Files| files.origin.as_ref().is_some_and(|o| o.affected(row));
+        let waiting = self.waiting.take_if(|files| removed(files)).is_some();
+        let pending = self
+            .pending
+            .take_if(|pending| match pending {
+                Pending::Ready(files) | Pending::Confirming(files, _) => removed(files),
+            })
+            .is_some();
+        waiting || pending
+    }
+
     fn resume_waiting(&mut self) -> bool {
         if self.pending.is_none()
             && let Some(files) = self.waiting.take()
@@ -221,7 +235,12 @@ impl Host<'_> {
             return;
         };
         let files = match pending {
-            Pending::Ready(files) => files,
+            Pending::Ready(files) => {
+                if !self.check_file_history(&files) {
+                    return;
+                }
+                files
+            }
             Pending::Confirming(files, rx) => {
                 match rx.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => {
@@ -237,6 +256,7 @@ impl Host<'_> {
                         return;
                     }
                     Ok(Ok(None)) => return,
+                    Ok(Ok(Some(_))) if !self.check_file_history(&files) => return,
                     Ok(Ok(Some(Action::Connect))) => {
                         self.explorer.waiting = Some(files);
                         let screen = if self.phone.settings.connection().device.is_some() {
@@ -451,4 +471,36 @@ fn reconnect_keeps_a_when_a_second_dialog_is_cancelled_or_rejected() {
         matches!(explorer.pending,Some(Pending::Ready(ref f)) if f.paths[0]==std::path::Path::new("A"))
     );
     assert!(explorer.waiting.is_none());
+}
+
+#[test]
+fn removing_pc_history_revokes_waiting_ready_and_confirming_selections_only() {
+    use crate::file_task::HistoryOrigin;
+    use copiago_core::history::Source;
+    let row = |id| HistoryRowId {
+        source: Source::Pc,
+        id,
+    };
+    let local = || Request::new(None, vec!["manual".into()], Mode::Manual);
+    let mut pc_files = local();
+    pc_files.origin = HistoryOrigin::capture([row(5)], |_| Some(12));
+    let mut explorer = Explorer {
+        waiting: Some(pc_files.clone()),
+        pending: Some(Pending::Ready(local())),
+        ..Explorer::default()
+    };
+    assert!(!explorer.remove_history(Some(row(4))));
+    assert!(explorer.remove_history(Some(row(5))));
+    assert!(explorer.waiting.is_none());
+    assert!(explorer.pending.take().is_some());
+    explorer.waiting = Some(pc_files.clone());
+    assert!(explorer.resume_waiting());
+    assert!(explorer.remove_history(None));
+    assert!(explorer.pending.is_none());
+    let (tx, rx) = mpsc::channel();
+    explorer.waiting = Some(local());
+    explorer.pending = Some(Pending::Confirming(pc_files, rx));
+    assert!(explorer.remove_history(None));
+    assert!(tx.send(Ok(Some(Action::Share))).is_err());
+    assert!(explorer.resume_waiting());
 }

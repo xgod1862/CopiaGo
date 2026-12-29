@@ -54,9 +54,9 @@ fn saved_receipt_rechecks_identity_when_the_send_worker_opens_it() {
     ));
 }
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -72,7 +72,7 @@ impl Fixture {
         Self(root)
     }
 
-    fn sample(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    pub(super) fn sample(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         fs::write(&path, bytes).unwrap();
         path

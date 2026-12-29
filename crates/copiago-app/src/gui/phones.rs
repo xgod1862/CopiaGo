@@ -16,16 +16,7 @@ pub(super) fn next_task() -> u64 {
 }
 
 pub(super) enum PendingSend {
-    Local {
-        paths: Vec<PathBuf>,
-        row: Option<HistoryRowId>,
-    },
-    Originals {
-        row: HistoryRowId,
-        group: i64,
-        ids: Vec<i64>,
-        request: Request<HistoryRowId>,
-    },
+    Local(Request<HistoryRowId>),
     Received(HistoryRowId),
 }
 
@@ -299,6 +290,21 @@ impl Host<'_> {
         self.redraw(now);
     }
     pub(super) fn remove_all_file_history(&mut self, row: Option<HistoryRowId>) {
+        let mut revoked = self.explorer.remove_history(row);
+        if let Some(PendingSend::Local(request)) = &self.pending_send
+            && request.origin.as_ref().is_some_and(|o| o.affected(row))
+        {
+            self.pending_send = None;
+            self.history_page.dismiss_overlay();
+            revoked = true;
+        }
+        revoked |= self
+            .lan_share
+            .as_ref()
+            .is_some_and(|share| share.remove_history(row));
+        if revoked {
+            self.report_send(message!("历史记录已变化，请重新选择文件"));
+        }
         let keys: Vec<_> = self.phones().map(|p| p.key).collect();
         for key in keys {
             self.with_phone(key, |host| host.remove_file_history(row));
@@ -314,14 +320,22 @@ impl Host<'_> {
 
     pub(super) fn prepare_files(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
         let targets = self.online_keys();
+        // Multi-phone sends use standalone cards, but they still depend on the
+        // original history selection until all confirmations are complete.
+        let inline = row.filter(|_| self.peers.is_empty());
+        let mut request = Request::new(inline, paths, Mode::Manual);
+        if let Some(row) = row {
+            let Some(origin) = self.file_origin([row]) else {
+                return;
+            };
+            request.origin = Some(origin);
+        }
         match targets.as_slice() {
             [] => self.report_send(message!("iPhone 未连接，无法发送")),
-            [key] if self.peers.is_empty() => {
-                self.with_phone(*key, |h| h.send_to_phone(row, paths))
-            }
-            [key] => self.with_phone(*key, |h| h.send_to_phone(None, paths)),
+            [key] => self.with_phone(*key, |h| h.send_request(request)),
             _ => {
-                let title = if let [path] = paths.as_slice() {
+                let paths = &request.paths;
+                let title = if let [path] = paths.as_ref() {
                     path.file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
@@ -334,7 +348,7 @@ impl Host<'_> {
                     )
                 };
                 self.history_page.pick_recipients(title, targets);
-                self.pending_send = Some(PendingSend::Local { paths, row });
+                self.pending_send = Some(PendingSend::Local(request));
             }
         }
     }
@@ -389,26 +403,8 @@ impl Host<'_> {
         }
         // The confirmed keys are immutable. Never reassign a lost target.
         match send {
-            PendingSend::Local { paths, row } => {
-                if row.is_some_and(|row| self.history_page.entry(row).is_none()) {
-                    return;
-                }
-                for key in recipients {
-                    self.with_phone(key, |host| host.send_to_phone(None, paths.clone()));
-                }
-            }
-            PendingSend::Originals {
-                row,
-                group,
-                ids,
-                request,
-            } => {
-                if self
-                    .history_page
-                    .entry(row)
-                    .is_none_or(|entry| entry.image_group != group)
-                    || self.history_page.image_group(row) != ids
-                {
+            PendingSend::Local(request) => {
+                if !self.check_file_history(&request) {
                     return;
                 }
                 for key in recipients {

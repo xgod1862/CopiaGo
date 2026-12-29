@@ -121,6 +121,11 @@ impl Host<'_> {
 
     /// Local history and tray selections can enter the same reconnect and confirmation flow.
     pub(super) fn confirm_local_files(&mut self, paths: Vec<PathBuf>) {
+        self.confirm_local_request(Request::new(None, paths, Mode::Manual));
+    }
+
+    /// Preserve stamps captured from a history row through reconnect and authorization.
+    pub(super) fn confirm_local_request(&mut self, files: Files) {
         if matches!(
             self.explorer.pending,
             Some(Pending::Confirming(..) | Pending::Ready(_))
@@ -128,7 +133,7 @@ impl Host<'_> {
             self.report_send(message!("请先完成文件选择"));
             return;
         }
-        self.explorer.pending = Some(Pending::Ready(Request::new(None, paths, Mode::Manual)));
+        self.explorer.pending = Some(Pending::Ready(files));
         self.waker.wake();
     }
 
@@ -331,8 +336,33 @@ fn confirm(
     // SAFETY: The dialog runs synchronously on this worker; buffers and all labels outlive it.
     unsafe { TaskDialogIndirect(&dialog, Some(&mut button), None, None) }
         .map_err(|_| message!("无法打开文件发送确认窗口"))?;
-    Ok(choices
-        .into_iter()
-        .nth(button.saturating_sub(100) as usize)
-        .map(|(action, _)| action))
+    Ok(selected(choices, button))
+}
+
+// Only custom command links are consent. Cancel and Esc use IDCANCEL.
+fn selected(choices: Vec<(Action, HSTRING)>, button: i32) -> Option<Action> {
+    let index = usize::try_from(button).ok()?.checked_sub(100)?;
+    choices.into_iter().nth(index).map(|(action, _)| action)
+}
+
+#[test]
+fn closing_the_dialog_never_selects_the_first_phone_or_local_share() {
+    let options = || {
+        vec![
+            (
+                Action::Send(Target {
+                    key: 11,
+                    epoch: 1,
+                    mode: Mode::Manual,
+                }),
+                HSTRING::new(),
+            ),
+            (Action::Share, HSTRING::new()),
+        ]
+    };
+    for id in [-1, 0, 1, IDCANCEL.0, 99, 102] {
+        assert!(selected(options(), id).is_none());
+    }
+    assert!(matches!(selected(options(), 100), Some(Action::Send(_))));
+    assert!(matches!(selected(options(), 101), Some(Action::Share)));
 }

@@ -31,6 +31,8 @@ const FORGET_WINDOW: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingSwitch {
     FileShortcut,
+    SavePhotos,
+    SaveSyncedPhotos,
     ZipSingleFile,
     Pull,
     Push,
@@ -402,7 +404,10 @@ impl SettingsState {
 
     /// Called for the sending profile, including when another phone is selected.
     pub fn observe_shortcut(&mut self, revision: Option<[u32; 3]>) {
-        if self.settings.shortcut_revision != revision && !self.forgetting {
+        if self.settings.unified_file_shortcut
+            && self.settings.shortcut_revision != revision
+            && !self.forgetting
+        {
             self.save(SettingsChange::ShortcutRevision(revision));
         }
     }
@@ -410,6 +415,8 @@ impl SettingsState {
     fn load_shortcut(&mut self) {
         if let Some(profile) = &self.profile {
             let device = Settings::load(profile);
+            self.settings.save_photos = device.save_photos;
+            self.settings.save_synced_photos = device.save_synced_photos;
             self.settings.shortcut_revision = device.shortcut_revision;
             self.settings.file_shortcut = device.file_shortcut;
             self.settings.unified_file_shortcut = device.unified_file_shortcut;
@@ -596,6 +603,15 @@ impl SettingsState {
 
     pub fn switch(&self, setting: SettingSwitch) -> (bool, bool) {
         let checked = match setting {
+            SettingSwitch::SavePhotos => {
+                return (
+                    self.settings.save_photos,
+                    self.settings.unified_file_shortcut,
+                );
+            }
+            SettingSwitch::SaveSyncedPhotos => {
+                return (self.settings.save_synced_photos, self.settings.save_photos);
+            }
             SettingSwitch::FileShortcut => self.settings.file_shortcut,
             SettingSwitch::ZipSingleFile => self.settings.zip_single_file,
             SettingSwitch::Pull => self.settings.pull,
@@ -662,6 +678,9 @@ impl SettingsState {
     pub fn can_activate(&self, action: SettingsAction) -> bool {
         match action {
             SettingsAction::Toggle(SettingSwitch::ExplorerMenu) => self.explorer_menu.is_some(),
+            SettingsAction::Toggle(
+                setting @ (SettingSwitch::SavePhotos | SettingSwitch::SaveSyncedPhotos),
+            ) => !self.forgetting && self.switch(setting).1,
             SettingsAction::Toggle(SettingSwitch::Startup) => {
                 matches!(self.startup, StartupState::Available { .. })
             }
@@ -789,6 +808,8 @@ impl SettingsState {
                         self.shortcut_setup = false;
                         SettingsChange::FileShortcut(false)
                     }
+                    SettingSwitch::SavePhotos => SettingsChange::SavePhotos(value),
+                    SettingSwitch::SaveSyncedPhotos => SettingsChange::SaveSyncedPhotos(value),
                     SettingSwitch::ZipSingleFile => SettingsChange::ZipSingleFile(value),
                     SettingSwitch::Pull => SettingsChange::Pull(value),
                     SettingSwitch::Push => SettingsChange::Push(value),
@@ -930,6 +951,8 @@ impl SettingsState {
             SettingsChange::FileShortcut(_)
                 | SettingsChange::ConfirmUnifiedShortcut
                 | SettingsChange::ShortcutRevision(_)
+                | SettingsChange::SavePhotos(_)
+                | SettingsChange::SaveSyncedPhotos(_)
         ) && self.profile.is_some();
         let dir = if per_phone {
             self.profile.as_ref().unwrap()
@@ -939,6 +962,8 @@ impl SettingsState {
         match Settings::update(dir, change.clone()) {
             Ok(settings) => {
                 if per_phone {
+                    self.settings.save_photos = settings.save_photos;
+                    self.settings.save_synced_photos = settings.save_synced_photos;
                     self.settings.shortcut_revision = settings.shortcut_revision;
                     self.settings.file_shortcut = settings.file_shortcut;
                     self.settings.unified_file_shortcut = settings.unified_file_shortcut;

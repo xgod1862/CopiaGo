@@ -43,6 +43,22 @@ class CandidateTests(unittest.TestCase):
         for i in (3, 33, 38, 46, 50, 52, 59, 63, 66, 71):
             self.assertIn(original[i], actions)
 
+    def test_photos_branch_reports_only_after_the_action_returns(self):
+        actions = sc.build()["WFWorkflowActions"]
+        ids = {sc.params(a).get("UUID"): i for i, a in enumerate(actions)}
+        index = ids[uid("save-to-photos")]
+        self.assertEqual(sc.params(actions[index-1])["WFCondition"], 100)
+        self.assertEqual(sc.params(actions[index-2])["WFMatchTextPattern"], r"\Aphotos\z")
+        self.assertEqual(sc.params(actions[index-3])["WFDictionaryKey"], "destination")
+        self.assertEqual(sc.params(actions[index+1])["WFInput"]["Variable"]["Value"]["OutputUUID"],
+                         uid("save-to-photos"))
+        report = sc.params(actions[index+2])
+        self.assertEqual(report["WFHTTPHeaders"], sc.header("X-CopiaGo-Save", "photos"))
+        self.assertEqual(sc.params(actions[index+3])["WFControlFlowMode"], 1)
+        self.assertEqual(actions[index+4]["WFWorkflowActionIdentifier"], PREFIX + "exit")
+        self.assertEqual(sc.params(actions[index+6])["WFControlFlowMode"], 1)
+        self.assertEqual(actions[index+7]["WFWorkflowActionIdentifier"], PREFIX + "documentpicker.save")
+
     def test_folders_and_version(self):
         actions = deepcopy(sc.build()["WFWorkflowActions"])
         downloads, folder = map(sc.params, actions[:2])

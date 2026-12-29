@@ -261,6 +261,8 @@ fn writes_each_json_setting_using_the_python_schema() {
             file_shortcut: false,
             unified_file_shortcut: false,
             shortcut_revision: None,
+            save_photos: false,
+            save_synced_photos: false,
             zip_single_file: true,
             pull: false,
             push: true,
@@ -682,8 +684,8 @@ fn explorer_menu_is_opt_in_and_only_changes_after_host_readback() {
 fn only_manifest_evidence_updates_the_current_phone() {
     let fixture = Fixture::new();
     let mut state = SettingsState::load(fixture.path(), "");
-    let a = fixture.path().join("a");
-    let b = fixture.path().join("b");
+    let a = fixture.path().join("A");
+    let b = fixture.path().join("B");
     for profile in [&a, &b] {
         Settings::update(profile, SettingsChange::ConfirmUnifiedShortcut).unwrap();
     }
@@ -699,4 +701,38 @@ fn only_manifest_evidence_updates_the_current_phone() {
     state.reload();
     assert_eq!(state.settings().shortcut_revision, None);
     assert!(state.settings().unified_file_shortcut);
+}
+
+#[test]
+fn photos_are_opt_in_per_phone_and_legacy_mode_clears_consent() {
+    let fixture = Fixture::new();
+    let mut state = SettingsState::load(fixture.path(), "");
+    let a = fixture.path().join("A");
+    let b = fixture.path().join("B");
+    for profile in [&a, &b] {
+        Settings::update(profile, SettingsChange::ConfirmUnifiedShortcut).unwrap();
+    }
+    let primary = SettingsAction::Toggle(SettingSwitch::SavePhotos);
+    let automatic = SettingsAction::Toggle(SettingSwitch::SaveSyncedPhotos);
+    let now = Instant::now();
+    state.bind_profile(a.clone());
+    assert!(!state.settings().save_photos);
+    assert!(!state.can_activate(automatic));
+    assert!(state.activate(primary, now).is_some());
+    assert!(!state.settings().save_synced_photos);
+    assert!(state.activate(automatic, now).is_some());
+    state.bind_profile(b);
+    assert!(!state.settings().save_photos && !state.settings().save_synced_photos);
+    state.bind_profile(a.clone());
+    assert!(state.settings().save_synced_photos);
+    state.activate(primary, now);
+    state.activate(primary, now);
+    assert!(!state.settings().save_synced_photos);
+    Settings::update(&a, SettingsChange::FileShortcut(true)).unwrap();
+    state.reload();
+    assert!(!state.can_activate(primary));
+    assert!(!state.settings().save_photos && !state.settings().save_synced_photos);
+    Settings::update(&a, SettingsChange::ConfirmUnifiedShortcut).unwrap();
+    state.reload();
+    assert!(!state.settings().save_photos);
 }

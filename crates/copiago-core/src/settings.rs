@@ -74,6 +74,8 @@ pub struct Settings {
     pub unified_file_shortcut: bool,
     /// Last revision reported by this phone. Never inferred from the QR.
     pub shortcut_revision: Option<[u32; 3]>,
+    pub save_photos: bool,
+    pub save_synced_photos: bool,
     pub zip_single_file: bool,
     pub pull: bool,
     pub push: bool,
@@ -108,6 +110,8 @@ pub enum SettingsChange {
     FileShortcut(bool),
     ConfirmUnifiedShortcut,
     ShortcutRevision(Option<[u32; 3]>),
+    SavePhotos(bool),
+    SaveSyncedPhotos(bool),
     ZipSingleFile(bool),
     Pull(bool),
     Push(bool),
@@ -140,6 +144,7 @@ impl Settings {
             SettingsChange::FileShortcut(_) => Some(false),
             _ => None,
         };
+        let clear_synced = matches!(change, SettingsChange::SavePhotos(false));
         let both_sources = matches!(&change, SettingsChange::AllHistory(_));
         let (key, value) = change.into_entry()?;
         let _guard = WRITE_LOCK
@@ -158,6 +163,9 @@ impl Settings {
             document.insert("pc_history".into(), value.clone());
         }
         document.insert(key.to_owned(), value);
+        if clear_synced {
+            document.remove("save_synced_photos");
+        }
         if let Some(unified) = shortcut {
             if unified {
                 document.insert(
@@ -167,6 +175,8 @@ impl Settings {
             } else {
                 document.remove("manifest_file_shortcut_confirmed");
                 document.remove("shortcut_revision");
+                document.remove("save_photos");
+                document.remove("save_synced_photos");
             }
         }
         let bytes = serde_json::to_vec(&document)?;
@@ -179,7 +189,12 @@ impl Settings {
         let language =
             serde_json::from_str::<String>(raw_setting(document, "language")).unwrap_or_default();
         let file_shortcut = read_bool(document, "merged_file_shortcut_confirmed", false);
+        let save_photos = file_shortcut
+            && read_bool(document, "manifest_file_shortcut_confirmed", false)
+            && read_bool(document, "save_photos", false);
         Self {
+            save_photos,
+            save_synced_photos: save_photos && read_bool(document, "save_synced_photos", false),
             language: LanguagePreference::from_setting(&language),
             theme: match serde_json::from_str::<String>(raw_setting(document, "theme")).as_deref() {
                 Ok("dark") => ThemePreference::Dark,
@@ -224,6 +239,8 @@ impl SettingsChange {
             Self::PcHistory(value) => ("pc_history", to_raw_value(&value)),
             Self::FileShortcut(value) => ("merged_file_shortcut_confirmed", to_raw_value(&value)),
             Self::ConfirmUnifiedShortcut => ("merged_file_shortcut_confirmed", to_raw_value(&true)),
+            Self::SavePhotos(value) => ("save_photos", to_raw_value(&value)),
+            Self::SaveSyncedPhotos(value) => ("save_synced_photos", to_raw_value(&value)),
             Self::ShortcutRevision(value) => ("shortcut_revision", to_raw_value(&value)),
             Self::ZipSingleFile(value) => ("zip_single_file", to_raw_value(&value)),
             Self::Pull(value) => ("pull", to_raw_value(&value)),

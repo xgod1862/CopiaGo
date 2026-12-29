@@ -360,7 +360,7 @@ impl Card {
 
 /// Shared by the card and notifications for both kinds of uncertain delivery.
 pub fn check_before_retry() -> Message {
-    message!("先核对「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。")
+    message!("先核对「照片」或「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。")
 }
 
 /// Whole percent, held at 99 until every byte is acknowledged.

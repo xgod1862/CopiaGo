@@ -1017,3 +1017,32 @@ fn explorer_selection_is_pinned_before_confirmation_including_offline_waits() {
     assert!(inspect_selection(&excess).is_err());
     assert!(excess.source_sizes().is_none());
 }
+
+#[test]
+fn clipboard_photos_are_prepared_without_resolving_display_names() {
+    let mut request = Request::new(None, vec!["1.png".into(), "2.png".into()], Mode::Unified);
+    request.images = Some(
+        [
+            std::sync::Arc::from(&b"\x89PNG\r\n\x1a\nfirst"[..]),
+            std::sync::Arc::from(&b"\x89PNG\r\n\x1a\nsecond"[..]),
+        ]
+        .into(),
+    );
+    let files_only = Host::plan_batch(&request).unwrap();
+    assert!(matches!(
+        batch::prepare(&request, &files_only, || false),
+        Err(PrepareError::Unsupported)
+    ));
+    request.save_photos = true;
+    let photos = Host::plan_batch(&request).unwrap();
+    let Payload::Batch(entries) = batch::prepare(&request, &photos, || false).unwrap() else {
+        panic!("expected memory images")
+    };
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.receipt().to_photos()));
+    assert_eq!(request.source_sizes().unwrap(), vec![13, 14]);
+    assert!(matches!(
+        batch::prepare(&request, &photos, || true),
+        Err(PrepareError::Cancelled)
+    ));
+}

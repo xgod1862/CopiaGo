@@ -507,3 +507,97 @@ fn a_lost_final_ack_must_warn_before_retrying_an_uncertain_item() {
     assert_eq!(batch.items[0].result(), ItemResult::Unconfirmed);
     assert_eq!(batch.items[1].result(), ItemResult::Pending);
 }
+
+#[tokio::test]
+async fn old_v2_never_saves_photos_as_files() {
+    for header in ["", "X-CopiaGo-Shortcut-Version: 1.1.0\r\n"] {
+        let (pc, mut phone) = tunnel();
+        let batch = Batch::new(vec!["document.pdf".to_string(), "a.JPG".to_string()])
+            .unwrap()
+            .with_photos();
+        let (session, _) = prepare(&pc, &batch).await;
+        let port = session.listener.port();
+        let request = format!(
+            "GET {} HTTP/1.1\r\nX-CopiaGo-Protocol: 2\r\n{header}\r\n",
+            session.path
+        );
+        let client = async {
+            let mut stream = phone.connect(port).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            assert!(stream.read_u8().await.is_err());
+        };
+        let mut progress = |_| panic!("unexpected file send");
+        let (result, ()) = tokio::join!(session.run(1, &mut progress), client);
+        assert_eq!(result, Err(Error::PhotosUnavailable));
+        assert_eq!(batch.current(), None);
+        batch.cancel();
+        assert!(batch.retry(1).unwrap().to_photos(1));
+    }
+}
+
+#[tokio::test]
+async fn photos_share_a_manifest_with_files_but_have_distinct_receipts() {
+    let names = [
+        "doc.PDF",
+        "p.JPG",
+        "p.HEIC",
+        "p.png",
+        "v.mov",
+        "v.mp4",
+        "archive.jpg.zip",
+    ];
+    let batch = Batch::new(names.iter().map(|s| s.to_string()).collect())
+        .unwrap()
+        .with_photos();
+    let (pc, mut phone) = tunnel();
+    let (session, url) = prepare(&pc, &batch).await;
+    let client = async {
+        for (i, item) in manifest(&mut phone, &url).await.iter().enumerate() {
+            let photos = (1..=5).contains(&i);
+            assert_eq!(item["destination"], if photos { "photos" } else { "files" });
+            assert!(get(&mut phone, item["download"].as_str().unwrap(), None).await == data(i));
+            get(
+                &mut phone,
+                item["receipt"].as_str().unwrap(),
+                Some(if photos { "photos" } else { "saved" }),
+            )
+            .await;
+        }
+    };
+    let mut progress = |_| {};
+    let (result, ()) = tokio::join!(session.run(1, &mut progress), client);
+    result.unwrap();
+    assert!(batch.results().all(|(_, r)| r == ItemResult::Saved));
+}
+
+#[tokio::test]
+async fn clipboard_image_can_travel_without_a_temporary_file() {
+    let (pc, mut phone) = tunnel();
+    let batch = Batch::new(vec!["Image.png".into()]).unwrap().with_photos();
+    let bytes = b"\x89PNG\r\n\x1a\nfixture";
+    let file = batch.png(0, Arc::from(&bytes[..])).unwrap();
+    let session = Session::reserve(&pc, vec![file], true).await.unwrap();
+    let url = format!(
+        "http://[fd11::2]:{}{}",
+        session.listener.port(),
+        session.path
+    );
+    let client = async {
+        let item = &manifest(&mut phone, &url).await[0];
+        assert_eq!(
+            get(&mut phone, item["download"].as_str().unwrap(), None).await,
+            bytes
+        );
+        get(
+            &mut phone,
+            item["receipt"].as_str().unwrap(),
+            Some("photos"),
+        )
+        .await;
+    };
+    let mut progress = |_| {};
+    let (result, ()) = tokio::join!(session.run(1, &mut progress), client);
+    result.unwrap();
+    assert_eq!(batch.final_download_result(), Some(SaveResult::Saved));
+}

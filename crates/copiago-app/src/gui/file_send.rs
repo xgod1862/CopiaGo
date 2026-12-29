@@ -1,4 +1,5 @@
 //! Both the tray picker and PC history submit explicit, in-memory send requests.
+mod album;
 mod archive;
 mod batch;
 mod card;
@@ -152,6 +153,7 @@ impl Drop for InlineWrite {
 pub(super) struct FileSender {
     wake: WindowWaker,
     batch: Option<Batch>,
+    destination: Option<album::Choice>,
     task: Task<HistoryRowId, Phase, (Message, StatusTone)>,
     pub(super) first: bool,
     show_busy: bool,
@@ -165,6 +167,7 @@ impl FileSender {
         Self {
             wake,
             batch: None,
+            destination: None,
             task: Task::Idle,
             first: false,
             show_busy: false,
@@ -221,6 +224,7 @@ impl FileSender {
     }
 
     pub(super) fn cancel(&mut self, reason: &'static str) -> Option<HistoryRowId> {
+        self.destination = None;
         if let Some(batch) = self.batch.take() {
             if let Task::Active {
                 phase: Phase::Upload(upload),
@@ -272,6 +276,16 @@ impl FileSender {
 
 impl Host<'_> {
     pub(super) fn remove_file_history(&mut self, row: Option<HistoryRowId>) {
+        if self
+            .phone
+            .sender
+            .destination
+            .as_ref()
+            .and_then(|d| d.row)
+            .is_some_and(|origin| row.is_none_or(|row| row == origin))
+        {
+            self.phone.sender.destination = None;
+        }
         if !self.phone.sender.task.belongs_to_history(row) {
             return;
         }
@@ -373,6 +387,12 @@ impl Host<'_> {
 
     pub(super) fn send_request(&mut self, mut request: Request<HistoryRowId>) {
         request.mode = Self::delivery_mode(&self.phone);
+        if self.phone.settings.settings().save_photos
+            && request.mode == Mode::Unified
+            && self.ask_photo_destination(&mut request)
+        {
+            return;
+        }
         self.start_file(request, None, None);
     }
 
@@ -383,7 +403,12 @@ impl Host<'_> {
             request.row.is_none(),
             std::env::var("COPIAGO_BATCH").as_deref() == Ok("1"),
         );
-        batch.and_then(Batch::new)
+        let batch = Batch::new(batch?)?;
+        Some(if request.save_photos {
+            batch.with_photos()
+        } else {
+            batch
+        })
     }
 
     pub(super) fn retry_file(&mut self, id: u64) {
@@ -472,7 +497,11 @@ impl Host<'_> {
             .spawn(move || {
                 let mut last = None;
                 let mut request = request;
-                let result = if let Err(error) = resolve_saved(&mut request) {
+                let result = if request.images.is_some()
+                    && (batch.is_none() || !request.save_photos || request.mode != Mode::Unified)
+                {
+                    Err(PrepareError::Unsupported)
+                } else if let Err(error) = resolve_saved(&mut request) {
                     Err(error)
                 } else if let Some(batch) = batch {
                     batch::prepare(&request, &batch, || tx.is_closed())
@@ -513,26 +542,43 @@ impl Host<'_> {
 }
 impl super::phones::Phone {
     pub(super) fn file_busy(&self) -> bool {
-        self.sender.task.busy() || self.pushes.file_pending()
+        self.sender.destination.is_some() || self.sender.task.busy() || self.pushes.file_pending()
     }
 }
 
 impl FileSender {
+    pub(super) fn has_photos(&self) -> bool {
+        self.destination.is_some()
+            || match &self.task {
+                Task::Active { request, .. }
+                | Task::Finished {
+                    retry: Some((_, request)),
+                    ..
+                } => request.save_photos,
+                _ => false,
+            }
+    }
+
     pub(super) fn owns(&self, task: u64) -> bool {
         matches!(self.task, Task::Active{id,..}|Task::Finished{id,..} if id==task)
     }
     pub(super) fn preparing(&self) -> bool {
-        matches!(
-            self.task,
-            Task::Active {
-                phase: Phase::Preparing(_),
-                ..
-            }
-        )
+        self.destination.is_some()
+            || matches!(
+                self.task,
+                Task::Active {
+                    phase: Phase::Preparing(_),
+                    ..
+                }
+            )
     }
 }
 impl Host<'_> {
     pub(super) fn file_prepared(&mut self, now: Instant) {
+        if self.phone.sender.destination.is_some() {
+            self.poll_photo_destination();
+            return;
+        }
         let Task::Active {
             id,
             phase: Phase::Preparing(job),
@@ -719,6 +765,7 @@ impl Host<'_> {
     }
 
     pub(super) fn file_disconnected(&mut self) {
+        self.phone.sender.destination = None;
         self.invalidate_picker();
         if let Task::Active { id, .. } = self.phone.sender.task {
             diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));

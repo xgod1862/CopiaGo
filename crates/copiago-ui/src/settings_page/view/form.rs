@@ -867,7 +867,9 @@ impl Builder<'_> {
                     self.state.shortcut_id.share_url()
                 } else if value {
                     format!(
-                        "{}:{:?}:{:?}",
+                        "{}:{}:{}:{:?}:{:?}",
+                        settings.save_photos,
+                        settings.save_synced_photos,
                         settings.unified_file_shortcut,
                         settings.shortcut_revision,
                         self.state.shortcut_offer
@@ -1079,6 +1081,22 @@ impl Builder<'_> {
                 self.scene.theme().muted,
             )?;
             h += 20.;
+            h += self.switch_row(
+                SettingSwitch::SavePhotos,
+                "自动保存到 iPhone 相册",
+                "主动发送的照片和视频存入「照片」，文档仍存入「文件」。需指令 1.2.0 及以上",
+                y + h,
+                RADIO_INDENT,
+            )?;
+            if settings.save_photos {
+                h += self.switch_row(
+                    SettingSwitch::SaveSyncedPhotos,
+                    "也保存自动同步的图片",
+                    "截图也会永久保存，可能会打开快捷指令。仍可粘贴到其他 App",
+                    y + h,
+                    RADIO_INDENT,
+                )?;
+            }
         }
         Ok(h)
     }

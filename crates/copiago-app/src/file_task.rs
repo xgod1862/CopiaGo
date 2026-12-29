@@ -46,6 +46,13 @@ pub struct Request<R> {
     #[cfg(windows)]
     pub saved: Option<copiago_core::files::local::LocalFile>,
     pub mode: Mode,
+    #[cfg(windows)]
+    pub save_photos: bool,
+    #[cfg(windows)]
+    pub auto_photos: bool,
+    /// Synthetic PNG names in paths label the card only. Never resolve them on disk.
+    #[cfg(windows)]
+    pub images: Option<Arc<[Arc<[u8]>]>>,
     sources: Arc<OnceLock<Vec<SourceStamp>>>,
     /// Pin the direct paste's content for a later ZIP retry without keeping the bytes.
     pub direct_digest: Arc<OnceLock<[u8; 32]>>,
@@ -58,6 +65,12 @@ impl<R> Request<R> {
             paths: paths.into(),
             #[cfg(windows)]
             saved: None,
+            #[cfg(windows)]
+            save_photos: false,
+            #[cfg(windows)]
+            auto_photos: false,
+            #[cfg(windows)]
+            images: None,
             mode,
             sources: Arc::default(),
             direct_digest: Arc::default(),
@@ -86,6 +99,9 @@ impl<R> Request<R> {
     /// File sizes recorded when the selection was first opened, in path order.
     #[cfg(windows)]
     pub fn source_sizes(&self) -> Option<Vec<u64>> {
+        if let Some(images) = &self.images {
+            return Some(images.iter().map(|image| image.len() as u64).collect());
+        }
         self.sources
             .get()
             .map(|stamps| stamps.iter().map(|stamp| stamp.size).collect())

@@ -313,13 +313,36 @@ impl FileUi {
 pub(super) struct PushTracker {
     pending: HashMap<u64, PendingPush>,
 }
+/// Share the extra immutable PNG storage between phones. Only confirmed
+/// clipboard pushes may start an independent Photos task.
+type AlbumImages = std::sync::Arc<[std::sync::Arc<[u8]>]>;
+
+fn album_pngs(clip: &Clip) -> Option<AlbumImages> {
+    match clip {
+        Clip::Image { bytes, uti } if uti == "public.png" => {
+            Some([std::sync::Arc::from(bytes.as_slice())].into())
+        }
+        _ => None,
+    }
+}
+
 struct PendingPush {
+    album: Option<AlbumImages>,
     kind: SyncKind,
     row: Option<HistoryRowId>,
     delivery: Option<(FileDelivery, FileWrite)>,
     started: Instant,
 }
 impl PushTracker {
+    /// Disabling Photos also invalidates follow-ups awaiting a clipboard ACK.
+    pub(super) fn stop_photos(&mut self, only_auto: bool) {
+        for pending in self.pending.values_mut() {
+            if !only_auto || pending.row.is_none() {
+                pending.album = None;
+            }
+        }
+    }
+
     pub(super) fn stop_automatic(&mut self) {
         self.pending
             .retain(|_, push| push.row.is_some() || push.delivery.is_some());
@@ -476,6 +499,7 @@ impl Host<'_> {
                 kind = kind_name(kind)
             ));
         }
+        let allow_album = !read.marked;
         let Some(action) = self.clipboard_sync.classify_windows(read, record) else {
             return;
         };
@@ -488,7 +512,14 @@ impl Host<'_> {
             }
         }
         if action.push && !targets.is_empty() {
-            self.broadcast_to(action.clip, action.kind, None, None, targets);
+            self.broadcast_to_with_album(
+                action.clip,
+                action.kind,
+                None,
+                None,
+                targets,
+                allow_album,
+            );
         }
     }
 
@@ -500,6 +531,19 @@ impl Host<'_> {
         source: Option<i64>,
         targets: Vec<i64>,
     ) {
+        self.broadcast_to_with_album(clip, kind, row, source, targets, row.is_some());
+    }
+
+    fn broadcast_to_with_album(
+        &mut self,
+        clip: Clip,
+        kind: SyncKind,
+        row: Option<HistoryRowId>,
+        source: Option<i64>,
+        targets: Vec<i64>,
+        allow_album: bool,
+    ) {
+        let mut album = None;
         let manual = row.map(|row| {
             self.history_page.sending(row);
             self.broadcasts.begin(row, kind, &targets)
@@ -510,7 +554,19 @@ impl Host<'_> {
                 if host.phone.online() {
                     online = true;
                     let id = manual.unwrap_or_else(|| host.phone.pushes.allocate());
+                    let prefs = host.phone.settings.settings();
+                    let save = allow_album
+                        && kind == SyncKind::Image
+                        && source.is_none()
+                        && prefs.save_photos
+                        && (row.is_some() || prefs.save_synced_photos);
+                    if save && album.is_none() {
+                        album = album_pngs(&copy);
+                    }
                     host.enqueue(id, copy, kind, row);
+                    if save && let Some(push) = host.phone.pushes.pending.get_mut(&id) {
+                        push.album = album.clone();
+                    }
                 }
             });
             if !online && let Some(id) = manual {
@@ -542,6 +598,7 @@ impl Host<'_> {
                 self.phone.pushes.pending.insert(
                     id,
                     PendingPush {
+                        album: None,
                         kind,
                         row,
                         delivery,
@@ -676,6 +733,7 @@ impl Host<'_> {
             return;
         };
         let Some(PendingPush {
+            album,
             kind,
             row,
             delivery,
@@ -728,10 +786,13 @@ impl Host<'_> {
                 self.invalidate_paste();
                 if row.is_some() {
                     self.recipient_result(id, self.phone.key, None);
-                    return;
+                } else {
+                    let notice = message!("已发送{kind}到 iPhone", kind = kind_name(kind));
+                    self.set_status(notice, StatusTone::Success);
                 }
-                let notice = message!("已发送{kind}到 iPhone", kind = kind_name(kind));
-                self.set_status(notice, StatusTone::Success);
+                if let Some(images) = album {
+                    self.save_clip_photos(images, row.is_none());
+                }
             }
             Err(error) => {
                 self.phone.outgoing.allow_resend();
@@ -2174,6 +2235,7 @@ fn cancelled_file_does_not_block_another_while_its_fifo_reply_is_pending() {
     pushes.pending.insert(
         1,
         PendingPush {
+            album: None,
             kind: SyncKind::File,
             row: None,
             delivery: Some((FileDelivery::Zip, write.clone())),

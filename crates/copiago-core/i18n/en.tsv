@@ -507,7 +507,7 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 已发送，等待 iPhone 确认保存	Sent. Waiting for iPhone to confirm the save.
 停止等待	Stop waiting
 ZIP 已保存，请在 iPhone 上轻点解压	ZIP saved. Tap it on your iPhone to extract it.
-iPhone 保存失败。请检查「我的 iPhone → 下载 → CopiaGo」和快捷指令的文件访问权限，再重试失败项。	Save failed. Check On My iPhone → Downloads → CopiaGo and file permissions in Shortcuts. Retry failed files.
+iPhone 保存失败。请检查「照片」或「我的 iPhone → 下载 → CopiaGo」及对应的授权，再重试失败项。	Save failed. Check Photos or On My iPhone → Downloads → CopiaGo and the relevant permissions. Retry failed items.
 已发送，iPhone 保存失败	Sent, but your iPhone failed to save the file.
 已发送，保存未确认	Sent. Save unconfirmed.
 发送结果未确认	Delivery unconfirmed
@@ -564,7 +564,7 @@ iPhone 剪贴板服务没有响应，请在重新连接后重试	The iPhone clip
 失败	Failed
 未开始	Not started
 保存未确认，重试可能产生副本	Save unconfirmed, retry may duplicate
-先核对「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。	Check On My iPhone → Downloads → CopiaGo. Retry only missing files to avoid duplicates.
+先核对「照片」或「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。	Check Photos or On My iPhone → Downloads → CopiaGo. Retry only missing files to avoid duplicates.
 已保存 {saved} · 失败 {failed} · 未确认 {unknown} · 未开始 {pending}	Saved {saved} · Failed {failed} · Unconfirmed {unknown} · Not started {pending}
 {summary} · 第 {item} 项（{status}）{name}	{summary} · Item {item} ({status}) {name}
 第 {item} 项 · {reason} · {summary}	Item {item} · {reason} · {summary}
@@ -656,3 +656,13 @@ iPhone 暂未连接	iPhone disconnected
 手机版本待传输确认	Phone version unverified
 手机上次上报 {revision}	Phone last reported {revision}
 {status} · 线上 {revision}	{status} · Online {revision}
+自动保存到 iPhone 相册	Save to iPhone Photos
+主动发送的照片和视频存入「照片」，文档仍存入「文件」。需指令 1.2.0 及以上	Media to Photos, documents to Files. Requires shortcut 1.2.0 or later.
+也保存自动同步的图片	Include auto-synced images
+截图也会永久保存，可能会打开快捷指令。仍可粘贴到其他 App	Keeps screenshots too. May open Shortcuts. Paste remains available.
+相册 · {name}	Photos · {name}
+{photos} 项存入「照片」，其余 {files} 项存入「文件」。按此方式发送吗？选「否」可将本次全部内容存入「文件」。	Save {photos} to Photos and the other {files} to Files? Choose No to save everything to Files this time.
+图片已同步。文件传输忙，本次未存入相册。	Image synced. Transfer busy, skipped saving to Photos.
+其中 {count} 项已存入相册	{count} saved to Photos
+已存入相册	Saved to Photos
+未发送。存入相册需要 1.2.0 或更新的「CopiaGo传文件」。请添加支持相册的版本，或重新发送并选择全部存入「文件」。	Not sent. Photos requires CopiaGo传文件 1.2.0 or later. Install a compatible version or send again and choose Files for all items.

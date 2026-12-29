@@ -42,6 +42,7 @@ pub enum UploadError {
     Cancelled,
     Shortcut,
     ShortcutVersion,
+    PhotosUnavailable,
     /// No valid initial request arrived (manifest or legacy download).
     AuthorizationTimeout,
     /// The manifest arrived, but the shortcut never requested this file.
@@ -303,6 +304,9 @@ fn response(name: &str, size: u64) -> String {
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .as_deref()
     {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("heic") => "image/heic",
         Some("mp4") => "video/mp4",
         Some("mov") => "video/quicktime",
         Some("pdf") => "application/pdf",

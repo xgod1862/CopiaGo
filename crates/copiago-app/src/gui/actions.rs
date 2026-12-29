@@ -401,6 +401,16 @@ impl Host<'_> {
             self.phone.settings.settings().clone(),
             self.clipboard.sequence_number(),
         );
+        if matches!(change, SettingsChange::SaveSyncedPhotos(false)) {
+            self.stop_synced_photos();
+        }
+        if matches!(change, SettingsChange::Push(false))
+            || matches!(&change, SettingsChange::PushTypes(kinds) if !kinds.contains(&copiago_core::settings::SyncKind::Image))
+        {
+            for key in self.online_keys() {
+                self.with_phone(key, |host| host.stop_synced_photos());
+            }
+        }
         // The manual ZIP preference applies to the next selection only.
         // Never abort an automatic save or discard its receipt when it changes.
         if matches!(change, SettingsChange::ZipSingleFile(_))
@@ -410,8 +420,19 @@ impl Host<'_> {
         }
         if matches!(
             change,
-            SettingsChange::FileShortcut(_) | SettingsChange::ConfirmUnifiedShortcut
+            SettingsChange::SavePhotos(false) | SettingsChange::FileShortcut(_)
         ) {
+            self.phone.pushes.stop_photos(false);
+        }
+        if matches!(change, SettingsChange::SavePhotos(_)) {
+            self.invalidate_picker();
+        }
+        if matches!(
+            change,
+            SettingsChange::FileShortcut(_) | SettingsChange::ConfirmUnifiedShortcut
+        ) || (matches!(change, SettingsChange::SavePhotos(false))
+            && self.phone.sender.has_photos())
+        {
             self.history_page.clear_file_hint();
             self.invalidate_picker();
             if !self.stop_receipt_wait() {

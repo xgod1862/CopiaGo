@@ -254,7 +254,14 @@ impl Host<'_> {
         {
             self.phone.settings.observe_shortcut(revision);
         }
-        if result == Err(UploadError::ShortcutVersion) {
+        if result == Err(UploadError::ShortcutVersion)
+            || (result == Err(UploadError::PhotosUnavailable)
+                && self
+                    .updater
+                    .shortcut
+                    .offer()
+                    .is_some_and(|(available, _)| available >= [1, 2, 0]))
+        {
             self.phone.sender.track.recover(
                 id,
                 request,
@@ -332,7 +339,9 @@ impl Host<'_> {
             let (mark, notice, tone) = match save {
                 SaveResult::Saved => (
                     SendMark::Saved,
-                    if task.bundle {
+                    if request.save_photos {
+                        message!("已存入相册")
+                    } else if task.bundle {
                         message!("ZIP 已保存，请在 iPhone 上轻点解压")
                     } else {
                         message!("已保存到 iPhone")
@@ -418,12 +427,15 @@ pub(super) fn unconfirmed(sent: bool) -> Message {
 
 pub(super) fn save_failed() -> Message {
     message!(
-        "iPhone 保存失败。请检查「我的 iPhone → 下载 → CopiaGo」和快捷指令的文件访问权限，再重试失败项。"
+        "iPhone 保存失败。请检查「照片」或「我的 iPhone → 下载 → CopiaGo」及对应的授权，再重试失败项。"
     )
 }
 
 pub(super) fn upload_error(error: UploadError) -> Message {
     match error {
+        UploadError::PhotosUnavailable => message!(
+            "未发送。存入相册需要 1.2.0 或更新的「CopiaGo传文件」。请添加支持相册的版本，或重新发送并选择全部存入「文件」。"
+        ),
         UploadError::ShortcutVersion => {
             message!(
                 "逐项保存并确认结果需要新版「CopiaGo传文件」。请扫码更新，或选择「使用旧版」。"

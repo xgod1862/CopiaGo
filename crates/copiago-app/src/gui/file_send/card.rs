@@ -18,6 +18,7 @@ pub(in crate::gui) struct CardTrack {
     /// Terminal row state of a single-file send, when the result says more than the tone.
     pub(super) outcome: Option<RowState>,
     saved_zip: bool,
+    save_photos: bool,
     /// A batch can fail before any particular file is requested.
     pub(super) batch_reason: Option<Message>,
     /// Only a source rejected during preparation has a known failing index.
@@ -57,6 +58,7 @@ impl CardTrack {
     ) {
         self.outcome = None;
         self.saved_zip = false;
+        self.save_photos = request.save_photos;
         self.batch_reason = None;
         self.rejected = None;
         self.cancelled = false;
@@ -124,9 +126,9 @@ impl CardTrack {
                     local_file: request
                         .paths
                         .get(index)
-                        .filter(|_| origin.is_none())
+                        .filter(|_| origin.is_none() && request.images.is_none())
                         .and_then(|path| LocalFile::capture(path)),
-                    name: name.to_owned(),
+                    name: album::display_name(name, batch.to_photos(index), language),
                     size: 0,
                     state: RowState::Queued,
                     reason: None,
@@ -135,12 +137,16 @@ impl CardTrack {
             None => vec![Row {
                 // A bundled ZIP has no single local file corresponding to its status.
                 local_file: match request.paths.as_ref() {
-                    [path] if origin.is_none() => {
+                    [path] if origin.is_none() && request.images.is_none() => {
                         request.saved.clone().or_else(|| LocalFile::capture(path))
                     }
                     _ => None,
                 },
-                name: single_name(&request.paths, language),
+                name: album::display_name(
+                    &single_name(&request.paths, language),
+                    request.save_photos,
+                    language,
+                ),
                 size: 0,
                 state: RowState::Preparing,
                 reason: None,
@@ -252,7 +258,9 @@ impl FileSender {
                             (state == RowState::Rejected).then(|| message!("文件名不受支持"));
                         // The row has room for one short status. Put the full recovery
                         // steps in the wrapping note, including missing receipts.
-                        card.note = (self.track.saved_zip || state != RowState::Saved)
+                        card.note = (self.track.saved_zip
+                            || self.track.save_photos
+                            || state != RowState::Saved)
                             .then(|| message.clone());
                         card.can_act = can_retry && retry.is_some();
                     }

@@ -45,12 +45,12 @@ async fn only_the_exact_capability_with_one_explicit_result_is_valid() {
     ] {
         let req = format!("{bad}\r\n\r\n");
         assert_eq!(
-            read_report(&mut req.as_bytes(), "/task", false, confirmed()).await,
+            read_report(&mut req.as_bytes(), "/task", false, false, confirmed()).await,
             Err(Report::Invalid)
         );
     }
     assert_eq!(
-        read_report(&mut &[b'A'; 8193][..], "/task", false, confirmed()).await,
+        read_report(&mut &[b'A'; 8193][..], "/task", false, false, confirmed()).await,
         Err(Report::Invalid)
     );
 }
@@ -219,12 +219,12 @@ async fn callback_results_are_observations_only() {
         let req =
             format!("GET /task/{route}?result=private HTTP/1.1\r\nX-CopiaGo-Save: saved\r\n\r\n");
         assert_eq!(
-            read_report(&mut req.as_bytes(), "/task", true, confirmed()).await,
+            read_report(&mut req.as_bytes(), "/task", true, false, confirmed()).await,
             Ok(report)
         );
         assert_eq!(report.result(), SaveResult::Unconfirmed);
         assert_eq!(
-            read_report(&mut req.as_bytes(), "/task", false, confirmed()).await,
+            read_report(&mut req.as_bytes(), "/task", false, false, confirmed()).await,
             Err(Report::Invalid)
         );
     }
@@ -232,10 +232,10 @@ async fn callback_results_are_observations_only() {
 
 #[test]
 fn probe_requires_both_switches() {
-    assert!(!SaveReceipt::configured(false, true).is_probe());
-    assert!(!SaveReceipt::configured(false, false).requested());
-    assert!(!SaveReceipt::configured(true, false).is_probe());
-    assert!(SaveReceipt::configured(true, true).is_probe());
+    assert!(!SaveReceipt::configured(false, true, false).is_probe());
+    assert!(!SaveReceipt::configured(false, false, false).requested());
+    assert!(!SaveReceipt::configured(true, false, false).is_probe());
+    assert!(SaveReceipt::configured(true, true, false).is_probe());
     assert_eq!(
         SaveReceipt::from_env().requested(),
         std::env::var("COPIAGO_RECEIPT").as_deref() == Ok("1")
@@ -592,7 +592,7 @@ async fn tray_sees_ack_before_final_progress_for_empty_and_nonempty_files() {
 #[tokio::test]
 async fn no_receipt_mode_still_observes_the_last_ack_on_cancel() {
     let (pc, mut phone) = tunnel();
-    let receipt = SaveReceipt::configured(false, false);
+    let receipt = SaveReceipt::configured(false, false, false);
     let download = pc.listen_once().await.unwrap();
     receipt.track(&download, 2).unwrap();
     let mut client = phone.connect(download.port()).await.unwrap();
@@ -726,4 +726,20 @@ async fn cancel_callback_can_end_the_wait_for_a_download_that_never_started() {
     assert_eq!(result, Err(crate::UploadError::Cancelled));
     assert!(!receipt.sent());
     assert!(receipt.summary().contains("XCancel"));
+}
+
+#[tokio::test]
+async fn photos_and_files_accept_only_their_own_receipts() {
+    for (value, photos, expected) in [
+        ("photos", true, Ok(Report::Saved)),
+        ("saved", true, Err(Report::Invalid)),
+        ("photos", false, Err(Report::Invalid)),
+        ("failed", true, Ok(Report::Failed)),
+    ] {
+        let request = format!("GET /item HTTP/1.1\r\nX-CopiaGo-Save: {value}\r\n\r\n");
+        assert_eq!(
+            read_report(&mut request.as_bytes(), "/item", false, photos, confirmed()).await,
+            expected
+        );
+    }
 }

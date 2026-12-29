@@ -348,6 +348,7 @@ enum ContentKey {
         receive_folder: Option<std::path::PathBuf>,
         shortcut_setup: Option<Box<copiago_core::shortcut::ShortcutId>>,
         shortcut_version: Option<bool>,
+        photos: (bool, bool),
         revision: Option<[u32; 3]>,
         offer: Option<([u32; 3], [u32; 3])>,
         update: Option<Box<UpdateState>>,
@@ -383,6 +384,7 @@ impl LayoutKey {
                 file_ask_mb: settings.file_ask_mb,
                 receive_folder: settings.receive_folder.clone(),
                 shortcut_setup: state.shortcut_setup.then(|| Box::new(state.shortcut_id)),
+                photos: (settings.save_photos, settings.save_synced_photos),
                 revision: settings.shortcut_revision,
                 offer: state.shortcut_offer,
                 shortcut_version: settings

@@ -65,6 +65,7 @@ pub struct SaveReceipt(Arc<State>);
 
 struct State {
     revision: OnceLock<Option<[u32; 3]>>,
+    photos: bool,
     requested: bool,
     // Exactly one winner: false blocks the final write, true lets it proceed.
     final_write: OnceLock<bool>,
@@ -85,16 +86,30 @@ impl SaveReceipt {
     /// Snapshot the experiment at enqueue time. Neither switch affects inline sends.
     pub fn from_env() -> Self {
         let enabled = |key| std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"));
-        Self::configured(enabled("COPIAGO_RECEIPT"), enabled("COPIAGO_X_CALLBACK"))
+        Self::configured(
+            enabled("COPIAGO_RECEIPT"),
+            enabled("COPIAGO_X_CALLBACK"),
+            false,
+        )
     }
 
     pub(crate) fn new(probe: bool) -> Self {
-        Self::configured(true, probe)
+        Self::configured(true, probe, false)
     }
 
-    fn configured(requested: bool, probe: bool) -> Self {
+    pub(crate) fn photos() -> Self {
+        Self::configured(true, false, true)
+    }
+
+    /// A Photos receipt cannot be satisfied by an ordinary file save.
+    pub fn to_photos(&self) -> bool {
+        self.0.photos
+    }
+
+    fn configured(requested: bool, probe: bool, photos: bool) -> Self {
         Self(Arc::new(State {
             revision: OnceLock::new(),
+            photos,
             requested,
             final_write: OnceLock::new(),
             write_rejected: AtomicBool::new(false),
@@ -438,8 +453,13 @@ impl Endpoint {
                 Err(_) => return Err(Report::Disconnected),
                 Ok((mut stream, acks)) => {
                     // A stale or incomplete connection must not consume the full task deadline.
-                    let read =
-                        read_report(&mut stream, &self.path, self.receipt.is_probe(), first_byte);
+                    let read = read_report(
+                        &mut stream,
+                        &self.path,
+                        self.receipt.is_probe(),
+                        self.receipt.to_photos(),
+                        first_byte,
+                    );
                     // Tokio polls the inner future first. A delayed task can observe
                     // both a complete header and an expired timer on the same poll.
                     let deadline = Instant::now() + HEADER_WAIT;
@@ -494,6 +514,7 @@ async fn read_report(
     stream: &mut (impl AsyncRead + Unpin),
     path: &str,
     probe: bool,
+    photos: bool,
     mut first_byte: oneshot::Receiver<bool>,
 ) -> Result<Report, Report> {
     let mut buf = [0; 8192];
@@ -553,7 +574,8 @@ async fn read_report(
             };
         }
         return match (suffix, result) {
-            ("", Some(b"saved")) => Ok(Report::Saved),
+            ("", Some(b"saved")) if !photos => Ok(Report::Saved),
+            ("", Some(b"photos")) if photos => Ok(Report::Saved),
             ("", Some(b"failed")) => Ok(Report::Failed),
             _ => Err(Report::Invalid),
         };

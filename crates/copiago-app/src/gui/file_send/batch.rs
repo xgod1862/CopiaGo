@@ -47,6 +47,19 @@ pub(super) fn prepare(
             }
         }
     }
+    if let Some(images) = &request.images {
+        let files = batch
+            .indices()
+            .map(|i| {
+                if cancelled() {
+                    return Err(PrepareError::Cancelled);
+                }
+                let bytes = images.get(i).ok_or(PrepareError::Unsupported)?;
+                batch.png(i, bytes.clone()).ok_or(PrepareError::Unsupported)
+            })
+            .collect::<Result<_, _>>()?;
+        return Ok(Payload::Batch(files));
+    }
     let mut stamps = Vec::new();
     let mut files = Vec::new();
     for i in batch.indices() {
@@ -157,6 +170,11 @@ impl Host<'_> {
             Phase::Upload(task) => ("upload", task.started),
             Phase::Inline(_) => unreachable!(),
         };
+        let photos = batch
+            .results()
+            .enumerate()
+            .filter(|(i, (_, r))| batch.to_photos(*i) && *r == ItemResult::Saved)
+            .count();
         let mut saved = 0;
         let mut failed = 0;
         let final_download = batch.final_download_result();
@@ -197,6 +215,13 @@ impl Host<'_> {
             unknown = unknown,
             pending = pending
         );
+        if photos > 0 {
+            notice = message!(
+                "{a} · {b}",
+                a = message!("其中 {count} 项已存入相册", count = photos),
+                b = notice
+            );
+        }
         // A batch can stop on a different item from the earliest retryable
         // failure. Only a rejected local source has a known failing index.
         if unknown > 0 {

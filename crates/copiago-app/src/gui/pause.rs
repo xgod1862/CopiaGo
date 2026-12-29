@@ -33,6 +33,11 @@ impl Host<'_> {
         self.pending_source = None;
         self.history_notice = None;
         self.images.cancel_automatic();
+        if epoch.paused() {
+            for key in self.online_keys() {
+                self.with_phone(key, |host| host.stop_synced_photos());
+            }
+        }
         for phone in std::iter::once(&mut self.phone).chain(self.peers.values_mut()) {
             phone.outgoing.set_epoch(epoch, sequence);
             phone.pushes.stop_automatic();

@@ -7,7 +7,7 @@ pub use auto_sync::{SyncControl, SyncEpoch};
 #[cfg(any(windows, test))]
 mod batch;
 #[cfg(windows)]
-pub use batch::{Batch, BatchFile, ItemResult};
+pub use batch::{Batch, BatchFile, ItemResult, is_media};
 
 #[cfg(windows)]
 mod connection;

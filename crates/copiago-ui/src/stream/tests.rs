@@ -371,7 +371,7 @@ fn unconfirmed_rows_warn_before_retry() {
     );
     assert_eq!(
         zh(finished.summary().unwrap()),
-        "先核对「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。 · 已保存 1 · 未确认 1"
+        "先核对「照片」或「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。 · 已保存 1 · 未确认 1"
     );
 }
 

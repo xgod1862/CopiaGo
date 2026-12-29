@@ -1,0 +1,198 @@
+//! Destination choice for explicit sends and in-memory copies of clipboard PNGs.
+use super::*;
+use copiago_core::i18n::Language;
+use std::sync::Arc;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IDNO, IDYES, MB_ICONQUESTION, MB_TASKMODAL, MB_YESNOCANCEL, MessageBoxW,
+};
+
+pub(super) fn display_name(name: &str, photos: bool, language: Language) -> String {
+    if photos {
+        message!("相册 · {name}", name = name)
+            .render(language)
+            .into_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Keep a one-shot Files override for formats that Photos may refuse, without
+/// changing a phone's ongoing preference. Cancellation never creates a task.
+fn choose_destination(
+    photos: usize,
+    files: usize,
+    language: Language,
+    phone: &str,
+) -> Option<bool> {
+    let question = message!(
+        "{photos} 项存入「照片」，其余 {files} 项存入「文件」。按此方式发送吗？选「否」可将本次全部内容存入「文件」。",
+        photos = photos,
+        files = files
+    );
+    let text: Vec<u16> = format!("{phone}\n\n{}", question.render(language))
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: The text is NUL-terminated and lives through the modal call.
+    let choice = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            windows_sys::w!("CopiaGo"),
+            MB_YESNOCANCEL | MB_ICONQUESTION | MB_TASKMODAL,
+        )
+    };
+    match choice {
+        IDYES => Some(true),
+        IDNO => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) struct Choice {
+    pub(super) row: Option<HistoryRowId>,
+    epoch: u64,
+    revision: Option<u64>,
+    rx: mpsc::Receiver<Result<Option<Request<HistoryRowId>>, PrepareError>>,
+}
+
+impl Host<'_> {
+    /// Prompt for mixed sends and before the first verified media send. Keep
+    /// the UI free while the worker pins sources and asks where they should go.
+    pub(super) fn ask_photo_destination(&mut self, request: &mut Request<HistoryRowId>) -> bool {
+        let photos = request
+            .paths
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(copiago_device::is_media)
+            })
+            .count();
+        if photos == 0 {
+            return false;
+        }
+        request.save_photos = true;
+        let files = request.paths.len() - photos;
+        if files == 0 && self.phone.settings.settings().shortcut_revision >= Some([1, 2, 0]) {
+            return false;
+        }
+        if !self.can_start_file() {
+            return true;
+        }
+        let language = self.phone.settings.language();
+        let title = self
+            .phone
+            .settings
+            .connection()
+            .device
+            .as_ref()
+            .map_or("iPhone", super::super::status::device_title)
+            .to_owned();
+        let (tx, rx) = mpsc::channel();
+        let choice = Choice {
+            row: request.row,
+            epoch: self.phone.sender.target_epoch,
+            revision: request
+                .row
+                .and_then(|row| self.history_page.file_revision(row)),
+            rx,
+        };
+        let wake = self.phone.sender.wake;
+        let mut request = request.clone();
+        let spawned = thread::Builder::new()
+            .name("photos-destination".into())
+            .spawn(move || {
+                let check = || -> Result<(), PrepareError> {
+                    let mut checked = request.clone();
+                    resolve_saved(&mut checked)?;
+                    let batch = Self::plan_batch(&checked).ok_or(PrepareError::Unsupported)?;
+                    // Discard the handles before showing the dialog. The real
+                    // transfer re-opens and compares those same source stamps.
+                    batch::prepare(&checked, &batch, || false)?;
+                    Ok(())
+                };
+                let result = check().map(|()| {
+                    choose_destination(photos, files, language, &title).map(|save| {
+                        request.save_photos = save;
+                        request
+                    })
+                });
+                if tx.send(result).is_ok() {
+                    wake.file_answer();
+                }
+            });
+        if spawned.is_ok() {
+            self.phone.sender.destination = Some(choice);
+        } else {
+            self.report_send(message!("无法准备文件，请重试"));
+        }
+        true
+    }
+
+    pub(super) fn poll_photo_destination(&mut self) {
+        let Some(choice) = &self.phone.sender.destination else {
+            return;
+        };
+        let result = match choice.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(PrepareError::WorkerExited),
+        };
+        let unchanged = self.phone.online()
+            && self.phone.sender.target_epoch == choice.epoch
+            && self.phone.settings.settings().save_photos
+            && choice.row.is_none_or(|row| {
+                self.history_page
+                    .file_revision(row)
+                    .is_some_and(|r| Some(r) == choice.revision)
+            });
+        self.phone.sender.destination = None;
+        match result {
+            Ok(Some(request)) if unchanged => self.start_file(request, None, None),
+            Ok(Some(_)) => self.report_send(message!("连接或发送方式已变化，请重新选择文件")),
+            Ok(None) => {}
+            Err(error) => self.report_send(error.notice()),
+        }
+    }
+
+    /// Pause only the automatic follow-up. Do not touch explicit sends or
+    /// claim an already delivered image can be withdrawn.
+    pub(in crate::gui) fn stop_synced_photos(&mut self) {
+        self.phone.pushes.stop_photos(true);
+        if let Task::Active { id, request, .. } = &self.phone.sender.task
+            && request.auto_photos
+        {
+            self.cancel_upload(*id);
+        }
+    }
+
+    /// Reuse V2 transfer, progress and receipt handling without staging any
+    /// unencrypted image files or replacing the just-synced clipboard.
+    pub(in crate::gui) fn save_clip_photos(&mut self, images: Arc<[Arc<[u8]>]>, automatic: bool) {
+        let settings = self.phone.settings.settings();
+        if !settings.save_photos
+            || (automatic
+                && (!settings.save_synced_photos
+                    || !settings.push
+                    || !settings
+                        .push_types
+                        .contains(&copiago_core::settings::SyncKind::Image)
+                    || self.pause.control.current().paused()))
+        {
+            return;
+        }
+        if self.phone.file_busy() || self.picker.is_some() {
+            self.report_send(message!("图片已同步。文件传输忙，本次未存入相册。"));
+            return;
+        }
+        let names = (1..=images.len())
+            .map(|i| PathBuf::from(format!("CopiaGo-{i}.png")))
+            .collect();
+        let mut request = Request::new(None, names, Mode::Unified);
+        request.auto_photos = automatic;
+        request.images = Some(images);
+        request.save_photos = true;
+        self.start_file(request, None, None);
+    }
+}

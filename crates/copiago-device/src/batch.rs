@@ -97,6 +97,23 @@ impl Batch {
             .observed_revision()
     }
 
+    /// Decide the destination once for each manifest entry and preserve it
+    /// across retries. The phone must still prove support on every request.
+    pub fn with_photos(mut self) -> Self {
+        for item in &mut self.items {
+            if is_media(&item.name) {
+                item.receipt = SaveReceipt::photos();
+            }
+        }
+        self
+    }
+
+    pub fn to_photos(&self, index: usize) -> bool {
+        self.items
+            .get(index)
+            .is_some_and(|item| item.receipt.to_photos())
+    }
+
     pub fn results(&self) -> impl ExactSizeIterator<Item = (&str, ItemResult)> {
         self.items
             .iter()
@@ -138,6 +155,9 @@ impl Batch {
         }
         let mut next = self.clone();
         next.items[index] = Item::new(item.name.clone(), previous);
+        if item.receipt.to_photos() {
+            next.items[index].receipt = SaveReceipt::photos();
+        }
         next.only = Some(index);
         Some(next)
     }
@@ -157,8 +177,27 @@ impl Batch {
         Some(BatchFile {
             index,
             item: item.clone(),
-            file,
+            file: Source::Disk(file),
             size,
+        })
+    }
+
+    /// Keep clipboard PNGs in memory. A display-only name is never opened as a path.
+    pub fn png(&self, index: usize, bytes: Arc<[u8]>) -> Option<BatchFile> {
+        let item = self.items.get(index)?;
+        if !self.indices().contains(&index)
+            || !self.to_photos(index)
+            || item.frozen.get().is_some()
+            || item.result() == ItemResult::Saved
+            || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return None;
+        }
+        Some(BatchFile {
+            index,
+            item: item.clone(),
+            size: bytes.len() as u64,
+            file: Source::Memory(bytes),
         })
     }
 
@@ -198,10 +237,27 @@ impl Batch {
     }
 }
 
+/// Limit Photos routing to explicitly supported media. Other files keep
+/// their original download destination even in a mixed batch.
+pub fn is_media(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "heic" | "mov" | "mp4"
+    )
+}
+
+enum Source {
+    Disk(std::fs::File),
+    Memory(Arc<[u8]>),
+}
+
 pub struct BatchFile {
     index: usize,
     item: Item,
-    file: std::fs::File,
+    file: Source,
     size: u64,
 }
 
@@ -281,6 +337,7 @@ impl Session {
                 .await
                 .map_err(|_| Error::Disconnected)?;
             items.push(serde_json::json!({
+                "destination": if file.item.receipt.to_photos() { "photos" } else { "files" },
                 "id": file.index + 1, "name": file.item.name, "size": file.size,
                 "download": format!("http://[{host}]:{}{path}", download.port()),
                 "receipt": endpoint.url(host)
@@ -322,6 +379,13 @@ impl Session {
                 .inspect_err(|e| failed("request", e))?;
         if self.path.starts_with(crate::download::MANIFEST_PREFIX) {
             self.entries[0].file.item.receipt.observe_revision(revision);
+        }
+        // Older V2 shortcuts save every item into Files. Withhold the whole
+        // manifest before disclosing any download URL, even for a mixed batch.
+        if self.entries.iter().any(|e| e.file.item.receipt.to_photos())
+            && revision < Some([1, 2, 0])
+        {
+            return Err(Error::PhotosUnavailable);
         }
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -387,10 +451,16 @@ impl Session {
                     item.receipt.started();
                     transfer.notify_item_change(0);
                     transfer.step = "source_metadata";
-                    let mut source = tokio::fs::File::from_std(file);
-                    if source.metadata().await.map_err(|_| Error::Read)?.len() != size {
-                        return Err(Error::Read);
-                    }
+                    let mut source: Box<dyn tokio::io::AsyncRead + Send + Unpin> = match file {
+                        Source::Disk(file) => {
+                            let file = tokio::fs::File::from_std(file);
+                            if file.metadata().await.map_err(|_| Error::Read)?.len() != size {
+                                return Err(Error::Read);
+                            }
+                            Box::new(file)
+                        }
+                        Source::Memory(bytes) => Box::new(std::io::Cursor::new(bytes)),
+                    };
                     if item.frozen.get().is_some() {
                         return Err(Error::Cancelled);
                     }

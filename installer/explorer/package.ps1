@@ -54,7 +54,8 @@ if (!(Test-Path -LiteralPath (Join-Path $Directory 'ExplorerLogo.png'))) {
 }
 Push-Location -LiteralPath $Directory
 try {
-    & cl.exe /nologo /std:c++17 /MT /Os /EHsc /LD (Join-Path $PSScriptRoot 'command.cpp') /Fe:CopiaGoExplorer.dll /link ole32.lib advapi32.lib shlwapi.lib uuid.lib
+    $definition = Join-Path $PSScriptRoot 'command.def'
+    & cl.exe /nologo /std:c++17 /MT /Os /EHsc /LD (Join-Path $PSScriptRoot 'command.cpp') /Fe:CopiaGoExplorer.dll /link "/DEF:$definition" ole32.lib advapi32.lib shlwapi.lib uuid.lib
     if ($LASTEXITCODE -ne 0) { throw 'Explorer command build failed.' }
     & makeappx.exe pack /o /d $identityDir /nv /p CopiaGo.Explorer.msix
     if ($LASTEXITCODE -ne 0) { throw 'Explorer identity package build failed.' }

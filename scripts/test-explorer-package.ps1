@@ -16,6 +16,12 @@ try {
     Copy-Item -LiteralPath (Join-Path $root 'installer\licenses\heifer.txt') -Destination (Join-Path $payload 'licenses')
     $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=CopiaGo CI Test' -KeyExportPolicy NonExportable -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
     & (Join-Path $root 'installer\explorer\package.ps1') -StagedExe $exe -Directory $extension -Publisher $cert.Subject -Architecture x64
+    # Explorer loads the factory by name. A successful link alone is insufficient.
+    $exports = & dumpbin.exe /nologo /exports (Join-Path $extension 'CopiaGoExplorer.dll')
+    if ($LASTEXITCODE -ne 0 -or !($exports -cmatch '\sDllGetClassObject(\s|$)') -or
+        !($exports -cmatch '\sDllCanUnloadNow(\s|$)')) {
+        throw 'Missing Explorer COM entry points.'
+    }
     & (Join-Path $root 'installer\explorer\embed.ps1') -Directory $stage
     $signer = 'signtool.exe sign /fd SHA256 /sha1 ' + $cert.Thumbprint + ' $f'
     & $IsccPath "/DPayloadDir=$payload" "/DExplorerDir=$extension" "/DDeploymentDir=$stage" "/O$stage" /DSignRelease "/SCopiaGoRelease=$signer" (Join-Path $root 'installer\setup.iss')

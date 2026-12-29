@@ -131,9 +131,10 @@ BOOL WINAPI DllMain(HMODULE handle, DWORD reason, void*) {
     if (reason == DLL_PROCESS_ATTACH) module = handle;
     return TRUE;
 }
-extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out) {
+// Match the SDK declarations. The module definition exports both COM entry points.
+STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out) {
     return clsid == commandId ? create<Factory>(iid, out) : CLASS_E_CLASSNOTAVAILABLE;
 }
-extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() {
+STDAPI DllCanUnloadNow(void) {
     return InterlockedCompareExchange(&live, 0, 0) == 0 ? S_OK : S_FALSE;
 }

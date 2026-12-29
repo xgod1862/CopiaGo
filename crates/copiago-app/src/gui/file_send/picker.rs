@@ -7,6 +7,7 @@ pub(in crate::gui) struct Picker {
     started: Instant,
     invalidated: bool,
     targets: Vec<i64>,
+    share_only: bool,
     /// An unchanged online list alone cannot prove the original task is still valid.
     reselect: Option<u64>,
 }
@@ -62,14 +63,27 @@ impl Host<'_> {
         if let Some(key) = key {
             self.with_phone(key, |h| h.open_picker(None));
         } else {
-            self.report_send(message!("iPhone 未连接，无法发送"));
+            self.begin_picker(None, false);
         }
+    }
+
+    pub(in crate::gui) fn choose_share_files(&mut self) {
+        if self.picker.is_some() || self.folder_task.is_some() {
+            self.share_notice(message!("请先完成文件选择"));
+            return;
+        }
+        self.begin_picker(None, true);
     }
 
     fn open_picker(&mut self, reselect: Option<u64>) {
         if !self.can_start_file() {
             return;
         }
+        self.begin_picker(reselect, false);
+    }
+
+    fn begin_picker(&mut self, reselect: Option<u64>, share_only: bool) {
+        let confirm_selection = share_only || !self.any_online();
         let language = self.phone.settings.language();
         let wake = self.waker;
         let (tx, rx) = mpsc::channel();
@@ -79,7 +93,14 @@ impl Host<'_> {
             .spawn(move || {
                 let result = copiago_win::dialog::choose_files(
                     &tr!(language, "选择要发送到 iPhone 的文件"),
-                    &tr!(language, "发送到 iPhone"),
+                    &tr!(
+                        language,
+                        if confirm_selection {
+                            "选择文件"
+                        } else {
+                            "发送到 iPhone"
+                        }
+                    ),
                 )
                 .map_err(|err| err.code().0);
                 if tx.send(result).is_ok() {
@@ -99,6 +120,7 @@ impl Host<'_> {
             started,
             invalidated: false,
             targets: self.online_keys(),
+            share_only,
             reselect,
         });
         self.popup.hold_open(true);
@@ -115,6 +137,8 @@ impl Host<'_> {
         let ms = picker.started.elapsed().as_millis();
         let invalidated = picker.invalidated || picker.targets != self.online_keys();
         let reselect = picker.reselect;
+        let share_only = picker.share_only;
+        let disconnected = picker.targets.is_empty() || !self.any_online();
         self.picker = None;
         if self
             .history_notice
@@ -125,7 +149,9 @@ impl Host<'_> {
         }
         // The panel stayed open behind the dialog. Take focus back before
         // focus loss may dismiss it again; reopen it if it was closed meanwhile.
-        self.show(crate::gui::Screen::History, now, "file_dialog");
+        if !share_only {
+            self.show(crate::gui::Screen::History, now, "file_dialog");
+        }
         self.popup.hold_open(false);
         match answer {
             Ok(paths) if paths.is_empty() => {
@@ -139,7 +165,12 @@ impl Host<'_> {
                 diagnostic::event(format_args!(
                     "event=file_picker result=confirmed count={count} invalidated={invalidated} duration_ms={ms}"
                 ));
-                if invalidated {
+                if share_only {
+                    self.start_lan_share(Request::new(None, paths, Mode::Shortcut));
+                } else if reselect.is_none() && (disconnected || invalidated) {
+                    // Never silently redirect a prepared selection to a new phone or network.
+                    self.confirm_local_files(paths);
+                } else if invalidated {
                     self.report_send(message!("连接或发送方式已变化，请重新选择文件"));
                 } else if let Some(task) = reselect {
                     self.with_reselect_owner(task, |h| h.send_to_phone(None, paths));
@@ -167,6 +198,7 @@ fn invalidated_dialog_still_reports_completion_or_thread_exit() {
             started: Instant::now(),
             invalidated: true,
             targets: vec![1, 2],
+            share_only: false,
             reselect: None,
         };
         assert!(picker.poll().is_none());

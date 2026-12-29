@@ -76,6 +76,11 @@ mod tests {
         let mut state = start();
         assert!(!state.start_in_pc_history());
         assert!(state.can_activate(SettingsAction::RequestPair));
+        assert_eq!(
+            state.activate(SettingsAction::ShareFiles, now),
+            Some(SettingsEffect::ChooseShareFiles)
+        );
+        assert!(!state.settings().pc_history);
         assert!(state.can_activate(SettingsAction::InstallDriver));
         assert_eq!(state.settings_back(), SettingsEffect::ShowPairingGuide);
         assert_eq!(
@@ -141,6 +146,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!state.can_activate(SettingsAction::OpenPcHistory));
+        assert!(!state.can_activate(SettingsAction::ShareFiles));
         assert_eq!(state.settings_back(), SettingsEffect::ShowPairingGuide);
         state.set_connection(ConnectionState::default());
         state.phones.push(PhoneView {
@@ -151,6 +157,7 @@ mod tests {
             file_busy: false,
         });
         assert!(!state.can_activate(SettingsAction::OpenPcHistory));
+        assert!(!state.can_activate(SettingsAction::ShareFiles));
         assert_eq!(state.settings_back(), SettingsEffect::ShowHistory);
     }
 }

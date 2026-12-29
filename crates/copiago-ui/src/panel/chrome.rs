@@ -395,7 +395,7 @@ impl Chrome {
             .into_owned();
         let mut target = HistoryTarget::Action(HistoryAction::ChooseFiles);
         let mut caption = tr!(language, "发送文件").into_owned();
-        let mut enabled = connected && !sending;
+        let mut enabled = !sending;
         if let Some(id) = page.upload_without_card() {
             let action = if status.awaiting_receipt {
                 CardAction::StopWaiting

@@ -311,6 +311,7 @@ impl Host<'_> {
                     diagnostic::event(format_args!("event=manual_download_opened"));
                     self.phone.settings.set_notice(Some(notice));
                 }
+                SettingsEffect::ChooseShareFiles => self.choose_share_files(),
                 SettingsEffect::ShowPcHistory => {
                     self.history_page.open_pc_history();
                     self.navigate(Screen::History, now);

@@ -12,6 +12,8 @@ mod file_task;
 mod gui;
 #[cfg(windows)]
 mod headless;
+#[cfg(any(windows, test))]
+mod lan;
 #[cfg(windows)]
 mod launch;
 #[cfg(any(windows, test))]

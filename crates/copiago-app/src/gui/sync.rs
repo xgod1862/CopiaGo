@@ -686,6 +686,41 @@ impl Host<'_> {
         }
         self.images.cancel(Operation::SendHistory);
         if !self.any_online() {
+            if row.source == Source::Pc
+                && let Some(entry) = self.history_page.entry(row)
+                && entry.kind == "pc_files"
+            {
+                let files = entry
+                    .files
+                    .iter()
+                    .map(|item| item.local.clone())
+                    .collect::<Option<Vec<_>>>();
+                let Some(files) = files.filter(|files| !files.is_empty()) else {
+                    self.report_send(message!("找不到原文件，请重新选择文件"));
+                    return;
+                };
+                let revision = self.history_page.file_revision(row);
+                self.images.submit(
+                    Operation::SendHistory,
+                    move || {
+                        files
+                            .into_iter()
+                            .map(|f| f.pin())
+                            .collect::<io::Result<_>>()
+                            .and_then(crate::gui::file_send::pinned_files)
+                    },
+                    move |host, request, _| {
+                        if revision.is_none() || host.history_page.file_revision(row) != revision {
+                            return;
+                        }
+                        match request {
+                            Ok(request) => host.confirm_local_request(request),
+                            Err(_) => host.report_send(message!("文件已更改，请重新选择文件")),
+                        }
+                    },
+                );
+                return;
+            }
             diagnostic::event(format_args!(
                 "event=history_send_failed stage=preflight reason=disconnected"
             ));

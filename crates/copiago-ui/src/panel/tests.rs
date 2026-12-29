@@ -379,6 +379,7 @@ fn github_link_stays_left_of_the_composer_action_and_after_the_stream() -> Resul
             assert_eq!(link.label, label);
             assert!(link.enabled);
             assert_eq!(send.target, HistoryTarget::Action(action));
+            assert!(send.enabled, "offline file selection remains available");
             let b = link.bounds.unwrap();
             assert_eq!(b.x, PAD);
             assert!(b.y >= layout.viewport().bottom() && b.bottom() <= layout.height);

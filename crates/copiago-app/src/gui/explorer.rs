@@ -180,7 +180,7 @@ impl Host<'_> {
             .collect()
     }
 
-    pub(super) fn poll_explorer(&mut self, now: Instant, share: Option<fn(&mut Self, Files)>) {
+    pub(super) fn poll_explorer(&mut self, now: Instant) {
         if let Some(selection) = self
             .explorer
             .server
@@ -233,9 +233,7 @@ impl Host<'_> {
                         return;
                     }
                     Ok(Ok(Some(Action::Share))) => {
-                        if let Some(share) = share {
-                            share(self, files);
-                        }
+                        self.start_lan_share(files);
                         return;
                     }
                     Ok(Ok(Some(Action::Send(target)))) => {
@@ -258,7 +256,7 @@ impl Host<'_> {
 
         let choices = self.send_targets();
         let language = self.phone.settings.language();
-        let allow_share = share.is_some() && !self.any_online();
+        let allow_share = !self.any_online();
         let (tx, rx) = mpsc::channel();
         let wake = self.waker;
         let request = files.clone();

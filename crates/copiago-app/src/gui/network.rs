@@ -7,7 +7,8 @@ use windows_sys::Win32::{
     NetworkManagement::{
         IpHelper::{
             GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-            GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+            GetAdaptersAddresses, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+            IP_ADAPTER_ADDRESSES_LH,
         },
         Ndis::IfOperStatusUp,
     },
@@ -35,6 +36,14 @@ const VPN_HINTS: [&str; 13] = [
 
 /// Friendly name of the first active adapter that looks like a VPN or proxy tunnel.
 pub(super) fn vpn_adapter() -> Option<String> {
+    with_adapters(|head| {
+        // SAFETY: The list lives through this callback.
+        unsafe { first_vpn(head) }
+    })
+    .flatten()
+}
+
+fn with_adapters<T>(read: impl FnOnce(*const IP_ADAPTER_ADDRESSES_LH) -> T) -> Option<T> {
     let mut bytes = 16 * 1024u32;
     for _ in 0..3 {
         // The adapter list contains 64-bit alignment unions.
@@ -52,8 +61,7 @@ pub(super) fn vpn_adapter() -> Option<String> {
         };
         match status {
             ERROR_BUFFER_OVERFLOW => continue,
-            // SAFETY: A successful call filled a linked list inside the live buffer.
-            ERROR_SUCCESS => return unsafe { first_vpn(head) },
+            ERROR_SUCCESS => return Some(read(head)),
             _ => return None,
         }
     }
@@ -99,4 +107,64 @@ fn looks_like_vpn(names: &str) -> bool {
     let names = names.to_lowercase();
     !SYSTEM_TUNNELS.iter().any(|system| names.contains(system))
         && VPN_HINTS.iter().any(|hint| names.contains(hint))
+}
+
+/// A local QR share is explicitly bound to one private IPv4 address. Never
+/// pick a tunnel, a wildcard address or the external route as a fallback.
+pub(super) fn share_networks() -> Vec<(String, crate::lan::Network)> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    with_adapters(|mut adapter| {
+        let mut result = vec![];
+        while !adapter.is_null() {
+            // SAFETY: All lists and strings are owned by the live adapter buffer.
+            let current = unsafe { &*adapter };
+            adapter = current.Next;
+            if current.OperStatus != IfOperStatusUp
+                || !matches!(current.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
+            {
+                continue;
+            }
+            // SAFETY: Strings belong to this adapter and are NUL terminated.
+            let (name, description) =
+                unsafe { (wide(current.FriendlyName), wide(current.Description)) };
+            if looks_like_vpn(&format!("{name} {description}")) {
+                continue;
+            }
+            let mut item = current.FirstUnicastAddress;
+            while !item.is_null() {
+                // SAFETY: The unicast list lives in the same adapter buffer.
+                let entry = unsafe { &*item };
+                item = entry.Next;
+                let socket = entry.Address.lpSockaddr;
+                let prefix = entry.OnLinkPrefixLength;
+                if socket.is_null()
+                    || entry.Address.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32
+                    || !(1..=30).contains(&prefix)
+                {
+                    continue;
+                }
+                // SAFETY: The buffer is large enough for the family field.
+                if unsafe { (*socket).sa_family } != AF_INET {
+                    continue;
+                }
+                // SAFETY: AF_INET and the checked length identify a SOCKADDR_IN.
+                let bytes = unsafe {
+                    (*socket.cast::<SOCKADDR_IN>())
+                        .sin_addr
+                        .S_un
+                        .S_addr
+                        .to_ne_bytes()
+                };
+                let address = std::net::Ipv4Addr::from(bytes);
+                if address.is_private() {
+                    result.push((
+                        format!("{name}  ·  {address}/{prefix}"),
+                        crate::lan::Network { address, prefix },
+                    ));
+                }
+            }
+        }
+        result
+    })
+    .unwrap_or_default()
 }

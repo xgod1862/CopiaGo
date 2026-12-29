@@ -117,6 +117,7 @@ pub enum SettingsAction {
     OpenSettings,
     /// Browse local records. Recording requires a separate opt-in.
     OpenPcHistory,
+    ShareFiles,
     OpenPairingGuide,
     Back,
     Close,
@@ -149,6 +150,7 @@ pub enum SettingsEffect {
     OpenAppleDevicesStore,
     ShowHistory,
     ShowPcHistory,
+    ChooseShareFiles,
     ShowPairingGuide,
     OpenUpdate,
     DownloadUpdate,
@@ -732,7 +734,7 @@ impl SettingsState {
                     | DriverState::ServiceUnavailable
                     | DriverState::UsbDriver
             ),
-            SettingsAction::OpenPcHistory => self.offer_pc_history(),
+            SettingsAction::OpenPcHistory | SettingsAction::ShareFiles => self.offer_pc_history(),
             SettingsAction::OpenPairingGuide => self.unpaired(),
             SettingsAction::FinishPairing => self.connection.pairing_complete(),
             SettingsAction::OpenUpdate => self.update.is_some(),
@@ -923,6 +925,7 @@ impl SettingsState {
                 SettingsEffect::ShowSettings
             }
             SettingsAction::OpenPcHistory => SettingsEffect::ShowPcHistory,
+            SettingsAction::ShareFiles => SettingsEffect::ChooseShareFiles,
             SettingsAction::OpenPairingGuide => SettingsEffect::ShowPairingGuide,
             SettingsAction::Back => {
                 self.cancel_confirmation();

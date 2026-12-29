@@ -682,3 +682,34 @@ iPhone 暂未连接	iPhone disconnected
  {count} 张图片	{count} images
 已有更新的复制内容，整组图片未发送	A newer copy took priority. The group was not sent.
 存入相册 {media} 项 · 存入文件 {docs} 项	Photos ({media}) · Files ({docs})
+扫码传文件	Share via QR
+未连接时可选择扫码下载	Offline? Share files by QR code.
+选择文件	Select files
+请先关闭当前扫码传文件窗口	Close the current QR sharing window first.
+无法打开扫码传文件窗口	Could not open QR sharing.
+网络已变化，分享已停止。请重新选择网络。	Network changed. Sharing stopped. Choose a network again.
+无法开启分享，请检查局域网连接、防火墙和 VPN。	Could not share. Check your local network, firewall and VPN.
+CopiaGo · 扫码传文件	CopiaGo · Share via QR
+{count} 个文件 · {size} · 5 分钟内扫码并确认	{count} file(s) · {size} · Scan and approve within 5 min
+无法显示完整选区，请重新选择文件	Could not display all files. Select again.
+仅在此网络提供下载	Share only on this network
+没有可用的局域网地址。请连接可信 Wi-Fi 或有线网络，检查 VPN 和网络隔离。	No local address. Connect to trusted Wi-Fi or Ethernet. Check your VPN and network isolation.
+无法显示网络，请重新选择文件	Failed to display networks. Select the files again.
+仅限可信网络。HTTP 未加密，可能被窃听或篡改。请勿发送敏感文件。多份文件将打包为 ZIP。	Trusted networks only. Unencrypted HTTP can be intercepted or altered. Avoid sensitive files. Multiple files download as a ZIP.
+确认并生成二维码	Confirm and show QR
+正在核对文件并准备下载…	Checking files and preparing download…
+停止分享	Stop sharing
+分享已关闭	Sharing closed
+无法显示二维码，分享已停止	Could not display the QR code. Sharing stopped.
+用 iPhone 相机扫码，点「请求下载」	Scan with iPhone Camera and tap Request download
+5 分钟内完成确认。无法打开时，请确认两端在同一网络，检查访客网络隔离、防火墙和 VPN。	Approve within 5 min. If the page won't open, check that both devices can reach each other. Check guest isolation, firewall and VPN.
+核对号码  {code}  ·  {ip}	Match code  {code}  ·  {ip}
+请核对手机显示的 6 位数字。仅在号码一致且确实由你发起时允许，否则请停止分享。	Approve only if you requested this download and the six digits match your phone. Otherwise stop sharing.
+号码一致，允许下载	Match and allow
+已允许本次访问	Access approved
+请在 Safari 点「下载文件」。确认后最多开放 1 小时，可随时停止。	Tap Download in Safari. The link is valid for up to one hour. Stop sharing at any time.
+正在向 Safari 发送文件…	Sending to Safari…
+数据已发送，保存未确认	Data sent. Saving not confirmed
+请在 Safari 下载列表中核对。为支持重试，15 秒后自动关闭分享。	Check Downloads in Safari. Sharing will close in 15 seconds to allow retries.
+已超时，原二维码失效。请重新发起分享。	This QR code has expired. Start a new transfer.
+请在 Safari 下载列表中核对收到的文件。	Check the received files in Safari Downloads.

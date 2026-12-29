@@ -297,7 +297,7 @@ fn restore_group(
         )?)?)),
         ImageGroupAction::Send => Ok(GroupUse::Send(Clip::Images(normalized_images(&items)?))),
         ImageGroupAction::Originals => Ok(GroupUse::Originals(
-            crate::gui::file_send::original_images(pins)?,
+            crate::gui::file_send::pinned_files(pins)?,
         )),
     }
 }
@@ -318,7 +318,7 @@ impl Host<'_> {
                 .begin_manual_copy(&mut self.clipboard_sync, self.clipboard.sequence_number());
             (Operation::CopyHistory, Some(pending))
         } else {
-            if targets.is_empty() {
+            if targets.is_empty() && action != ImageGroupAction::Originals {
                 self.report_send(message!("iPhone 未连接，无法发送"));
                 return;
             }
@@ -372,7 +372,9 @@ impl Host<'_> {
                         host.send_history_clip(row, Ok(clip), targets);
                     }
                     Ok(GroupUse::Originals(request)) => {
-                        if let [key] = targets.as_slice() {
+                        if targets.is_empty() || !host.any_online() {
+                            host.confirm_local_request(request);
+                        } else if let [key] = targets.as_slice() {
                             host.with_phone(*key, |owner| owner.send_request(request));
                         } else {
                             let title = message!("{count} 个原文件", count = ids.len())

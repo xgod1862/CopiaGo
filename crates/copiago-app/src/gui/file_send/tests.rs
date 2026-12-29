@@ -1046,3 +1046,24 @@ fn clipboard_photos_are_prepared_without_resolving_display_names() {
         Err(PrepareError::Cancelled)
     ));
 }
+
+#[test]
+fn qr_selection_keeps_original_stamps_and_rechecks_the_entire_batch() {
+    let dir = Fixture::new();
+    let one = dir.sample("空文件.txt", b"");
+    let two = dir.sample("copy.txt", b"second");
+    let request = Request::new(None, vec![one, two.clone()], Mode::Shortcut);
+    assert_eq!(inspect_selection(&request), Ok(6));
+    fs::rename(&two, dir.0.join("old.txt")).unwrap();
+    fs::write(&two, b"edited").unwrap();
+    assert_eq!(
+        inspect_selection(&request),
+        Err(PrepareError::Changed.notice())
+    );
+    assert!(matches!(
+        archive::prepare(&request, u64::MAX, true, || false, |_, _| Ok(())),
+        Err(PrepareError::Changed)
+    ));
+    let too_many = Request::new(None, vec![two; 129], Mode::Shortcut);
+    assert!(inspect_selection(&too_many).is_err());
+}

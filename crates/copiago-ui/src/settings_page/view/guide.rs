@@ -118,6 +118,11 @@ impl Builder<'_> {
         let mut actions = vec![(caption, action, ButtonStyle::Primary)];
         if self.state.can_activate(SettingsAction::OpenPcHistory) {
             actions.push((
+                "扫码传文件",
+                SettingsAction::ShareFiles,
+                ButtonStyle::Tinted,
+            ));
+            actions.push((
                 "使用电脑历史",
                 SettingsAction::OpenPcHistory,
                 ButtonStyle::Tinted,

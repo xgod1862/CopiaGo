@@ -325,7 +325,7 @@ pub fn pc_history_hint(recording: bool, empty: bool) -> Message {
 /// The composer's one-line hint, chosen by what blocks sending.
 pub fn composer_hint(connected: bool, sending: bool) -> Message {
     if !connected {
-        message!("连接 iPhone 后才能发送文件")
+        message!("未连接时可选择扫码下载")
     } else if sending {
         message!("发送中请保持 iPhone 解锁")
     } else {

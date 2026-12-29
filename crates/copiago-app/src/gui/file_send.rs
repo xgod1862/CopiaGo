@@ -4,7 +4,9 @@ mod archive;
 mod batch;
 mod card;
 mod picker;
+mod share;
 pub(super) use picker::Picker;
+pub(super) use share::Share;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -1010,7 +1012,7 @@ pub(super) fn inspect_selection(request: &Request<HistoryRowId>) -> Result<u64, 
 /// Resolve an explicitly requested group of originals under the identities
 /// captured by history. Rechecking stamps in the normal send worker protects
 /// the gap between preparation, recipient selection and a later retry.
-pub(super) fn original_images(
+pub(super) fn pinned_files(
     pins: Vec<copiago_core::files::local::PinnedPath>,
 ) -> io::Result<Request<HistoryRowId>> {
     let mut stamps = Vec::with_capacity(pins.len());

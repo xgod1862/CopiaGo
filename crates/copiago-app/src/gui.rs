@@ -155,6 +155,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
         events,
         waker,
         broadcasts: Default::default(),
+        lan_share: None,
         picker: None,
         folder_task: None,
         last_saved: None,
@@ -196,6 +197,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
 
     let result = host.message_loop(launch.instance.activation_handle(), &monitor);
     // Release desktop resources before stopping the workers.
+    drop(host.lan_share);
     drop(host.clipboard);
     host.images.shutdown();
     drop(host.tray);
@@ -227,6 +229,7 @@ struct Host<'a> {
     waker: window::WindowWaker,
     pending_send: Option<phones::PendingSend>,
     broadcasts: sync::Broadcasts,
+    lan_share: Option<file_send::Share>,
     picker: Option<file_send::Picker>,
     folder_task: Option<receive_folder::FolderTask>,
     last_saved: Option<files::local::LocalFile>,
@@ -292,10 +295,12 @@ impl Host<'_> {
                         }
                     }
                     WindowEvent::Resume => {
+                        self.stop_lan_share();
                         window.cancel_network_timer();
                         self.signal(HostSignal::Resumed);
                     }
                     WindowEvent::NetworkChanged => {
+                        self.stop_lan_share();
                         if !window.debounce_network_change() {
                             self.signal(HostSignal::NetworkChanged);
                         }
@@ -586,7 +591,7 @@ impl Host<'_> {
     }
 
     fn tick(&mut self, now: Instant) {
-        self.poll_explorer(now, None);
+        self.poll_explorer(now);
         if self.pause.policy.expired(std::time::SystemTime::now()) {
             self.set_pause(Pause::Off, now);
         }

@@ -456,6 +456,7 @@ fn appearance_choices_and_guide_render_in_both_palettes() -> windows::core::Resu
         for (page, action) in [
             (&guide, SettingsAction::RequestPair),
             (&guide, SettingsAction::OpenPcHistory),
+            (&guide, SettingsAction::ShareFiles),
             (&guide, SettingsAction::InstallDriver),
             (&view, SettingsAction::OpenPairingGuide),
             (&view, SettingsAction::Toggle(SettingSwitch::PcHistory)),

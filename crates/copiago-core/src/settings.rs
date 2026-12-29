@@ -72,6 +72,8 @@ pub struct Settings {
     pub file_shortcut: bool,
     /// The installed shortcut understands versioned manifests and save receipts.
     pub unified_file_shortcut: bool,
+    /// Last revision reported by this phone. Never inferred from the QR.
+    pub shortcut_revision: Option<[u32; 3]>,
     pub zip_single_file: bool,
     pub pull: bool,
     pub push: bool,
@@ -105,6 +107,7 @@ pub enum SettingsChange {
     Relay(bool),
     FileShortcut(bool),
     ConfirmUnifiedShortcut,
+    ShortcutRevision(Option<[u32; 3]>),
     ZipSingleFile(bool),
     Pull(bool),
     Push(bool),
@@ -163,6 +166,7 @@ impl Settings {
                 );
             } else {
                 document.remove("manifest_file_shortcut_confirmed");
+                document.remove("shortcut_revision");
             }
         }
         let bytes = serde_json::to_vec(&document)?;
@@ -189,6 +193,8 @@ impl Settings {
             file_shortcut,
             unified_file_shortcut: file_shortcut
                 && read_bool(document, "manifest_file_shortcut_confirmed", false),
+            shortcut_revision: serde_json::from_str(raw_setting(document, "shortcut_revision"))
+                .ok(),
             zip_single_file: read_bool(document, "zip_single_file", true),
             pull: read_bool(document, "pull", true),
             push: read_bool(document, "push", false),
@@ -218,6 +224,7 @@ impl SettingsChange {
             Self::PcHistory(value) => ("pc_history", to_raw_value(&value)),
             Self::FileShortcut(value) => ("merged_file_shortcut_confirmed", to_raw_value(&value)),
             Self::ConfirmUnifiedShortcut => ("merged_file_shortcut_confirmed", to_raw_value(&true)),
+            Self::ShortcutRevision(value) => ("shortcut_revision", to_raw_value(&value)),
             Self::ZipSingleFile(value) => ("zip_single_file", to_raw_value(&value)),
             Self::Pull(value) => ("pull", to_raw_value(&value)),
             Self::Push(value) => ("push", to_raw_value(&value)),

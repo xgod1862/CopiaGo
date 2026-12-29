@@ -227,7 +227,7 @@ impl Drop for Transfer<'_> {
 pub(crate) async fn validate_request(
     stream: &mut (impl AsyncRead + Unpin),
     path: &str,
-) -> Result<(), Error> {
+) -> Result<Option<[u32; 3]>, Error> {
     let mut header = [0; 8192];
     let mut n = 0;
     loop {
@@ -249,6 +249,8 @@ pub(crate) async fn validate_request(
         return Err(Error::InvalidRequest);
     }
     let mut version = None;
+    let mut revision = None;
+    let mut duplicate = false;
     for line in lines {
         if line.is_empty() {
             break;
@@ -256,6 +258,11 @@ pub(crate) async fn validate_request(
         let (key, val) = line.split_once(':').ok_or(Error::InvalidRequest)?;
         if key.eq_ignore_ascii_case("X-CopiaGo-Protocol") && version.replace(val.trim()).is_some() {
             return Err(Error::InvalidRequest);
+        }
+        // An optional revision can narrow available features but never
+        // invalidate the existing file protocol. Ambiguous means unknown.
+        if key.eq_ignore_ascii_case("X-CopiaGo-Shortcut-Version") {
+            duplicate |= revision.replace(val.trim()).is_some();
         }
         // A partial request can never count as delivery of the whole file.
         if key.trim().eq_ignore_ascii_case("range") && val.trim() != "bytes=0-" {
@@ -267,7 +274,11 @@ pub(crate) async fn validate_request(
     if path.starts_with(MANIFEST_PREFIX) && version != Some("2") {
         return Err(Error::ShortcutVersion);
     }
-    Ok(())
+    Ok(if !duplicate && path.starts_with(MANIFEST_PREFIX) {
+        revision.and_then(copiago_core::shortcut::version)
+    } else {
+        None
+    })
 }
 
 /// The paired receipt is valid only after the peer ACKs this whole response.

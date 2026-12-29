@@ -334,7 +334,7 @@ enum ContentKey {
     Settings {
         phones: Vec<super::PhoneView>,
         managing: Option<i64>,
-        device: Option<DeviceInfo>,
+        device: Option<Box<DeviceInfo>>,
         retry: Option<&'static str>,
         confirming: bool,
         forget_enabled: bool,
@@ -348,6 +348,8 @@ enum ContentKey {
         receive_folder: Option<std::path::PathBuf>,
         shortcut_setup: Option<Box<copiago_core::shortcut::ShortcutId>>,
         shortcut_version: Option<bool>,
+        revision: Option<[u32; 3]>,
+        offer: Option<([u32; 3], [u32; 3])>,
         update: Option<Box<UpdateState>>,
     },
     Guide {
@@ -366,7 +368,7 @@ impl LayoutKey {
             SettingsScreen::Settings => ContentKey::Settings {
                 phones: state.phones.clone(),
                 managing: state.managing,
-                device: connection.device.clone(),
+                device: connection.device.clone().map(Box::new),
                 retry: state
                     .can_activate(SettingsAction::Retry)
                     .then_some(form::continue_label(connection.phase)),
@@ -381,6 +383,8 @@ impl LayoutKey {
                 file_ask_mb: settings.file_ask_mb,
                 receive_folder: settings.receive_folder.clone(),
                 shortcut_setup: state.shortcut_setup.then(|| Box::new(state.shortcut_id)),
+                revision: settings.shortcut_revision,
+                offer: state.shortcut_offer,
                 shortcut_version: settings
                     .file_shortcut
                     .then_some(settings.unified_file_shortcut),

@@ -866,7 +866,12 @@ impl Builder<'_> {
                     // The row layer is retained separately from the page layout.
                     self.state.shortcut_id.share_url()
                 } else if value {
-                    settings.unified_file_shortcut.to_string()
+                    format!(
+                        "{}:{:?}:{:?}",
+                        settings.unified_file_shortcut,
+                        settings.shortcut_revision,
+                        self.state.shortcut_offer
+                    )
                 } else {
                     format!("{zip:?}{}", self.state.phones.len() > 1)
                 };
@@ -987,7 +992,19 @@ impl Builder<'_> {
             }
             return Ok(150.0);
         }
-        let caption = tr!(language, "重新添加");
+        let settings = self.state.settings();
+        let revision = settings.shortcut_revision;
+        let needs_update = revision
+            .zip(self.state.shortcut_offer)
+            .is_some_and(|(actual, (_, minimum))| actual < minimum);
+        let caption = tr!(
+            language,
+            if needs_update {
+                "扫码更新"
+            } else {
+                "重新添加"
+            }
+        );
         let button_width = self.measure.width(&caption, Font::Regular, 12.5)?.ceil() + 28.0;
         let button = Rect::new(
             WIDTH - PAD - 14.0 - button_width,
@@ -995,13 +1012,14 @@ impl Builder<'_> {
             button_width,
             28.0,
         );
-        let settings = self.state.settings();
         label(
             scene,
             self.target(true),
             &tr!(
                 language,
-                if settings.unified_file_shortcut {
+                if needs_update {
+                    "建议更新以保持文件保存兼容"
+                } else if settings.unified_file_shortcut {
                     "快捷指令已添加 · 逐项保存和回执"
                 } else {
                     "快捷指令已添加 · 旧版兼容模式"
@@ -1026,7 +1044,43 @@ impl Builder<'_> {
             true,
             ControlRole::Button,
         )?;
-        Ok(36.0)
+        let mut h = 36.;
+        if settings.unified_file_shortcut {
+            let status = revision.map_or_else(
+                || tr!(language, "手机版本待传输确认").into_owned(),
+                |[a, b, c]| {
+                    tr!(
+                        language,
+                        "手机上次上报 {revision}",
+                        revision = format!("{a}.{b}.{c}")
+                    )
+                    .into_owned()
+                },
+            );
+            let status = self.state.shortcut_offer.map_or_else(
+                || status.clone(),
+                |([a, b, c], _)| {
+                    tr!(
+                        language,
+                        "{status} · 线上 {revision}",
+                        status = &status,
+                        revision = format!("{a}.{b}.{c}")
+                    )
+                    .into_owned()
+                },
+            );
+            label(
+                scene,
+                self.target(true),
+                &status,
+                Rect::new(x, y + 26., INNER - RADIO_INDENT - 32., 20.),
+                Font::Regular,
+                12.,
+                self.scene.theme().muted,
+            )?;
+            h += 20.;
+        }
+        Ok(h)
     }
 
     fn command_row(

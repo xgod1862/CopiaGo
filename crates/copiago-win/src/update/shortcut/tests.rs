@@ -56,6 +56,7 @@ fn shortcut_refresh_uses_raw_contents_and_preserves_last_good_cache() {
         // The user may disable the check before its wake-up has been handled.
         if body != NEWER {
             check.poll();
+            assert_eq!(check.offer().is_some(), valid);
             assert_eq!(check.id(), id);
         }
         check.set_enabled(false);
@@ -73,6 +74,7 @@ fn disabling_during_cache_replacement_keeps_the_committed_qr() {
     let mut check = ShortcutCheck {
         check: Check::start(true, || {}, |_| None),
         id: Arc::new(Mutex::new(original)),
+        offer: None,
     };
     let stop = check.check.pending.as_ref().unwrap().cancel.clone();
     // The worker accepted a valid configuration but hasn't returned from IO.

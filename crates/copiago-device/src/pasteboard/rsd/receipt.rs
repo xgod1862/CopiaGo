@@ -64,6 +64,7 @@ impl Report {
 pub struct SaveReceipt(Arc<State>);
 
 struct State {
+    revision: OnceLock<Option<[u32; 3]>>,
     requested: bool,
     // Exactly one winner: false blocks the final write, true lets it proceed.
     final_write: OnceLock<bool>,
@@ -93,6 +94,7 @@ impl SaveReceipt {
 
     fn configured(requested: bool, probe: bool) -> Self {
         Self(Arc::new(State {
+            revision: OnceLock::new(),
             requested,
             final_write: OnceLock::new(),
             write_rejected: AtomicBool::new(false),
@@ -107,6 +109,15 @@ impl SaveReceipt {
             disconnected: AtomicUsize::new(0),
             header_timeouts: AtomicUsize::new(0),
         }))
+    }
+
+    /// The single-file path retains only its receipt after handing off the batch.
+    pub fn observed_revision(&self) -> Option<Option<[u32; 3]>> {
+        self.0.revision.get().copied()
+    }
+
+    pub(crate) fn observe_revision(&self, revision: Option<[u32; 3]>) {
+        let _ = self.0.revision.set(revision);
     }
 
     /// Transport-only transfers observe ACKs without starting a receipt listener.

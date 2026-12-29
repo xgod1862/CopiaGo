@@ -260,6 +260,7 @@ fn writes_each_json_setting_using_the_python_schema() {
             pc_history: true,
             file_shortcut: false,
             unified_file_shortcut: false,
+            shortcut_revision: None,
             zip_single_file: true,
             pull: false,
             push: true,
@@ -675,4 +676,27 @@ fn explorer_menu_is_opt_in_and_only_changes_after_host_readback() {
         Some(SettingsEffect::SetExplorerMenu(false))
     );
     assert!(!settings.settings().pc_history);
+}
+
+#[test]
+fn only_manifest_evidence_updates_the_current_phone() {
+    let fixture = Fixture::new();
+    let mut state = SettingsState::load(fixture.path(), "");
+    let a = fixture.path().join("a");
+    let b = fixture.path().join("b");
+    for profile in [&a, &b] {
+        Settings::update(profile, SettingsChange::ConfirmUnifiedShortcut).unwrap();
+    }
+    state.bind_profile(a.clone());
+    assert_eq!(state.settings().shortcut_revision, None);
+    state.observe_shortcut(Some([1, 2, 0]));
+    state.bind_profile(b);
+    assert_eq!(state.settings().shortcut_revision, None);
+    state.observe_shortcut(Some([1, 1, 0]));
+    state.bind_profile(a);
+    assert_eq!(state.settings().shortcut_revision, Some([1, 2, 0]));
+    state.observe_shortcut(None);
+    state.reload();
+    assert_eq!(state.settings().shortcut_revision, None);
+    assert!(state.settings().unified_file_shortcut);
 }

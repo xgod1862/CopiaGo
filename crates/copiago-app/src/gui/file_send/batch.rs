@@ -148,6 +148,9 @@ impl Host<'_> {
         {
             let _ = stop.send(());
         }
+        if let Some(revision) = batch.observed_revision() {
+            self.phone.settings.observe_shortcut(revision);
+        }
         batch.cancel();
         let (stage, started) = match phase {
             Phase::Preparing(job) => ("prepare", job.started),

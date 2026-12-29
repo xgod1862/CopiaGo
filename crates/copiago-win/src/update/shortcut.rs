@@ -20,7 +20,8 @@ const HEADERS: &[(&str, &str)] = &[("Accept", "application/vnd.github.raw+json")
 /// Lives with the app update checker, never with an individual paired phone.
 #[must_use]
 pub struct ShortcutCheck {
-    check: Check<()>,
+    check: Check<([u32; 3], [u32; 3])>,
+    offer: Option<([u32; 3], [u32; 3])>,
     id: Arc<Mutex<ShortcutId>>,
 }
 
@@ -57,19 +58,33 @@ impl ShortcutCheck {
                 // A read-only data directory need not prevent a live QR refresh.
                 let _ = config.save(&dir);
             }
-            Some(())
+            Some((config.available, config.minimum))
         });
-        Self { check, id }
+        Self {
+            check,
+            id,
+            offer: None,
+        }
     }
 
     /// Turning checks off cancels pending work, but keeps the last usable QR.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.check.set_enabled(enabled);
+        if !enabled {
+            self.offer = None;
+        }
     }
 
     /// Consume any completed refresh without waiting for network or disk.
     pub fn poll(&mut self) {
-        let _ = self.check.poll();
+        if let Some(offer) = self.check.poll() {
+            self.offer = Some(offer);
+        }
+    }
+
+    /// Do not present the offline installation target as an online release.
+    pub fn offer(&self) -> Option<([u32; 3], [u32; 3])> {
+        self.offer
     }
 
     /// An installation target only, not proof of freshness or installation.

@@ -88,6 +88,15 @@ impl Batch {
         })
     }
 
+    /// Only the initial manifest request can identify the running shortcut.
+    /// No request and a valid request with no revision are distinct.
+    pub fn observed_revision(&self) -> Option<Option<[u32; 3]>> {
+        self.items
+            .get(self.indices().start)?
+            .receipt
+            .observed_revision()
+    }
+
     pub fn results(&self) -> impl ExactSizeIterator<Item = (&str, ItemResult)> {
         self.items
             .iter()
@@ -307,9 +316,13 @@ impl Session {
                 start.elapsed().as_millis()
             ));
         };
-        let (mut stream, mut acks) = accept_request(&self.adapter, self.listener, &self.path, None)
-            .await
-            .inspect_err(|e| failed("request", e))?;
+        let (mut stream, mut acks, revision) =
+            accept_request(&self.adapter, self.listener, &self.path, None)
+                .await
+                .inspect_err(|e| failed("request", e))?;
+        if self.path.starts_with(crate::download::MANIFEST_PREFIX) {
+            self.entries[0].file.item.receipt.observe_revision(revision);
+        }
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             self.json.len()
@@ -360,7 +373,7 @@ impl Session {
             let threshold = endpoint.download_threshold();
             let result = endpoint
                 .run(async {
-                    let (mut stream, acks) =
+                    let (mut stream, acks, _) =
                         accept_request(&self.adapter, download, &path, Some(&threshold))
                             .await
                             .map_err(|error| match error {
@@ -427,7 +440,14 @@ async fn accept_request(
     mut listener: IncomingStream,
     path: &str,
     threshold: Option<&AckThreshold>,
-) -> Result<(StreamHandle, tokio::sync::watch::Receiver<u64>), Error> {
+) -> Result<
+    (
+        StreamHandle,
+        tokio::sync::watch::Receiver<u64>,
+        Option<[u32; 3]>,
+    ),
+    Error,
+> {
     let port = listener.port();
     let deadline = Instant::now() + PERMISSION;
     tokio::time::timeout_at(deadline, async {
@@ -443,8 +463,10 @@ async fn accept_request(
                     if matches!(result, Ok(Err(Error::ShortcutVersion))) {
                         return Err(Error::ShortcutVersion);
                     }
-                    if matches!(result, Ok(Ok(()))) && Instant::now() < header_deadline {
-                        return Ok((stream, acks));
+                    if let Ok(Ok(revision)) = result
+                        && Instant::now() < header_deadline
+                    {
+                        return Ok((stream, acks, revision));
                     }
                 }
                 Err(e)

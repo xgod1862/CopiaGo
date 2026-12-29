@@ -7,7 +7,19 @@ async fn a_manifest_requires_exactly_one_v2_marker_but_a_legacy_download_does_no
     for (headers, expected) in [
         ("", Err(Error::ShortcutVersion)),
         ("X-CopiaGo-Protocol: 1\r\n", Err(Error::ShortcutVersion)),
-        ("x-copiago-protocol: 2\r\n", Ok(())),
+        ("x-copiago-protocol: 2\r\n", Ok(None)),
+        (
+            "X-CopiaGo-Protocol: 2\r\nx-copiago-shortcut-version: 1.2.0\r\n",
+            Ok(Some([1, 2, 0])),
+        ),
+        (
+            "X-CopiaGo-Protocol: 2\r\nX-CopiaGo-Shortcut-Version: 1.02.0\r\n",
+            Ok(None),
+        ),
+        (
+            "X-CopiaGo-Protocol: 2\r\nX-CopiaGo-Shortcut-Version: 1.2.0\r\nX-CopiaGo-Shortcut-Version: 1.2.0\r\n",
+            Ok(None),
+        ),
         (
             "X-CopiaGo-Protocol: 2\r\nX-CopiaGo-Protocol: 2\r\n",
             Err(Error::InvalidRequest),

@@ -26,6 +26,8 @@ impl ShortcutId {
 #[derive(Debug, Eq, PartialEq)]
 pub struct ShortcutConfig {
     id: ShortcutId,
+    pub available: [u32; 3],
+    pub minimum: [u32; 3],
     bytes: Vec<u8>,
 }
 
@@ -64,6 +66,8 @@ impl ShortcutConfig {
         }
         Some(Self {
             id: ShortcutId(id),
+            available: version(&manifest.version)?,
+            minimum: version(&manifest.minimum_version)?,
             bytes,
         })
     }
@@ -91,7 +95,8 @@ impl ShortcutConfig {
 }
 
 // Plain release numbers only. Do not apply the more permissive app tag rules.
-fn version(text: &str) -> Option<[u32; 3]> {
+/// Strict shortcut release number, independent of app and protocol versions.
+pub fn version(text: &str) -> Option<[u32; 3]> {
     let mut parts = text.split('.');
     let mut numbers = [0; 3];
     for number in &mut numbers {

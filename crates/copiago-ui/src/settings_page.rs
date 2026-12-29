@@ -343,6 +343,8 @@ pub struct SettingsState {
     pub managing: Option<i64>,
     pub settings_origin: SettingsOrigin,
     pub shortcut_id: copiago_core::shortcut::ShortcutId,
+    /// Only a successful check in this session supplies an online version.
+    pub shortcut_offer: Option<([u32; 3], [u32; 3])>,
     data_dir: PathBuf,
     settings: Settings,
     version: String,
@@ -370,6 +372,7 @@ impl SettingsState {
             managing: None,
             settings_origin: SettingsOrigin::Tray,
             shortcut_id: copiago_core::shortcut::ShortcutId::BUILTIN,
+            shortcut_offer: None,
             settings: Settings::load(&data_dir),
             data_dir,
             version: version.into(),
@@ -397,9 +400,17 @@ impl SettingsState {
         self.reload();
     }
 
+    /// Called for the sending profile, including when another phone is selected.
+    pub fn observe_shortcut(&mut self, revision: Option<[u32; 3]>) {
+        if self.settings.shortcut_revision != revision && !self.forgetting {
+            self.save(SettingsChange::ShortcutRevision(revision));
+        }
+    }
+
     fn load_shortcut(&mut self) {
         if let Some(profile) = &self.profile {
             let device = Settings::load(profile);
+            self.settings.shortcut_revision = device.shortcut_revision;
             self.settings.file_shortcut = device.file_shortcut;
             self.settings.unified_file_shortcut = device.unified_file_shortcut;
         }
@@ -916,7 +927,9 @@ impl SettingsState {
     fn save(&mut self, change: SettingsChange) -> Option<SettingsEffect> {
         let per_phone = matches!(
             change,
-            SettingsChange::FileShortcut(_) | SettingsChange::ConfirmUnifiedShortcut
+            SettingsChange::FileShortcut(_)
+                | SettingsChange::ConfirmUnifiedShortcut
+                | SettingsChange::ShortcutRevision(_)
         ) && self.profile.is_some();
         let dir = if per_phone {
             self.profile.as_ref().unwrap()
@@ -926,6 +939,7 @@ impl SettingsState {
         match Settings::update(dir, change.clone()) {
             Ok(settings) => {
                 if per_phone {
+                    self.settings.shortcut_revision = settings.shortcut_revision;
                     self.settings.file_shortcut = settings.file_shortcut;
                     self.settings.unified_file_shortcut = settings.unified_file_shortcut;
                 } else {

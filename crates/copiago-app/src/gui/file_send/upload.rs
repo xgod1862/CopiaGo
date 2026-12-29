@@ -247,6 +247,13 @@ impl Host<'_> {
         if *active != id {
             return;
         }
+        if let Some(revision) = task
+            .receipt
+            .as_ref()
+            .and_then(SaveReceipt::observed_revision)
+        {
+            self.phone.settings.observe_shortcut(revision);
+        }
         if result == Err(UploadError::ShortcutVersion) {
             self.phone.sender.track.recover(
                 id,
@@ -427,7 +434,7 @@ pub(super) fn upload_error(error: UploadError) -> Message {
         }
         UploadError::AuthorizationTimeout => {
             message!(
-                "未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若提示找不到文件夹，请检查「文件 → 浏览 → 我的 iPhone → 下载」。"
+                "未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若找不到文件夹，请在「文件 → 我的 iPhone」新建「下载」，或在指令中重选本机目录。"
             )
         }
         UploadError::DownloadTimeout => {

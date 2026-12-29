@@ -41,6 +41,7 @@ windows-sys = { version = "0.59", features = [
 zeroize = "1.9"
 
 [dev-dependencies]
+copiago-core = { path = "../copiago-core" }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 serde_json = "1"
 # The same patched in-memory TCP stack re-exported by idevice on Windows.

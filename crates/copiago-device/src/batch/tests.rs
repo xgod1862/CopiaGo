@@ -79,7 +79,7 @@ async fn get(phone: &mut AdapterHandle, url: &str, report: Option<&str>) -> Vec<
     let mut stream = phone.connect(port.parse().unwrap()).await.unwrap();
     let save = report.map_or(String::new(), |v| format!("X-CopiaGo-Save: {v}\r\n"));
     let version = if path.starts_with("copiago/v2/") {
-        "X-CopiaGo-Protocol: 2\r\n"
+        "X-CopiaGo-Protocol: 2\r\nX-CopiaGo-Shortcut-Version: 1.2.0\r\n"
     } else {
         ""
     };
@@ -122,6 +122,7 @@ async fn round_trip(batch: &Batch, fail: Option<usize>) {
     let (session, url) = prepare(&pc, batch).await;
     let client = async {
         let items = manifest(&mut phone, &url).await;
+        assert_eq!(batch.observed_revision(), Some(Some([1, 2, 0])));
         assert_eq!(items.len(), batch.indices().len());
         let mut issued = std::collections::HashSet::new();
         for (item, i) in items.iter().zip(batch.indices()) {

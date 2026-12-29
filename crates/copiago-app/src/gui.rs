@@ -726,6 +726,7 @@ impl Host<'_> {
         let id = self.updater.shortcut.id();
         self.history_page.set_shortcut_id(id);
         self.phone.settings.shortcut_id = id;
+        self.phone.settings.shortcut_offer = self.updater.shortcut.offer();
         let update = self.updater.state();
         self.history_page.set_update(update.as_ref());
         self.phone.settings.set_update(update);

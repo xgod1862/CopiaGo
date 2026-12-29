@@ -498,7 +498,7 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 发送中 {percent}% · {sent} / {total} · {speed}/秒	Sending {percent}% · {sent} / {total} · {speed}/s
 电脑已发送，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中确认	Sent from PC. Check Files → On My iPhone → Downloads → CopiaGo.
 电脑已发送，请在 iPhone 上确认保存	Sent from PC. Check the saved file on your iPhone.
-未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若提示找不到文件夹，请检查「文件 → 浏览 → 我的 iPhone → 下载」。	No valid request from Shortcuts. Unlock your iPhone and check for errors or permission prompts. If it reports a missing folder, check Files → Browse → On My iPhone → Downloads.
+未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若找不到文件夹，请在「文件 → 我的 iPhone」新建「下载」，或在指令中重选本机目录。	No valid shortcut request. Unlock your iPhone and check errors and permissions. If a folder is missing, create Downloads in On My iPhone or reselect the local folder in Shortcuts.
 已发送清单，未收到本项的下载请求。请在 iPhone 上查看快捷指令报错和授权提示。	File list sent, but no request for this item. Check Shortcuts on your iPhone for errors and permission prompts.
 下载请求无效，请重新发送文件	Invalid download request. Send the file again.
 传输中断。请检查无线连接或数据线，重新连接后重试未发送项。	Transfer interrupted. Check Wi-Fi or USB, reconnect and retry unsent files.
@@ -650,3 +650,9 @@ iPhone 暂未连接	iPhone disconnected
 发送给 {name}	Send to {name}
 保留选择，连接后再确认	Keep this selection and confirm after connecting
 改用扫码下载	Download by QR code instead
+
+# Shortcut revision
+建议更新以保持文件保存兼容	Update for file compatibility
+手机版本待传输确认	Phone version unverified
+手机上次上报 {revision}	Phone last reported {revision}
+{status} · 线上 {revision}	{status} · Online {revision}

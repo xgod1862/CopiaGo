@@ -95,6 +95,9 @@ impl Host<'_> {
         {
             return;
         }
+        if event.is_observation() || matches!(event, DeviceEvent::FileTargetChanged(_)) {
+            self.phone.pushes.invalidate_images();
+        }
         if self.phone.outgoing.observe_device_event(&event) {
             if matches!(event, DeviceEvent::FileTargetChanged(_)) {
                 self.images.cancel_phone(self.phone.key);
@@ -389,6 +392,7 @@ impl Host<'_> {
             self.phone.outgoing.allow_resend();
             self.file_disconnected();
             if matches!(previous, ConnectionPhase::Connected { .. }) {
+                self.phone.pushes.invalidate_images();
                 self.interrupt_broadcasts();
                 self.images.cancel_phone(self.phone.key);
                 if !self.peers.values().any(super::phones::Phone::online) {

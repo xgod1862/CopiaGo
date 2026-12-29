@@ -28,7 +28,7 @@ impl Host<'_> {
         paths: Vec<PathBuf>,
         record: bool,
         observed_at: Instant,
-        targets: CopyTargets,
+        mut targets: CopyTargets,
     ) {
         let push = !targets.keys.is_empty()
             && self.images.group_revision() == targets.group_revision
@@ -59,7 +59,9 @@ impl Host<'_> {
             },
             move |host, (result, paths), now| {
                 let current = sequence == host.clipboard.sequence_number();
+                host.retain_image_targets(&mut targets.keys, observed_at);
                 let push = current
+                    && !targets.keys.is_empty()
                     && push
                     && host.pause.control.current().accepts(epoch)
                     && host.images.group_revision() == targets.group_revision
@@ -201,6 +203,9 @@ impl Host<'_> {
                             && relay_revision == host.images.relay_revision()
                             && host.clipboard_sync.may_relay(SyncKind::Image)
                         {
+                            if let Some(at) = observed_at {
+                                host.retain_image_targets(&mut targets, at);
+                            }
                             host.broadcast_to(clip, SyncKind::Image, None, Some(key), targets);
                         }
                         staged
@@ -315,7 +320,7 @@ impl Host<'_> {
         if group == 0 || ids.is_empty() || self.broadcasts.busy(row) {
             return;
         }
-        let targets = self.online_keys();
+        let mut targets = self.online_keys();
         let (op, pending) = if action == ImageGroupAction::Copy {
             let pending = self
                 .images
@@ -367,7 +372,9 @@ impl Host<'_> {
                         host.finish_history_copy(row, copied, false, now);
                     }
                     Ok(GroupUse::Send(clip)) => {
-                        if superseded(sequence, host.clipboard.sequence_number())
+                        host.retain_image_targets(&mut targets, requested);
+                        if targets.is_empty()
+                            || superseded(sequence, host.clipboard.sequence_number())
                             || host.clipboard_sync.newer_copy(requested)
                         {
                             host.report_send(message!("已有更新的复制内容，整组图片未发送"));

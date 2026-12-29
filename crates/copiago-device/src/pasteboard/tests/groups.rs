@@ -152,3 +152,57 @@ async fn missing_set_identity_requires_exact_ordered_group_readback() {
         backend.verify();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn delayed_batch_check_does_not_echo_a_collapsed_first_image() {
+    let clip = batch(&[b"first", b"second"]);
+    let mut backend = FakeBackend::new()
+        .answer(PullPolicy::AllPromised, text_at(1, "baseline"))
+        .expect_set(
+            SetItem::Images(
+                vec![b"first".to_vec(), b"second".to_vec()],
+                clip.fingerprint(),
+            ),
+            Duration::ZERO,
+            Ok(group(2, &[None]).change),
+        )
+        .delay(PullPolicy::AllPromised, 1, group(2, &[None]))
+        .answer(PullPolicy::AllPromised, group(2, &[None]))
+        .answer(PullPolicy::AllPromised, snapshot(3, &[TEXT], []))
+        .answer(PullPolicy::PromiseSecondary, text_at(3, "new copy"));
+    let started = Instant::now();
+    let mut notices = VecDeque::from([200, 1500]);
+    let mut failed = false;
+    watch(
+        &mut backend,
+        async || match notices.pop_front() {
+            Some(ms) => {
+                sleep_until(started + Duration::from_millis(ms)).await;
+                Ok(NOTIFICATIONS[0].to_owned())
+            }
+            None => pending().await,
+        },
+        true,
+        || Language::ZhCn,
+        &mut PasteboardState::default(),
+        timed_commands(started, vec![(100, DeviceCommand::Push(clip, Some(8)))]),
+        |event| {
+            match event {
+                DeviceEvent::Status(..) => {}
+                DeviceEvent::PushResult(Some(8), Err(PasteboardError::ImageGroupUnconfirmed)) => {
+                    failed = true
+                }
+                other => {
+                    assert!(failed, "echo before readback");
+                    assert_clip(Some(other), Clip::Text("new copy".into()));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(failed);
+    backend.verify();
+}

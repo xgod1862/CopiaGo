@@ -313,6 +313,7 @@ impl FileUi {
 #[derive(Default)]
 pub(super) struct PushTracker {
     photo_revision: u64,
+    last_observation: Option<Instant>,
     pending: HashMap<u64, PendingPush>,
 }
 /// Snapshot recipients and automatic Photos consent at observation time,
@@ -356,6 +357,16 @@ struct PendingPush {
     started: Instant,
 }
 impl PushTracker {
+    /// An offer or unsupported copy may not change the local clipboard,
+    /// but it still supersedes images being prepared for that phone.
+    pub(super) fn invalidate_images(&mut self) {
+        self.last_observation = Some(Instant::now());
+    }
+
+    fn accepts_images(&self, at: Instant) -> bool {
+        self.last_observation.is_none_or(|last| last <= at)
+    }
+
     /// Disabling Photos also invalidates follow-ups awaiting a clipboard ACK.
     pub(super) fn stop_synced_groups(&mut self) {
         for pending in self.pending.values_mut() {
@@ -429,6 +440,13 @@ impl Host<'_> {
                 entries: pc,
             },
         );
+    }
+
+    fn retain_image_targets(&self, keys: &mut Vec<i64>, at: Instant) {
+        keys.retain(|key| {
+            self.phones()
+                .any(|phone| phone.key == *key && phone.online() && phone.pushes.accepts_images(at))
+        });
     }
 
     pub(super) fn on_windows_copy(&mut self, now: Instant) {
@@ -510,7 +528,7 @@ impl Host<'_> {
         record: bool,
         thumbnail: Thumbnail,
         now: Instant,
-        targets: CopyTargets,
+        mut targets: CopyTargets,
         observed_at: Instant,
     ) {
         let read = match read {
@@ -562,6 +580,9 @@ impl Host<'_> {
                 self.refresh_entries();
                 self.redraw(now);
             }
+        }
+        if action.kind == SyncKind::Image {
+            self.retain_image_targets(&mut targets.keys, observed_at);
         }
         if action.push && !targets.keys.is_empty() {
             self.broadcast_to_with_album(
@@ -782,7 +803,7 @@ impl Host<'_> {
             .history_page
             .file_revision(row)
             .or_else(|| self.history_page.image_revision(row));
-        let image_targets = targets.clone();
+        let mut image_targets = targets.clone();
         let send_image = move |host: &mut Host<'_>, clip, _| {
             if revision.is_none()
                 || host
@@ -793,7 +814,9 @@ impl Host<'_> {
             {
                 return;
             }
-            if superseded(sequence, host.clipboard.sequence_number())
+            host.retain_image_targets(&mut image_targets, requested);
+            if image_targets.is_empty()
+                || superseded(sequence, host.clipboard.sequence_number())
                 || host.clipboard_sync.newer_copy(requested)
             {
                 host.report_send(message!("已有更新的复制内容，图片未发送"));
@@ -1105,7 +1128,9 @@ impl Host<'_> {
                 _ => unreachable!(),
             },
             move |host, result, _| {
-                if !host.clipboard_sync.is_latest(observed_at)
+                host.retain_image_targets(&mut targets, observed_at);
+                if targets.is_empty()
+                    || !host.clipboard_sync.is_latest(observed_at)
                     || !host.clipboard_sync.may_relay(SyncKind::Image)
                     || superseded(sequence, host.clipboard.sequence_number())
                 {
@@ -1194,6 +1219,7 @@ impl Host<'_> {
                     && relay_revision==host.images.relay_revision()
                     && host.clipboard_sync.may_relay(SyncKind::Image)
                 {
+                    host.retain_image_targets(&mut targets,started);
                     host.broadcast_to(copy, SyncKind::Image, None, Some(key), targets);
                 }
                 // Disabling automatic pull withdraws only the Windows write, not
@@ -2483,4 +2509,16 @@ fn revoking_group_saves_does_not_revoke_screenshots_and_reenable_cannot_revive_o
     tracker.stop_photos(true);
     assert!(tracker.pending[&1].album.is_none());
     assert_ne!(revision, tracker.photo_revision);
+}
+
+#[test]
+fn an_unpublished_phone_offer_only_invalidates_that_recipient() {
+    let mut a = PushTracker::default();
+    let b = PushTracker::default();
+    let copied = Instant::now() - std::time::Duration::from_millis(10);
+    assert!(a.accepts_images(copied));
+    a.invalidate_images();
+    assert!(!a.accepts_images(copied));
+    assert!(b.accepts_images(copied));
+    assert!(a.accepts_images(Instant::now()));
 }

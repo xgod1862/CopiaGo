@@ -381,7 +381,10 @@ impl Host<'_> {
                 self.log.event("push_complete", format_args!(""));
             }
             DeviceEvent::PushResult(_, Err(error)) => {
-                if error == PasteboardError::PushBusy {
+                if matches!(
+                    error,
+                    PasteboardError::PushBusy | PasteboardError::ImageGroupUnconfirmed
+                ) {
                     peer.outgoing.allow_resend();
                 }
                 self.log

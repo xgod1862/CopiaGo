@@ -501,6 +501,7 @@ async fn watch_updates(
     let mut probing = false;
 
     let mut writing_file = false;
+    let mut verifying_group = false;
     let mut writing_baseline = state.baseline;
     let mut manual_set = false;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
@@ -544,7 +545,7 @@ async fn watch_updates(
                 writer = Some(lane);
                 let change: Option<PasteboardChange> = change;
                 // A timed-out SET may still have reached the phone.
-                if change.is_some() || matches!(result, Ok(_) | Err(PasteboardError::RequestTimeout | PasteboardError::ShortcutRejected | PasteboardError::ShortcutUnconfirmed | PasteboardError::FileSuperseded | PasteboardError::FileVerificationFailed)) {
+                if change.is_some() || matches!(result, Ok(_) | Err(PasteboardError::RequestTimeout | PasteboardError::ImageGroupUnconfirmed | PasteboardError::ShortcutRejected | PasteboardError::ShortcutUnconfirmed | PasteboardError::FileSuperseded | PasteboardError::FileVerificationFailed)) {
                     writes += 1;
                 }
                 if change.is_some() || result.is_ok() {
@@ -552,6 +553,7 @@ async fn watch_updates(
                 }
                 manual_set = false;
                 writing_file = false;
+                verifying_group=false;
                 if emit(DeviceEvent::PushResult(id, result)).is_break() {
                     return Ok(None);
                 }
@@ -591,7 +593,9 @@ async fn watch_updates(
                     return Ok(None);
                 }
             }
-            Some((lane, outcome)) = reading.as_mut(), if reader.is_none() => {
+            // Until SET readback finishes a collapsed first image could look
+            // like a new phone copy. Hold any older read until writes advances.
+            Some((lane, outcome)) = reading.as_mut(), if reader.is_none() && !verifying_group => {
                 reading.set(None.into());
                 reader = Some(lane);
                 if epoch != sync.current() {
@@ -710,7 +714,7 @@ async fn watch_updates(
             // File SET also verifies the pasteboard change ID. Defer classification
             // of its notification until that ID is known, otherwise our ZIP looks
             // like an unsupported phone copy. Notify retains a pending change.
-            _ = changed.notified(), if epoch.accepts(state.baseline) && !writing_file && retry.is_none() && reader.is_some() => {
+            _ = changed.notified(), if epoch.accepts(state.baseline) && !writing_file && !verifying_group && retry.is_none() && reader.is_some() => {
                 let lane = reader.take().unwrap();
                 if epoch != sync.current() {
                     reader = Some(lane);
@@ -747,6 +751,7 @@ async fn watch_updates(
                     Ok(item) => {
                         writing_baseline = state.baseline;
                         writing_file = matches!(item, SetItem::File { .. });
+                        verifying_group = matches!(item, SetItem::Images(..));
                         manual_set = auto.is_none() && !writing_file;
                         if writing_file
                             && let Some(id) = id

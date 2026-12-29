@@ -87,6 +87,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimp"; MessagesFile: "{#RepoRoot}\installer\ChineseSimplified.isl"
 
 [Files]
+#ifdef ExplorerDir
+  #ifndef SignRelease
+    #error The Windows 11 command requires a signed identity package.
+  #endif
+Source: "{#ExplorerDir}\CopiaGoExplorer.dll"; DestDir: "{app}"; MinVersion: 10.0.22000; Flags: ignoreversion sign
+Source: "{#ExplorerDir}\CopiaGo.Explorer.msix"; DestDir: "{app}"; MinVersion: 10.0.22000; Flags: ignoreversion sign
+Source: "{#ExplorerDir}\ExplorerLogo.png"; DestDir: "{app}"; MinVersion: 10.0.22000; Flags: ignoreversion
+#endif
 #ifdef SignRelease
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion sign
 #else
@@ -130,11 +138,19 @@ Type: files; Name: "{userprograms}\ClipX.lnk"
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 
 [UninstallRun]
+#ifdef ExplorerDir
+; Remove only this publisher's current-user package. Never touch certificate stores.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; WorkingDir: "{app}"; Parameters: "-NoProfile -NonInteractive -Command ""$publisher = (Get-AuthenticodeSignature -LiteralPath '.\CopiaGo.Explorer.msix').SignerCertificate.Subject; if ($publisher) {{ Get-AppxPackage -Name 'Xgod.CopiaGo.Explorer' | Where-Object Publisher -EQ $publisher | Remove-AppxPackage }"""; MinVersion: 10.0.22000; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveExplorerIdentity"
+#endif
 ; The executable removes the per-user command only if it still belongs to this installation.
 Filename: "{app}\{#AppExeName}"; Parameters: "--remove-explorer-menu"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveExplorerMenu"
 Filename: "{app}\{#AppExeName}"; Parameters: "--cleanup-paste-files"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "CleanupPasteFiles"
 
 [Run]
+#ifdef ExplorerDir
+; A failed package registration still leaves the classic opt-in command usable.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; WorkingDir: "{app}"; Parameters: "-NoProfile -NonInteractive -Command ""Add-AppxPackage -Path '.\CopiaGo.Explorer.msix' -ExternalLocation (Get-Location).Path -ErrorAction Stop"""; MinVersion: 10.0.22000; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist
+#endif
 ; Also sweep after a silent upgrade that had to terminate a busy old process.
 Filename: "{app}\{#AppExeName}"; Parameters: "--cleanup-paste-files"; Flags: runhidden waituntilterminated runasoriginaluser
 Filename: "{app}\{#AppExeName}"; Description: "{cm:OpenCopiaGo}"; Flags: postinstall nowait skipifsilent runasoriginaluser

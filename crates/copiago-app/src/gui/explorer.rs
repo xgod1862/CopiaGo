@@ -18,7 +18,7 @@ use windows::{
             TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON,
             TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_COMMAND_LINKS, TaskDialogIndirect,
         },
-        WindowsAndMessaging::IDCANCEL,
+        WindowsAndMessaging::{IDCANCEL, MB_ICONWARNING, MB_OK, MessageBoxW},
     },
     core::{HSTRING, PCWSTR, w},
 };
@@ -119,6 +119,29 @@ impl Host<'_> {
             .set_explorer_menu(self.explorer.enabled());
     }
 
+    // Invalid Explorer selections must still be visible with notifications disabled
+    // or when the initial pairing screen is covering the history banner.
+    fn reject_selection(&mut self, notice: Message) {
+        let text = notice.render(self.phone.settings.language()).into_owned();
+        if thread::Builder::new()
+            .name("file-selection-error".into())
+            .spawn(move || {
+                // SAFETY: The message box owns no GUI thread resources. Both strings live through the call.
+                unsafe {
+                    let _ = MessageBoxW(
+                        None,
+                        &HSTRING::from(text),
+                        w!("CopiaGo"),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            })
+            .is_err()
+        {
+            self.report_send(notice);
+        }
+    }
+
     /// Local history and tray selections can enter the same reconnect and confirmation flow.
     pub(super) fn confirm_local_files(&mut self, paths: Vec<PathBuf>) {
         self.confirm_local_request(Request::new(None, paths, Mode::Manual));
@@ -164,9 +187,9 @@ impl Host<'_> {
         {
             match selection {
                 Selection::Files(paths) => self.confirm_local_files(paths),
-                Selection::Count => self.report_send(message!("一次请选择 1 到 128 个文件")),
+                Selection::Count => self.reject_selection(message!("一次请选择 1 到 128 个文件")),
                 Selection::Unavailable => {
-                    self.report_send(message!("无法读取完整选区，请重新选择文件"))
+                    self.reject_selection(message!("无法读取完整选区，请重新选择文件"))
                 }
             }
         }
@@ -193,7 +216,7 @@ impl Host<'_> {
                         return;
                     }
                     Ok(Err(notice)) => {
-                        self.report_send(notice);
+                        self.reject_selection(notice);
                         return;
                     }
                     Ok(Ok(None)) => return,

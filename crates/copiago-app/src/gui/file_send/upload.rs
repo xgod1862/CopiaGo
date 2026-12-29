@@ -434,7 +434,7 @@ pub(super) fn save_failed() -> Message {
 pub(super) fn upload_error(error: UploadError) -> Message {
     match error {
         UploadError::PhotosUnavailable => message!(
-            "未发送。存入相册需要 1.2.0 或更新的「CopiaGo传文件」。请添加支持相册的版本，或重新发送并选择全部存入「文件」。"
+            "未发送。存入相册需要 1.2.0 或更新的「CopiaGo传文件」。请更新指令后重试。若有原文件，也可关闭相册保存后用「发送文件」。"
         ),
         UploadError::ShortcutVersion => {
             message!(

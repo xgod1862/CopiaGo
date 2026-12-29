@@ -82,13 +82,10 @@ impl Host<'_> {
         }
         let language = self.phone.settings.language();
         let title = self
-            .phone
-            .settings
-            .connection()
-            .device
-            .as_ref()
-            .map_or("iPhone", super::super::status::device_title)
-            .to_owned();
+            .views()
+            .into_iter()
+            .find(|view| view.key == self.phone.key)
+            .map_or_else(|| "iPhone".to_owned(), |view| view.title);
         let (tx, rx) = mpsc::channel();
         let choice = Choice {
             row: request.row,
@@ -158,10 +155,15 @@ impl Host<'_> {
 
     /// Pause only the automatic follow-up. Do not touch explicit sends or
     /// claim an already delivered image can be withdrawn.
-    pub(in crate::gui) fn stop_synced_photos(&mut self) {
-        self.phone.pushes.stop_photos(true);
+    pub(in crate::gui) fn stop_synced_photos(&mut self, groups_only: bool) {
+        if groups_only {
+            self.phone.pushes.stop_synced_groups();
+        } else {
+            self.phone.pushes.stop_photos(true);
+        }
         if let Task::Active { id, request, .. } = &self.phone.sender.task
             && request.auto_photos
+            && (!groups_only || request.paths.len() > 1)
         {
             self.cancel_upload(*id);
         }
@@ -174,6 +176,7 @@ impl Host<'_> {
         if !settings.save_photos
             || (automatic
                 && (!settings.save_synced_photos
+                    || (images.len() > 1 && !settings.push_image_files)
                     || !settings.push
                     || !settings
                         .push_types
@@ -182,7 +185,14 @@ impl Host<'_> {
         {
             return;
         }
-        if self.phone.file_busy() || self.picker.is_some() {
+        if self.phone.file_busy()
+            || self.picker.is_some()
+            || (automatic
+                && matches!(
+                    self.phone.sender.task,
+                    Task::Finished { retry: Some(_), .. }
+                ))
+        {
             self.report_send(message!("图片已同步。文件传输忙，本次未存入相册。"));
             return;
         }

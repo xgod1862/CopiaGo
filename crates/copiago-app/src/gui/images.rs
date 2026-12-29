@@ -42,6 +42,7 @@ pub(super) struct Queue<T> {
     waiting: VecDeque<(Operation, Work<T>)>,
     copy_revision: u64,
     pull_revision: u64,
+    relay_revision: u64,
     phone_history: u64,
     pc_history: u64,
 }
@@ -54,6 +55,7 @@ impl<T: Send + 'static> Queue<T> {
             waiting: VecDeque::new(),
             copy_revision: 0,
             pull_revision: 0,
+            relay_revision: 0,
             phone_history: 0,
             pc_history: 0,
         }
@@ -123,6 +125,12 @@ impl<T: Send + 'static> Queue<T> {
         self.pull_revision
     }
 
+    /// A local paste and a relay may share the same decode. Only revoke
+    /// the relay when the user disables forwarding between phones.
+    pub(super) fn relay_revision(&self) -> u64 {
+        self.relay_revision
+    }
+
     pub(super) fn settings_changed(&mut self, change: &SettingsChange) {
         match change {
             SettingsChange::AllHistory(false) => {
@@ -131,6 +139,10 @@ impl<T: Send + 'static> Queue<T> {
             }
             SettingsChange::History(false) => self.invalidate_history(Source::Phone),
             SettingsChange::PcHistory(false) => self.invalidate_history(Source::Pc),
+            SettingsChange::Relay(false) => {
+                self.relay_revision = self.relay_revision.wrapping_add(1);
+                self.cancel_matching(|op| matches!(op, Operation::Relay(_)));
+            }
             SettingsChange::Pull(false) => self.pull_revision = self.pull_revision.wrapping_add(1),
             // Both Windows and relay require permission to receive images.
             SettingsChange::PullTypes(types) if !types.contains(&SyncKind::Image) => {
@@ -597,6 +609,21 @@ mod tests {
             assert!(!queue.current_copy(converted, 11));
             assert!(!queue.pending());
         }
+    }
+
+    #[test]
+    fn re_enabling_relay_cannot_forward_a_pending_local_decode() {
+        let mut q = Queue::new(WindowWaker::default());
+        let relay = q.relay_revision();
+        let pull = q.pull_revision();
+        q.push(Operation::Phone(1), Box::new(|| ()));
+        q.push(Operation::Relay(2), Box::new(|| ()));
+        q.settings_changed(&SettingsChange::Relay(false));
+        q.settings_changed(&SettingsChange::Relay(true));
+        assert_ne!(relay, q.relay_revision());
+        assert_eq!(pull, q.pull_revision());
+        assert_eq!(q.waiting.len(), 1);
+        assert_eq!(q.waiting[0].0, Operation::Phone(1));
     }
 
     #[test]

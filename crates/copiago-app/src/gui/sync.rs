@@ -312,8 +312,17 @@ impl FileUi {
 
 #[derive(Default)]
 pub(super) struct PushTracker {
+    photo_revision: u64,
     pending: HashMap<u64, PendingPush>,
 }
+/// Snapshot recipients and automatic Photos consent at observation time,
+/// before the clipboard read or a potentially slow HEIC conversion starts.
+#[derive(Default)]
+struct CopyTargets {
+    keys: Vec<i64>,
+    photos: Vec<(i64, u64)>,
+}
+
 /// Share the extra immutable PNG storage between phones. Only confirmed
 /// clipboard pushes may start an independent Photos task.
 type AlbumImages = std::sync::Arc<[std::sync::Arc<[u8]>]>;
@@ -347,7 +356,16 @@ struct PendingPush {
 }
 impl PushTracker {
     /// Disabling Photos also invalidates follow-ups awaiting a clipboard ACK.
+    pub(super) fn stop_synced_groups(&mut self) {
+        for pending in self.pending.values_mut() {
+            if pending.row.is_none() && pending.images > 1 {
+                pending.album = None;
+            }
+        }
+    }
+
     pub(super) fn stop_photos(&mut self, only_auto: bool) {
+        self.photo_revision = self.photo_revision.wrapping_add(1);
         for pending in self.pending.values_mut() {
             if !only_auto || pending.row.is_none() {
                 pending.album = None;
@@ -423,7 +441,17 @@ impl Host<'_> {
             return;
         }
         self.images.cancel(Operation::ReadWindows);
-        let targets = self.online_keys();
+        let targets = CopyTargets {
+            keys: self.online_keys(),
+            photos: self
+                .phones()
+                .filter_map(|phone| {
+                    let settings = phone.settings.settings();
+                    (phone.online() && settings.save_photos && settings.save_synced_photos)
+                        .then_some((phone.key, phone.pushes.photo_revision))
+                })
+                .collect(),
+        };
         let observed_at = now;
         let reading = self.clipboard_sync.begin_windows_read();
         if let Some(reader) = self.clipboard.image_reader() {
@@ -455,7 +483,7 @@ impl Host<'_> {
                         let targets = if host.pause.control.current().accepts(epoch) {
                             targets
                         } else {
-                            Vec::new()
+                            CopyTargets::default()
                         };
                         host.finish_windows_copy(
                             read,
@@ -480,7 +508,7 @@ impl Host<'_> {
         record: bool,
         thumbnail: Thumbnail,
         now: Instant,
-        targets: Vec<i64>,
+        targets: CopyTargets,
         observed_at: Instant,
     ) {
         let read = match read {
@@ -490,7 +518,7 @@ impl Host<'_> {
                     "event=pc_read_failed {}",
                     error.diagnostic_fields()
                 ));
-                if !targets.is_empty() && self.clipboard_sync.auto_push() {
+                if !targets.keys.is_empty() && self.clipboard_sync.auto_push() {
                     self.set_status(clipboard_read_error(&error), StatusTone::Warning);
                 }
                 return;
@@ -508,7 +536,7 @@ impl Host<'_> {
             }
             return;
         }
-        if !targets.is_empty()
+        if !targets.keys.is_empty()
             && let Some(kind) = self.clipboard_sync.push_filtered(&read)
         {
             diagnostic::event(format_args!("event=push_filtered kind={}", kind.as_str()));
@@ -517,7 +545,11 @@ impl Host<'_> {
                 kind = kind_name(kind)
             ));
         }
-        let allow_album = !read.marked;
+        let photos = if read.marked {
+            &[][..]
+        } else {
+            targets.photos.as_slice()
+        };
         let Some(action) = self.clipboard_sync.classify_windows(read, record) else {
             return;
         };
@@ -529,22 +561,29 @@ impl Host<'_> {
                 self.redraw(now);
             }
         }
-        if action.push && !targets.is_empty() {
+        if action.push && !targets.keys.is_empty() {
             self.broadcast_to_with_album(
                 action.clip,
                 action.kind,
                 None,
                 None,
-                targets,
-                allow_album,
+                targets.keys,
+                photos,
             );
         }
     }
 
     /// Only local automatic image copies enter here. Manual history sends
     /// and copies relayed between iPhones have separate consent and targets.
-    fn broadcast_pc_images(&mut self, clip: Clip, targets: Vec<i64>) {
-        self.broadcast_to_with_album(clip, SyncKind::Image, None, None, targets, true);
+    fn broadcast_pc_images(&mut self, clip: Clip, targets: CopyTargets) {
+        self.broadcast_to_with_album(
+            clip,
+            SyncKind::Image,
+            None,
+            None,
+            targets.keys,
+            &targets.photos,
+        );
     }
 
     fn broadcast_to(
@@ -555,7 +594,7 @@ impl Host<'_> {
         source: Option<i64>,
         targets: Vec<i64>,
     ) {
-        self.broadcast_to_with_album(clip, kind, row, source, targets, row.is_some());
+        self.broadcast_to_with_album(clip, kind, row, source, targets, &[]);
     }
 
     fn broadcast_to_with_album(
@@ -565,7 +604,7 @@ impl Host<'_> {
         row: Option<HistoryRowId>,
         source: Option<i64>,
         targets: Vec<i64>,
-        allow_album: bool,
+        photos: &[(i64, u64)],
     ) {
         let mut album = None;
         let manual = row.map(|row| {
@@ -580,11 +619,12 @@ impl Host<'_> {
                     online = true;
                     let id = manual.unwrap_or_else(|| host.phone.pushes.allocate());
                     let prefs = host.phone.settings.settings();
-                    let save = allow_album
-                        && kind == SyncKind::Image
+                    let save = kind == SyncKind::Image
                         && source.is_none()
                         && prefs.save_photos
-                        && (row.is_some() || prefs.save_synced_photos);
+                        && (row.is_some()
+                            || (prefs.save_synced_photos
+                                && photos.contains(&(key, host.phone.pushes.photo_revision))));
                     if save && album.is_none() {
                         album = album_pngs(&copy);
                     }
@@ -1091,6 +1131,7 @@ impl Host<'_> {
         let relay_image = !targets.is_empty();
         let sequence = pending.sequence;
         let pull_revision = self.images.pull_revision();
+        let relay_revision = self.images.relay_revision();
         self.images.submit(
             op,
             move || {
@@ -1127,6 +1168,7 @@ impl Host<'_> {
                 let current = !outdated
                     && host.images.current_copy(pending, host.clipboard.sequence_number());
                 if current && let Some(copy) = relay
+                    && relay_revision==host.images.relay_revision()
                     && host.clipboard_sync.may_relay(SyncKind::Image)
                 {
                     host.broadcast_to(copy, SyncKind::Image, None, Some(key), targets);
@@ -2393,4 +2435,29 @@ fn photo_saves_preserve_the_whole_normalized_batch_in_order() {
     assert_eq!(items[1].as_ref(), &[2]);
     photos[1].uti = "public.jpeg".into();
     assert!(album_pngs(&Clip::Images(photos)).is_none());
+}
+
+#[test]
+fn revoking_group_saves_does_not_revoke_screenshots_and_reenable_cannot_revive_old_reads() {
+    let mut tracker = PushTracker::default();
+    let revision = tracker.photo_revision;
+    for (id, images) in [(1, 0), (2, 2)] {
+        tracker.pending.insert(
+            id,
+            PendingPush {
+                album: Some([std::sync::Arc::from([1u8])].into()),
+                images,
+                kind: SyncKind::Image,
+                row: None,
+                delivery: None,
+                started: Instant::now(),
+            },
+        );
+    }
+    tracker.stop_synced_groups();
+    assert!(tracker.pending[&1].album.is_some());
+    assert!(tracker.pending[&2].album.is_none());
+    tracker.stop_photos(true);
+    assert!(tracker.pending[&1].album.is_none());
+    assert_ne!(revision, tracker.photo_revision);
 }

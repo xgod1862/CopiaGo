@@ -95,7 +95,6 @@ impl<R> Request<R> {
             .is_some_and(|name| source.size <= limit.saturating_sub(22 + zip_entry_overhead(name)))
     }
 
-    /// An individual retry may only reopen the item pinned at that index.
     /// File sizes recorded when the selection was first opened, in path order.
     #[cfg(windows)]
     pub fn source_sizes(&self) -> Option<Vec<u64>> {
@@ -107,6 +106,20 @@ impl<R> Request<R> {
             .map(|stamps| stamps.iter().map(|stamp| stamp.size).collect())
     }
 
+    /// Disk retries require the original identities. In-memory Photos
+    /// transfers instead retain immutable PNGs, never paths to reopen.
+    fn pinned_for_retry(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(images) = &self.images {
+            return self.mode == Mode::Unified
+                && self.save_photos
+                && !images.is_empty()
+                && images.len() == self.paths.len();
+        }
+        self.sources.get().is_some()
+    }
+
+    /// An individual retry may only reopen the item pinned at that index.
     pub fn verify_batch(&self, indices: std::ops::Range<usize>, stamps: Vec<SourceStamp>) -> bool {
         if let Some(expected) = self.sources.get() {
             expected.get(indices) == Some(stamps.as_slice())
@@ -188,7 +201,7 @@ impl<R: Copy + Eq, P, M> Task<R, P, M> {
             unreachable!()
         };
         // A disconnect can interrupt the very first pass before all files opened.
-        let retry = retry.filter(|_| request.sources.get().is_some());
+        let retry = retry.filter(|_| request.pinned_for_retry());
         *self = Self::Finished {
             id,
             row: request.row,

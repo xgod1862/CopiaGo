@@ -1041,6 +1041,25 @@ fn clipboard_photos_are_prepared_without_resolving_display_names() {
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|e| e.receipt().to_photos()));
     assert_eq!(request.source_sizes().unwrap(), vec![13, 14]);
+    let mut task = Task::Active {
+        id: 77,
+        request: request.clone(),
+        phase: (),
+    };
+    assert!(task.finish(77, Some(Retry::Item(1)), ()));
+    let pinned = task.retry(77).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        pinned.images.as_ref().unwrap(),
+        request.images.as_ref().unwrap()
+    ));
+    photos.cancel();
+    let single = photos.retry(1).unwrap();
+    assert_eq!(single.indices(), 1..2);
+    let Payload::Batch(retry) = batch::prepare(&pinned, &single, || false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(retry.len(), 1);
+    assert!(retry[0].receipt().to_photos());
     assert!(matches!(
         batch::prepare(&request, &photos, || true),
         Err(PrepareError::Cancelled)

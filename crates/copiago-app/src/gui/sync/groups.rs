@@ -28,9 +28,9 @@ impl Host<'_> {
         paths: Vec<PathBuf>,
         record: bool,
         observed_at: Instant,
-        targets: Vec<i64>,
+        targets: CopyTargets,
     ) {
-        let push = !targets.is_empty() && self.clipboard_sync.auto_push_images();
+        let push = !targets.keys.is_empty() && self.clipboard_sync.auto_push_images();
         if !push && !record {
             return;
         }
@@ -156,6 +156,7 @@ impl Host<'_> {
         let record = observed_at.is_some() && self.phone.settings.settings().history;
         let revision = self.images.history_revision(Source::Phone);
         let pull_revision = self.images.pull_revision();
+        let relay_revision = self.images.relay_revision();
         let op = if observed_at.is_some() {
             Operation::Phone(key)
         } else {
@@ -194,6 +195,7 @@ impl Host<'_> {
                     Ok((staged, outgoing)) => {
                         if current
                             && let Some(clip) = outgoing
+                            && relay_revision == host.images.relay_revision()
                             && host.clipboard_sync.may_relay(SyncKind::Image)
                         {
                             host.broadcast_to(clip, SyncKind::Image, None, Some(key), targets);

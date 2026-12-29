@@ -35,7 +35,7 @@ impl Host<'_> {
         self.images.cancel_automatic();
         if epoch.paused() {
             for key in self.online_keys() {
-                self.with_phone(key, |host| host.stop_synced_photos());
+                self.with_phone(key, |host| host.stop_synced_photos(false));
             }
         }
         for phone in std::iter::once(&mut self.phone).chain(self.peers.values_mut()) {

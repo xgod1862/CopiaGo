@@ -404,13 +404,18 @@ impl Host<'_> {
             self.clipboard.sequence_number(),
         );
         if matches!(change, SettingsChange::SaveSyncedPhotos(false)) {
-            self.stop_synced_photos();
+            self.stop_synced_photos(false);
+        }
+        if matches!(change, SettingsChange::PushImageFiles(false)) {
+            for key in self.online_keys() {
+                self.with_phone(key, |host| host.stop_synced_photos(true));
+            }
         }
         if matches!(change, SettingsChange::Push(false))
             || matches!(&change, SettingsChange::PushTypes(kinds) if !kinds.contains(&copiago_core::settings::SyncKind::Image))
         {
             for key in self.online_keys() {
-                self.with_phone(key, |host| host.stop_synced_photos());
+                self.with_phone(key, |host| host.stop_synced_photos(false));
             }
         }
         // The manual ZIP preference applies to the next selection only.

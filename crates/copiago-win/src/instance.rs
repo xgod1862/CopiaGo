@@ -1,14 +1,20 @@
 //! Login-session single instance and activation.
 
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::ptr::null;
 
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
-    System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject},
+    System::Threading::{
+        CreateEventW, CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    },
     UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId},
 };
 use windows_sys::core::PCWSTR;
@@ -33,6 +39,18 @@ impl Instance {
     /// the other instance has been signalled to open its panel.
     pub fn acquire(minimized: bool) -> io::Result<Option<Self>> {
         Self::acquire_named(None, EVENT_NAME, minimized)
+    }
+
+    /// A second COM activation may race the same executable's cold start.
+    /// Only identify a conflict when the resident tray belongs to a different path.
+    pub fn other_copy_running() -> bool {
+        let Some(pid) = tray_pid(MUTEX_NAME) else {
+            return false;
+        };
+        let Ok(current) = std::env::current_exe() else {
+            return false;
+        };
+        other_copy(pid, &current)
     }
 
     /// Use an explicit namespace for test hosts that must coexist with a production instance.
@@ -127,14 +145,40 @@ impl Instance {
     }
 }
 
-fn offer_foreground_permission(name: PCWSTR) {
+fn tray_pid(name: PCWSTR) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: The class and name are both NUL-terminated and pid is writable.
     unsafe {
         let window = FindWindowW(CLASS, name);
-        if !window.is_null() && GetWindowThreadProcessId(window, &mut pid) != 0 {
-            AllowSetForegroundWindow(pid);
-        }
+        (!window.is_null() && GetWindowThreadProcessId(window, &mut pid) != 0).then_some(pid)
+    }
+}
+
+fn other_copy(pid: u32, current: &Path) -> bool {
+    // SAFETY: Query-only access, no inherited handles. A failed query is not evidence of a conflict.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: The successful OpenProcess call returned an owned, non-null handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut image = vec![0u16; 32768];
+    let mut len = image.len() as u32;
+    // SAFETY: The live handle permits this query and image has len writable UTF-16 units.
+    if unsafe {
+        QueryFullProcessImageNameW(handle.as_raw_handle(), 0, image.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return false;
+    }
+    let image = OsString::from_wide(&image[..len as usize]);
+    !image.eq_ignore_ascii_case(current.as_os_str())
+}
+
+fn offer_foreground_permission(name: PCWSTR) {
+    if let Some(pid) = tray_pid(name) {
+        // SAFETY: pid was obtained from the existing tray window.
+        unsafe { AllowSetForegroundWindow(pid) };
     }
 }
 

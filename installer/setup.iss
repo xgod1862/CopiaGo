@@ -104,6 +104,12 @@ Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [CustomMessages]
+#ifdef ExplorerDir
+english.ExplorerAddFailed=The Windows 11 menu extension could not be registered. You can turn on Send to phone in Settings, then right-click a file and choose Show more options.
+chinesesimp.ExplorerAddFailed=未能注册 Windows 11 一级菜单。仍可在「设置 → 通用」中打开「发送到手机」，再右键单击文件并选择「显示更多选项」。
+english.ExplorerRemoveFailed=Windows could not confirm removal of the CopiaGo menu extension. The classic menu entry will still be removed for this installation.
+chinesesimp.ExplorerRemoveFailed=未能确认 Windows 11 菜单扩展已移除。卸载程序会继续清理此安装目录的经典右键菜单。
+#endif
 english.StartAtSignIn=Start CopiaGo when I sign in to Windows
 chinesesimp.StartAtSignIn=登录 Windows 后自动启动
 english.CloseCopiaGoFailed=Setup could not close CopiaGo in this installation directory. Exit that copy of CopiaGo and run Setup again.
@@ -138,25 +144,20 @@ Type: files; Name: "{userprograms}\ClipX.lnk"
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 
 [UninstallRun]
-#ifdef ExplorerDir
-; Remove only this publisher's current-user package. Never touch certificate stores.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; WorkingDir: "{app}"; Parameters: "-NoProfile -NonInteractive -Command ""$publisher = (Get-AuthenticodeSignature -LiteralPath '.\CopiaGo.Explorer.msix').SignerCertificate.Subject; if ($publisher) {{ Get-AppxPackage -Name 'Xgod.CopiaGo.Explorer' | Where-Object Publisher -EQ $publisher | Remove-AppxPackage }"""; MinVersion: 10.0.22000; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveExplorerIdentity"
-#endif
 ; The executable removes the per-user command only if it still belongs to this installation.
 Filename: "{app}\{#AppExeName}"; Parameters: "--remove-explorer-menu"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveExplorerMenu"
 Filename: "{app}\{#AppExeName}"; Parameters: "--cleanup-paste-files"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "CleanupPasteFiles"
 
 [Run]
-#ifdef ExplorerDir
-; A failed package registration still leaves the classic opt-in command usable.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; WorkingDir: "{app}"; Parameters: "-NoProfile -NonInteractive -Command ""Add-AppxPackage -Path '.\CopiaGo.Explorer.msix' -ExternalLocation (Get-Location).Path -ErrorAction Stop"""; MinVersion: 10.0.22000; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist
-#endif
 ; Also sweep after a silent upgrade that had to terminate a busy old process.
 Filename: "{app}\{#AppExeName}"; Parameters: "--cleanup-paste-files"; Flags: runhidden waituntilterminated runasoriginaluser
 Filename: "{app}\{#AppExeName}"; Description: "{cm:OpenCopiaGo}"; Flags: postinstall nowait skipifsilent runasoriginaluser
 #endif
 
 [Code]
+#ifdef ExplorerDir
+#include "explorer\deploy.iss"
+#endif
 #include "upgrade.iss"
 #ifndef TestId
 function UninstallAppMutex(Param: String): String;
@@ -171,6 +172,10 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir, LegacyDir, BackupDir: String;
 begin
+#ifdef ExplorerDir
+  if CurUninstallStep = usUninstall then
+    UpdateExplorerIdentity(False);
+#endif
   if CurUninstallStep <> usPostUninstall then
     Exit;
   DataDir := ExpandConstant('{app}\data\{username}');

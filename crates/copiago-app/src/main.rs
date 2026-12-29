@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             .is_none_or(|arg| arg.eq_ignore_ascii_case("-Embedding"))
             && args.next().is_none();
         return if valid && copiago_win::explorer::enabled().unwrap_or(false) {
-            run(false, true)
+            start_explorer_server()
         } else {
             ExitCode::FAILURE
         };
@@ -83,6 +83,48 @@ fn main() -> ExitCode {
             attach_console();
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// COM activation must not silently succeed just because an unrelated portable or
+/// installed copy holds the session mutex. Never forward paths to that other copy.
+#[cfg(windows)]
+fn start_explorer_server() -> ExitCode {
+    use copiago_core::i18n::{LanguagePreference, tr};
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW},
+        core::{HSTRING, w},
+    };
+
+    match launch::Launch::acquire(true) {
+        Ok(Some(launch)) => {
+            if gui::run(launch, true) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Ok(None) if copiago_win::instance::Instance::other_copy_running() => {
+            let message = tr!(
+                LanguagePreference::System.resolve(),
+                "另一份 CopiaGo 正在运行，文件未发送。请退出托盘中的 CopiaGo 后重新右键发送，或在正在运行的版本中打开「设置 → 通用 → 右键菜单显示『发送到手机』」。"
+            );
+            // SAFETY: The strings outlive this unowned, synchronous system dialog.
+            unsafe {
+                let _ = MessageBoxW(
+                    None,
+                    &HSTRING::from(message.as_ref()),
+                    w!("CopiaGo"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            ExitCode::FAILURE
+        }
+        Ok(None) => ExitCode::SUCCESS,
+        Err(error) => {
+            gui::report_error("explorer_instance", &error);
+            ExitCode::FAILURE
         }
     }
 }

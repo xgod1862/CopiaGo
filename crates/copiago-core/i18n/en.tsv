@@ -638,6 +638,7 @@ iPhone 暂未连接	iPhone disconnected
 暂未通过 Wi-Fi 连接，请保持数据线连接。	Keep the cable connected until Wi-Fi is available.
 
 # File Explorer
+另一份 CopiaGo 正在运行，文件未发送。请退出托盘中的 CopiaGo 后重新右键发送，或在正在运行的版本中打开「设置 → 通用 → 右键菜单显示『发送到手机』」。	Another copy of CopiaGo is running. No files were sent. Quit CopiaGo in the tray and try again, or turn on “Show Send to phone in the context menu” under Settings → General in the running copy.
 右键菜单显示「发送到手机」	Show “Send to phone” in the context menu
 在资源管理器中选好文件，右键发送	Right-click selected files in File Explorer
 发送到手机	Send to phone

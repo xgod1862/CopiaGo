@@ -59,3 +59,12 @@ fn child_instance() {
             .is_none()
     );
 }
+
+#[test]
+fn explorer_conflict_needs_a_known_different_executable() {
+    let exe = std::env::current_exe().unwrap();
+    let pid = std::process::id();
+    assert!(!other_copy(pid, &exe));
+    assert!(other_copy(pid, &exe.with_file_name("other-copy.exe")));
+    assert!(!other_copy(0, &exe));
+}

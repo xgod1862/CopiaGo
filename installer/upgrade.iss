@@ -304,6 +304,9 @@ begin
     Exit;
 #ifndef TestId
   RelocateOldInstall;
+#ifdef ExplorerDir
+  UpdateExplorerIdentity(True);
+#endif
 #endif
   PythonExe := ExpandConstant('{app}\{#PythonExeName}');
   if not FileExists(PythonExe) then

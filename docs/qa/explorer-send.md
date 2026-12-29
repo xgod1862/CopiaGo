@@ -15,6 +15,7 @@
 - [ ] 关闭两个来源的剪贴板历史，分别测试程序已退出、已驻留。单选和多选打开同一个确认窗口，只保留一个托盘实例。检查设备名、文件数、总大小与保存方式。
 - [ ] 在资源管理器依次选 1、2、16、101、128 个文件。使用带空格、中文、逗号、百分号和长路径的样本。实际文件数量和内容全部一致，每批只有一个任务。129 个或存在不能读取的项目时整批拒绝。关闭系统通知后仍须看到提示。
 - [ ] 关闭设置后菜单消失。覆盖升级开、关两种状态，升级后不重复，卸载清理本副本的入口。若便携版已接管，卸载安装版不移除便携版的注册。隔离测试实例不允许修改此开关。
+- [ ] 安装版 A 开启菜单并退出，便携版 B 驻留但不开菜单。文件右键发送时应提示冲突，文件不能交给 B。退出 B 后重试应进入 A 的确认窗口。再反向验证便携版接管的情况。同一副本已启动时不要出现冲突提示。
 
 ## 发送和中断
 
@@ -30,6 +31,8 @@
 
 ```powershell
 cargo test -p copiago-win --locked explorer::
+cargo test -p copiago-win --locked explorer_conflict
+.\scripts\test-explorer-deploy.ps1
 cargo test -p copiago-app --locked explorer_selection
 cargo test -p copiago-ui --locked explorer_menu
 ```
@@ -40,6 +43,16 @@ cargo test -p copiago-ui --locked explorer_menu
 
 1. 在匹配目标架构的 Visual Studio 开发者 PowerShell 中使用 Windows SDK。仅在已有受信任签名流程时，给 `scripts/build.ps1` 同时传入 `-ExplorerPublisher` 和 `-SignToolCommand`。前者为证书发布者完整名称，后者沿用发布环境的签名命令，须支持 EXE、DLL 和 MSIX。不要把密钥或口令写进命令。打包不会创建证书或更改证书信任。
 2. 安装签名安装包。在相同用户下运行 `Get-AppxPackage -Name Xgod.CopiaGo.Explorer`，核对版本和架构。分别检查包注册成功和失败的情况，失败时仍能从经典入口发送。单独确认开关关闭时一级菜单也隐藏。若资源管理器尚未刷新，在测试账户重新登录后复查。
-3. 覆盖安装新版，确认包版本随之更新。卸载后复查当前用户不再保留该发布者的扩展包。另测便携版不注册身份包。
+3. 原目录重装同一版本时应复用原注册。在另一目录安装同一签名版本，确认一级菜单仍能打开新副本，旧目录卸载后新副本的菜单仍在。若便携版已接管，迁移不应抢回右键入口。另测异发布者同名包不受影响。
+4. 覆盖安装新版，确认包版本随之更新。卸载当前副本后复查只移除了此用户、此发布者和此目录对应的扩展包。便携版不注册身份包。安装失败时应提示使用「显示更多选项」，静默安装可在安装日志中核对失败记录。
+5. 安装脚本的离线回归使用模拟的包和注册表操作。Windows 实测时，用以下命令读取实际外部目录，不能用身份包所在的 `InstallLocation` 代替。
+
+```powershell
+$manager = [Windows.Management.Deployment.PackageManager, Windows.Management.Deployment, ContentType=WindowsRuntime]::new()
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Get-AppxPackage -Name Xgod.CopiaGo.Explorer | ForEach-Object {
+    $manager.FindPackageForUser($sid, $_.PackageFullName).UserExternalPath
+}
+```
 
 编译通过不代表资源管理器已加载菜单。签名注册、Windows 安装升级与卸载、iPhone 收到和保存文件分别记录。

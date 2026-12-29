@@ -4,6 +4,8 @@
 pub mod clipboard;
 #[cfg(windows)]
 pub mod dialog;
+#[cfg(any(windows, test))]
+mod heic;
 #[cfg(windows)]
 pub mod http;
 #[cfg(windows)]

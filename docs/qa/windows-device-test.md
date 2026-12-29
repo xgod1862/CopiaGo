@@ -319,7 +319,7 @@ Wait-Log 'event=connected transport=usb' $m0 90
 | 编号 | 标记 | Codex 的操作与通过条件 |
 |---|---|---|
 | U2 | `QA-P0` 之后 | 截图到电脑：出现 `pull_complete kind=image`，`Get-ClipImageSize` 与截图尺寸一致。记录耗时 |
-| U3 / T-IMG-02 | `QA-P1` 之后 | 分别复制 iPhone 相册照片和截图。记录手机提供的图片格式，验证 PNG / JPEG 粘贴、历史缩略图、大图缩放和重新复制。仅提供 HEIC 时使用 Windows 系统解码器，记录系统解码组件状态及错误码 |
+| U3 / T-IMG-02 | `QA-P1` 之后 | 相册照片单独传输。记录出现了哪一种结果：`pull_complete kind=image`（记录尺寸）；`pull_unreadable timed_out=true`；`pull_failed kind=image ... error=Clipboard image codec failed (0x...)`。仅提供有效 HEIC 时，不论电脑是否有 HEVC 扩展都应成功。断网验证安装版和便携版，核对画图、资源管理器、历史缩略图、大图缩放及重新复制。分别记录传输、解码、写入耗时和峰值内存。结合 `pull timeout types=` 判断手机提供了哪些格式 |
 | U4 | `QA-P2` 后立即开始 | 每 1.5 秒执行一次 `Set-ClipText "QA-PC-<序号>-<guid>"`，共 15 次，最后一条存为 `$last`。按 `push_queued` 和 `push_complete` 计算每次推送的耗时：照片读取期间每次都应小于 3 秒。照片读取结束后，Windows 剪贴板仍应是 `$last`，不能被照片覆盖（日志里出现 `pull_superseded` 属于正常） |
 | U5 | `QA-P3` 之后 | 一出现 `file_requested` 就立即 `Set-ClipText "QA-PC-during-download-<guid>"`（Wi-Fi 轮如果出现 `file_waiting`，先 `Invoke-Ui '同步到电脑'`，再等 `file_requested`）。**前置判断**：如果在这次复制对应的 `push_queued` 之前，已经出现了这次下载的 `file_complete` 或 `file_failed`，说明复制时下载已经结束，不满足"下载期间复制"的前提，记为"无法判定"。满足前提时的通过条件：推送在 3 秒内完成；没有出现 `MetadataUnresponsive`；最后出现 `file_superseded`，剪贴板仍是刚复制的文字。如果手机端没有发起下载（没有 `file_requested`），记为"无法判定"，并在 A4 第 9 步改为请用户在「文件」App 手动拷贝 `qa-512MiB.bin` 重测 |
 | T-DEV-08 档位 | `QA-S1` 到 `QA-S5` | 这一轮使用 `file_ask_mb = 0`：64KiB、1MiB、25MiB、512MiB 都应自动接收，出现 `file_complete`；`Get-ClipFiles` 指向的文件哈希与 `$qa\samples.csv` 一致。513MiB 同样应自动接收（上限已改为 4 GiB，样本集不再覆盖上限用例）。记录每个档位从标记到完成的耗时，以及 512MiB 期间进程的专用工作集峰值（用 `Get-Process -Id $p.Id` 每秒采样） |
@@ -444,7 +444,7 @@ A4 的前 5 步，每一步完成后：
 | 场景 | 应出现的文字（开头） |
 |---|---|
 | U3 读取超时（图片） | "iPhone 上的图片读取超时，未同步到电脑。请保持手机解锁后重新复制；相册照片若存储在 iCloud…" |
-| U3 缺少 HEVC 扩展 | Windows 无法解码仅含 HEIC 的照片时提示缺少解码组件，保留上一份剪贴板，下一次复制文字或截图仍可同步 |
+| U3 缺少 HEVC 扩展 | 有效 HEIC 能离线粘贴，无安装组件提示。损坏或超限的图片保留上一份剪贴板，下一次文字复制仍可同步 |
 | U5 下载结果未覆盖 | "「qa-512MiB.bin」已下载，但电脑剪贴板里已有更新的内容，为避免覆盖未放入剪贴板。需要时可在历史中复制它" |
 | 513MiB | "已同步「qa-513MiB.bin」· 可直接粘贴"，历史中出现这一条 |
 | U6 | "iPhone 上复制了图片，但设置中未开启「图片」同步到电脑。如需同步…" |

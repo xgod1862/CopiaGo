@@ -43,6 +43,7 @@ pub(super) struct Queue<T> {
     copy_revision: u64,
     pull_revision: u64,
     relay_revision: u64,
+    group_revision: u64,
     phone_history: u64,
     pc_history: u64,
 }
@@ -56,6 +57,7 @@ impl<T: Send + 'static> Queue<T> {
             copy_revision: 0,
             pull_revision: 0,
             relay_revision: 0,
+            group_revision: 0,
             phone_history: 0,
             pc_history: 0,
         }
@@ -131,6 +133,10 @@ impl<T: Send + 'static> Queue<T> {
         self.relay_revision
     }
 
+    pub(super) fn group_revision(&self) -> u64 {
+        self.group_revision
+    }
+
     pub(super) fn settings_changed(&mut self, change: &SettingsChange) {
         match change {
             SettingsChange::AllHistory(false) => {
@@ -148,9 +154,13 @@ impl<T: Send + 'static> Queue<T> {
             SettingsChange::PullTypes(types) if !types.contains(&SyncKind::Image) => {
                 self.cancel_matching(|op| matches!(op, Operation::Phone(_) | Operation::Relay(_)));
             }
+            // Toggling group sends must not cancel history or grant permission
+            // for an image selection that was copied before the change.
+            SettingsChange::PushImageFiles(_) => {
+                self.group_revision = self.group_revision.wrapping_add(1)
+            }
             SettingsChange::Push(_)
             | SettingsChange::PushTypes(_)
-            | SettingsChange::PushImageFiles(_)
             | SettingsChange::PushMarked(_) => self.cancel(Operation::ReadWindows),
             _ => {}
         }
@@ -609,6 +619,19 @@ mod tests {
             assert!(!queue.current_copy(converted, 11));
             assert!(!queue.pending());
         }
+    }
+
+    #[test]
+    fn group_opt_out_preserves_local_history_work_without_replaying_the_group() {
+        let mut q = Queue::new(WindowWaker::default());
+        let revision = q.group_revision();
+        let history = q.history_revision(Source::Pc);
+        q.push(Operation::ReadWindows, Box::new(|| ()));
+        q.settings_changed(&SettingsChange::PushImageFiles(false));
+        q.settings_changed(&SettingsChange::PushImageFiles(true));
+        assert_ne!(revision, q.group_revision());
+        assert_eq!(history, q.history_revision(Source::Pc));
+        assert!(q.pending());
     }
 
     #[test]

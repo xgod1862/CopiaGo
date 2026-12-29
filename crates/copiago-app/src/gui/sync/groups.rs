@@ -30,7 +30,9 @@ impl Host<'_> {
         observed_at: Instant,
         targets: CopyTargets,
     ) {
-        let push = !targets.keys.is_empty() && self.clipboard_sync.auto_push_images();
+        let push = !targets.keys.is_empty()
+            && self.images.group_revision() == targets.group_revision
+            && self.clipboard_sync.auto_push_images();
         if !push && !record {
             return;
         }
@@ -60,6 +62,7 @@ impl Host<'_> {
                 let push = current
                     && push
                     && host.pause.control.current().accepts(epoch)
+                    && host.images.group_revision() == targets.group_revision
                     && host.clipboard_sync.auto_push_images();
                 let record = record
                     && host.images.history_revision(Source::Pc) == revision
@@ -204,9 +207,6 @@ impl Host<'_> {
                     }
                     Err(error) => Err(error),
                 };
-                if observed_at.is_some() && pull_revision != host.images.pull_revision() {
-                    return;
-                }
                 let mut note = Message::new("");
                 if let (Some(history), Some(at)) = (history, observed_at)
                     && host.images.history_revision(Source::Phone) == revision
@@ -222,7 +222,9 @@ impl Host<'_> {
                         }
                     });
                 }
-                if !current {
+                if !current
+                    || (observed_at.is_some() && pull_revision != host.images.pull_revision())
+                {
                     return;
                 }
                 let start = Instant::now();

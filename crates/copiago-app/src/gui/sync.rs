@@ -319,6 +319,7 @@ pub(super) struct PushTracker {
 /// before the clipboard read or a potentially slow HEIC conversion starts.
 #[derive(Default)]
 struct CopyTargets {
+    group_revision: u64,
     keys: Vec<i64>,
     photos: Vec<(i64, u64)>,
 }
@@ -442,6 +443,7 @@ impl Host<'_> {
         }
         self.images.cancel(Operation::ReadWindows);
         let targets = CopyTargets {
+            group_revision: self.images.group_revision(),
             keys: self.online_keys(),
             photos: self
                 .phones()
@@ -774,6 +776,31 @@ impl Host<'_> {
             return;
         }
         let targets = self.online_keys();
+        let requested = Instant::now();
+        let sequence = self.clipboard.sequence_number();
+        let revision = self
+            .history_page
+            .file_revision(row)
+            .or_else(|| self.history_page.image_revision(row));
+        let image_targets = targets.clone();
+        let send_image = move |host: &mut Host<'_>, clip, _| {
+            if revision.is_none()
+                || host
+                    .history_page
+                    .file_revision(row)
+                    .or_else(|| host.history_page.image_revision(row))
+                    != revision
+            {
+                return;
+            }
+            if superseded(sequence, host.clipboard.sequence_number())
+                || host.clipboard_sync.newer_copy(requested)
+            {
+                host.report_send(message!("已有更新的复制内容，图片未发送"));
+                return;
+            }
+            host.send_history_clip(row, clip, image_targets);
+        };
         let clip = match self.history.get(row.id) {
             Err(err) => {
                 diagnostic::event(format_args!(
@@ -799,11 +826,7 @@ impl Host<'_> {
                         .map_err(|_| message!("文件不可用或无法访问"))?;
                         image_for_phone(bytes)
                     },
-                    move |host, clip, _| {
-                        if host.history_page.entry(row).is_some() {
-                            host.send_history_clip(row, clip, targets);
-                        }
-                    },
+                    send_image,
                 );
                 return;
             }
@@ -812,7 +835,7 @@ impl Host<'_> {
                 self.images.submit(
                     Operation::SendHistory,
                     move || image_for_phone(bytes),
-                    move |host, clip, _| host.send_history_clip(row, clip, targets),
+                    send_image,
                 );
                 return;
             }

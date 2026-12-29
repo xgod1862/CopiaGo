@@ -81,6 +81,12 @@ impl ImageTrace {
         }
     }
 
+    pub(super) fn read_group(&mut self, elapsed: Duration) {
+        self.read(elapsed, None);
+        self.identify();
+        self.format = "image/group";
+    }
+
     pub(super) fn is_image(&self) -> bool {
         self.id != 0
     }

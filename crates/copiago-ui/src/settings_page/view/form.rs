@@ -113,6 +113,11 @@ const FORM: [(&str, &[Row]); 7] = [
                 "",
             ),
             Row::Switch(
+                SettingSwitch::PushImageFiles,
+                "包括多选的图片文件",
+                "开启图片同步后，复制多张本机图片时整组发送",
+            ),
+            Row::Switch(
                 SettingSwitch::PushMarked,
                 "包括密码管理器复制的内容",
                 "这类内容不会记在电脑历史里",

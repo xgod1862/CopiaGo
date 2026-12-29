@@ -574,7 +574,18 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
             let tile = Rect::new(6.0, 6.0, tile_width, tile_height);
             shape(ctx.scene, &content, tile, 8.0, ctx.scene.theme().card_hover)?;
             let holder = group(ctx.scene, &content, tile)?;
-            let caption = format!("{} · {}", ctx.tr("图片"), human_size(entry.size));
+            let members = ctx.page.image_group(id);
+            let caption = if members.len() > 1 {
+                let index = members.partition_point(|other| *other <= id.id);
+                format!(
+                    "{} {index}/{} · {}",
+                    ctx.tr("图片"),
+                    members.len(),
+                    human_size(entry.size)
+                )
+            } else {
+                format!("{} · {}", ctx.tr("图片"), human_size(entry.size))
+            };
             label(
                 ctx.scene,
                 &content,
@@ -592,7 +603,54 @@ fn bubble(ctx: &Context<'_>, id: HistoryRowId) -> Result<Option<ItemVisual>> {
                 invalid: false,
             });
             item.name = caption;
-            (tile_width + 12.0, tile.bottom() + 24.0)
+            let mut height = tile.bottom() + 24.0;
+            if members.last() == Some(&id.id) && (members.len() > 1 || source == Source::Pc) {
+                use crate::history::ImageGroupAction;
+                let mut left = 10.0;
+                for (show, action, title) in [
+                    (source == Source::Phone, ImageGroupAction::Copy, "复制整组"),
+                    (
+                        source == Source::Pc && members.len() > 1,
+                        ImageGroupAction::Send,
+                        "发送整组",
+                    ),
+                    (
+                        source == Source::Pc,
+                        ImageGroupAction::Originals,
+                        "发送原文件",
+                    ),
+                ] {
+                    if !show {
+                        continue;
+                    }
+                    let caption = ctx.tr(title);
+                    let link = label(
+                        ctx.scene,
+                        &content,
+                        left,
+                        height,
+                        tile_width - left,
+                        &caption,
+                        (Font::Semibold, 12.0),
+                        ctx.scene.theme().accent,
+                    )?;
+                    item.links.push(Link {
+                        underline: underline(
+                            ctx.scene,
+                            &content,
+                            left,
+                            height + 17.0,
+                            link.size.X,
+                        )?,
+                        rect: Rect::new(left - 5.0, height - 3.0, link.size.X + 10.0, 23.0),
+                        target: HistoryTarget::Action(HistoryAction::ImageGroup(id, action)),
+                        label: caption,
+                    });
+                    left += link.size.X + 18.0;
+                }
+                height += 24.0;
+            }
+            (tile_width + 12.0, height)
         }
         Body::File { name, meta } => {
             let width = if source == Source::Pc {

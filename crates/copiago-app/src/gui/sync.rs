@@ -24,6 +24,7 @@ use super::{
 };
 
 mod broadcast;
+mod groups;
 mod saved;
 pub(super) use broadcast::Broadcasts;
 
@@ -322,6 +323,16 @@ fn album_pngs(clip: &Clip) -> Option<AlbumImages> {
         Clip::Image { bytes, uti } if uti == "public.png" => {
             Some([std::sync::Arc::from(bytes.as_slice())].into())
         }
+        Clip::Images(items)
+            if !items.is_empty() && items.iter().all(|item| item.uti == "public.png") =>
+        {
+            Some(
+                items
+                    .iter()
+                    .map(|item| std::sync::Arc::<[u8]>::from(item.bytes.as_slice()))
+                    .collect(),
+            )
+        }
         _ => None,
     }
 }
@@ -329,6 +340,7 @@ fn album_pngs(clip: &Clip) -> Option<AlbumImages> {
 struct PendingPush {
     album: Option<AlbumImages>,
     kind: SyncKind,
+    images: usize,
     row: Option<HistoryRowId>,
     delivery: Option<(FileDelivery, FileWrite)>,
     started: Instant,
@@ -484,6 +496,12 @@ impl Host<'_> {
                 return;
             }
         };
+        if let ClipboardRead::ImageFiles(paths) = read.content {
+            if !read.marked {
+                self.queue_pc_group(paths, record, observed_at, targets);
+            }
+            return;
+        }
         if let copiago_win::clipboard::ClipboardRead::Files(paths) = &read.content {
             if record && !read.marked {
                 self.record_files(paths, now);
@@ -523,6 +541,12 @@ impl Host<'_> {
         }
     }
 
+    /// Only local automatic image copies enter here. Manual history sends
+    /// and copies relayed between iPhones have separate consent and targets.
+    fn broadcast_pc_images(&mut self, clip: Clip, targets: Vec<i64>) {
+        self.broadcast_to_with_album(clip, SyncKind::Image, None, None, targets, true);
+    }
+
     fn broadcast_to(
         &mut self,
         clip: Clip,
@@ -546,7 +570,8 @@ impl Host<'_> {
         let mut album = None;
         let manual = row.map(|row| {
             self.history_page.sending(row);
-            self.broadcasts.begin(row, kind, &targets)
+            self.broadcasts
+                .begin(row, kind, image_count(&clip), &targets)
         });
         crate::clipboard::fan_out(clip, targets, source, |key, copy| {
             let mut online = false;
@@ -588,6 +613,7 @@ impl Host<'_> {
             } => Some((*delivery, write.clone())),
             _ => None,
         };
+        let images = image_count(&clip);
         let manual = row.is_some() || delivery.is_some();
         match self
             .phone
@@ -600,6 +626,7 @@ impl Host<'_> {
                     PendingPush {
                         album: None,
                         kind,
+                        images,
                         row,
                         delivery,
                         started: Instant::now(),
@@ -627,6 +654,12 @@ impl Host<'_> {
                     "event=push_failed id={id} reason={reason} kind={}",
                     kind.as_str()
                 ));
+                if images > 1 && !manual {
+                    self.report_send(match error {
+                        PushQueueError::Full => message!("发送队列已满，请稍后重试"),
+                        PushQueueError::Closed => message!("iPhone 未连接，无法发送"),
+                    });
+                }
                 if row.is_some() || delivery.is_some() {
                     let notice = match error {
                         PushQueueError::Full if delivery.is_some() => {
@@ -677,6 +710,26 @@ impl Host<'_> {
             }
             Ok(Some(StoredClip::PcFiles(paths))) if row.source == Source::Pc => {
                 self.prepare_files(Some(row), paths);
+                return;
+            }
+            Ok(Some(StoredClip::Saved(file))) if row.source == Source::Pc => {
+                self.images.submit(
+                    Operation::SendHistory,
+                    move || {
+                        let pin = file.pin().map_err(|_| message!("文件不可用或无法访问"))?;
+                        let bytes = crate::clipboard::read_local_image(
+                            &pin,
+                            copiago_core::clip::MAX_IMAGE_BATCH_BYTES,
+                        )
+                        .map_err(|_| message!("文件不可用或无法访问"))?;
+                        image_for_phone(bytes)
+                    },
+                    move |host, clip, _| {
+                        if host.history_page.entry(row).is_some() {
+                            host.send_history_clip(row, clip, targets);
+                        }
+                    },
+                );
                 return;
             }
             Ok(Some(StoredClip::Text(text))) => Ok(Clip::Text(text)),
@@ -735,6 +788,7 @@ impl Host<'_> {
         let Some(PendingPush {
             album,
             kind,
+            images,
             row,
             delivery,
             started,
@@ -787,7 +841,7 @@ impl Host<'_> {
                 if row.is_some() {
                     self.recipient_result(id, self.phone.key, None);
                 } else {
-                    let notice = message!("已发送{kind}到 iPhone", kind = kind_name(kind));
+                    let notice = message!("已发送{kind}到 iPhone", kind = push_name(kind, images));
                     self.set_status(notice, StatusTone::Success);
                 }
                 if let Some(images) = album {
@@ -848,7 +902,7 @@ impl Host<'_> {
         self.invalidate_paste();
         self.clear_waiting_offer();
         let sequence = self.clipboard.sequence_number();
-        let image = matches!(clip, Clip::Image { .. });
+        let image = matches!(clip, Clip::Image { .. } | Clip::Images(_));
         let (stale, outgoing) = self.clipboard_sync.plan_phone_copy(
             &clip,
             disconnected,
@@ -886,7 +940,11 @@ impl Host<'_> {
             }
             PhoneClip::Hold(kind) => {
                 let held = self.clipboard_sync.pending().unwrap();
-                if let Clip::Image { bytes, uti } = held
+                if let Clip::Images(items) = held
+                    && self.phone.settings.settings().history
+                {
+                    self.hold_group(items.clone(), observed_at, stale, trace);
+                } else if let Clip::Image { bytes, uti } = held
                     && self.phone.settings.settings().history
                     && bytes.len() <= history::MAX_ITEM_BYTES
                 {
@@ -913,6 +971,10 @@ impl Host<'_> {
                     self.finish_hold(kind, stale, note, trace);
                 }
             }
+            PhoneClip::Write(Clip::Images(items), _) => {
+                let pending = self.images.begin_copy(sequence);
+                self.queue_phone_group(items, pending, Some(observed_at), trace);
+            }
             PhoneClip::Write(clip @ Clip::Image { .. }, _) => {
                 trace.queued();
                 let pending = self.images.begin_copy(sequence);
@@ -934,13 +996,16 @@ impl Host<'_> {
         if targets.is_empty() {
             return;
         }
-        let Clip::Image { bytes, .. } = clip else {
-            return;
-        };
-        let bytes = bytes.clone();
+        let clip = clip.clone();
         self.images.submit(
             Operation::Relay(key),
-            move || image_for_phone(bytes),
+            move || match clip {
+                Clip::Image { bytes, .. } => image_for_phone(bytes),
+                Clip::Images(items) => crate::clipboard::normalized_images(&items)
+                    .map(Clip::Images)
+                    .map_err(groups::group_error),
+                _ => unreachable!(),
+            },
             move |host, result, _| {
                 if !host.clipboard_sync.is_latest(observed_at)
                     || !host.clipboard_sync.may_relay(SyncKind::Image)
@@ -1188,6 +1253,10 @@ impl Host<'_> {
         // take_pending reserves the click time without invalidating a relay
         // of this same image, queued before the manual conversion.
         let pending = self.images.begin_copy(self.clipboard.sequence_number());
+        if let Clip::Images(items) = clip {
+            self.queue_phone_group(items, pending, None, ImageTrace::default());
+            return;
+        }
         if matches!(&clip, Clip::Image { .. }) {
             self.queue_image(clip, pending, ImageTarget::Latest, ImageTrace::default());
             return;
@@ -1401,7 +1470,9 @@ impl Host<'_> {
     fn write_clip(&mut self, clip: &Clip, sequence: u32) -> Result<(), ClipboardError> {
         match clip {
             Clip::Text(text) => self.clipboard.write_text_if_current(text, sequence),
-            Clip::Image { .. } => unreachable!("images are prepared on the image worker"),
+            Clip::Image { .. } | Clip::Images(_) => {
+                unreachable!("images are prepared on the image worker")
+            }
             Clip::File(_) | Clip::OutboundFile { .. } => unreachable!("files use publish_files"),
         }?;
         self.clipboard_sync
@@ -1997,8 +2068,24 @@ fn payload_bytes(clip: &Clip) -> usize {
     match clip {
         Clip::Text(text) => text.len(),
         Clip::Image { bytes, .. } => bytes.len(),
+        Clip::Images(items) => items.iter().map(|item| item.bytes.len()).sum(),
         Clip::File(_) => 0,
         Clip::OutboundFile { bytes, .. } => bytes.len(),
+    }
+}
+
+fn image_count(clip: &Clip) -> usize {
+    match clip {
+        Clip::Images(items) => items.len(),
+        _ => 0,
+    }
+}
+
+fn push_name(kind: SyncKind, images: usize) -> Message {
+    if images > 1 {
+        message!(" {count} 张图片", count = images)
+    } else {
+        kind_name(kind)
     }
 }
 
@@ -2079,6 +2166,9 @@ fn push_error(error: PasteboardError, kind: SyncKind) -> Message {
         PasteboardError::PushBusy => message!("待发送的内容过多，已暂停发送。请稍后再试"),
         PasteboardError::FileCancelled => message!("已取消发送"),
         PasteboardError::FileSuperseded => message!("手机剪贴板已变化，请重新发送"),
+        PasteboardError::ImageGroupUnconfirmed => {
+            message!("无法确认 iPhone 已收到全部图片。请先核对手机剪贴板，再重试或改用「发送文件」")
+        }
         PasteboardError::FileVerificationFailed => {
             message!("无法核对 iPhone 剪贴板里的文件，请重新发送")
         }
@@ -2236,6 +2326,7 @@ fn cancelled_file_does_not_block_another_while_its_fifo_reply_is_pending() {
         1,
         PendingPush {
             album: None,
+            images: 0,
             kind: SyncKind::File,
             row: None,
             delivery: Some((FileDelivery::Zip, write.clone())),
@@ -2246,4 +2337,25 @@ fn cancelled_file_does_not_block_another_while_its_fifo_reply_is_pending() {
     assert!(write.cancel());
     assert!(!pushes.file_pending());
     assert!(pushes.pending.contains_key(&1));
+}
+
+#[test]
+fn photo_saves_preserve_the_whole_normalized_batch_in_order() {
+    use copiago_core::clip::ImageItem;
+    let mut photos = vec![
+        ImageItem {
+            bytes: vec![1],
+            uti: "public.png".into(),
+        },
+        ImageItem {
+            bytes: vec![2],
+            uti: "public.png".into(),
+        },
+    ];
+    let items = album_pngs(&Clip::Images(photos.clone())).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].as_ref(), &[1]);
+    assert_eq!(items[1].as_ref(), &[2]);
+    photos[1].uti = "public.jpeg".into();
+    assert!(album_pngs(&Clip::Images(photos)).is_none());
 }

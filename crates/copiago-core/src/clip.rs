@@ -72,7 +72,28 @@ impl PartialEq for FileWrite {
 }
 impl Eq for FileWrite {}
 
-/// One item ready to sync, or a file advertised by the phone.
+/// One pasteboard item. Multiple encodings of one item never create extra photos.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageItem {
+    pub bytes: Vec<u8>,
+    pub uti: String,
+}
+
+/// A batch must fit in one pasteboard reply and one history source.
+pub const MAX_IMAGES: usize = 50;
+pub const MAX_IMAGE_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reject partial and oversized batches at both wire boundaries.
+pub fn valid_images(images: &[ImageItem]) -> bool {
+    (2..=MAX_IMAGES).contains(&images.len())
+        && images.iter().all(|image| !image.bytes.is_empty())
+        && images
+            .iter()
+            .try_fold(0_usize, |n, image| n.checked_add(image.bytes.len()))
+            .is_some_and(|bytes| bytes <= MAX_IMAGE_BATCH_BYTES)
+}
+
+/// One copy operation ready to sync, or a file advertised by the phone.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Clip {
     Text(String),
@@ -80,6 +101,7 @@ pub enum Clip {
         bytes: Vec<u8>,
         uti: String,
     },
+    Images(Vec<ImageItem>),
     File(FileOffer),
     /// Prepared only after an explicit tray or PC history send.
     OutboundFile {
@@ -129,6 +151,17 @@ impl Clip {
     /// SHA-256 of the payload bytes, matching Python's clipboard fingerprint.
     pub fn fingerprint(&self) -> [u8; 32] {
         let bytes = match self {
+            Self::Images(items) => {
+                // Length-prefix every element so different splits, duplicate
+                // items and order are distinguishable during echo filtering.
+                let mut digest = Sha256::new();
+                digest.update(b"CopiaGo images\0");
+                for item in items {
+                    digest.update((item.bytes.len() as u64).to_le_bytes());
+                    digest.update(&item.bytes);
+                }
+                return digest.finalize().into();
+            }
             Self::Text(text) => text.as_bytes(),
             Self::Image { bytes, .. } | Self::OutboundFile { bytes, .. } => bytes,
             Self::File(offer) => offer.data.as_deref().unwrap_or_default(),
@@ -196,6 +229,40 @@ pub const FILE_TYPES: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn photos(values: &[&[u8]]) -> Vec<ImageItem> {
+        values
+            .iter()
+            .map(|bytes| ImageItem {
+                bytes: bytes.to_vec(),
+                uti: "public.png".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_batch_fingerprint_preserves_order_counts_and_item_boundaries() {
+        let fingerprint = |parts: &[&[u8]]| Clip::Images(photos(parts)).fingerprint();
+        assert_ne!(fingerprint(&[b"a", b"bc"]), fingerprint(&[b"ab", b"c"]));
+        assert_ne!(fingerprint(&[b"a", b"b"]), fingerprint(&[b"b", b"a"]));
+        assert_ne!(fingerprint(&[b"a", b"a"]), fingerprint(&[b"a", b"a", b"a"]));
+        assert_eq!(fingerprint(&[b"x", b"x"]), fingerprint(&[b"x", b"x"]));
+    }
+
+    #[test]
+    fn image_batch_is_whole_or_rejected_at_count_and_total_limits() {
+        assert!(!valid_images(&photos(&[b"a"])));
+        assert!(!valid_images(&photos(&[b"a", b"", b"b"])));
+        for count in [2, 3, 10, MAX_IMAGES, MAX_IMAGES + 1] {
+            let images = vec![photos(&[b"repeat"]).pop().unwrap(); count];
+            assert_eq!(valid_images(&images), count <= MAX_IMAGES);
+        }
+        let mut images = photos(&[b"a", b"b"]);
+        images[0].bytes = vec![0; MAX_IMAGE_BATCH_BYTES - 1];
+        assert!(valid_images(&images));
+        images[1].bytes.push(0);
+        assert!(!valid_images(&images));
+    }
 
     #[test]
     fn queued_file_only_starts_if_not_cancelled() {

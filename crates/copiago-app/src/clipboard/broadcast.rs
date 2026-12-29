@@ -252,3 +252,41 @@ fn multi_device_unhandled_windows_copy_blocks_phone_write_and_relay() {
         matches!(sync.plan_phone_copy(&clip, false, std::time::Instant::now(), true, || 12), (false, Some(ref sent)) if sent == &clip)
     );
 }
+
+#[test]
+fn pc_image_files_respect_explicit_consent_type_and_pause_independently_of_history() {
+    let mut sync = connected();
+    assert!(!sync.auto_push_images());
+    sync.settings.push_image_files = true;
+    assert!(sync.auto_push_images());
+    sync.settings.pc_history = true;
+    sync.settings.push_types = vec![SyncKind::Text];
+    assert!(!sync.auto_push_images());
+    sync.settings.push_types = vec![SyncKind::Image];
+    assert!(sync.auto_push_images());
+    let pause = copiago_device::SyncControl::default();
+    pause.set_paused(true);
+    sync.set_epoch(pause.current(), 22);
+    assert!(!sync.auto_push_images());
+    sync.connected(false);
+    pause.set_paused(false);
+    sync.set_epoch(pause.current(), 23);
+    assert!(!sync.auto_push_images());
+}
+
+#[test]
+fn image_group_fans_out_as_one_item_without_returning_to_the_origin() {
+    let mut targets = phones();
+    let item = copiago_core::clip::ImageItem {
+        bytes: vec![1, 2, 3],
+        uti: "public.png".into(),
+    };
+    let group = Clip::Images(vec![item.clone(), item]);
+    assert_eq!(enqueue(&mut targets, Some(1), group.clone()), vec![0, 2]);
+    assert!(targets[1].rx.is_empty());
+    for index in [0, 2] {
+        assert!(take(&mut targets[index]) == group);
+        assert!(targets[index].rx.is_empty());
+    }
+    assert!(enqueue(&mut targets, Some(1), group).is_empty());
+}

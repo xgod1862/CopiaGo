@@ -1024,6 +1024,7 @@ fn row_of(target: HistoryTarget) -> Option<HistoryRowId> {
         HistoryTarget::Action(
             HistoryAction::OpenFile(FileTarget::History { row: id, .. })
             | HistoryAction::Copy(id)
+            | HistoryAction::ImageGroup(id, _)
             | HistoryAction::Send(id)
             | HistoryAction::Delete(id)
             | HistoryAction::RevealFile(id),

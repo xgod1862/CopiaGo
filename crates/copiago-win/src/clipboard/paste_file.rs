@@ -16,6 +16,7 @@ use super::{OwnedMemory, Result, encode_file_list};
 
 pub(super) struct PasteFile {
     pub(super) path: PathBuf,
+    siblings: Vec<PasteFile>,
     guard: Option<File>,
     _directory: File,
     remove_on_drop: bool,
@@ -30,9 +31,37 @@ impl PasteFile {
     }
 
     fn create(root: &Path, png: &[u8]) -> Result<Self> {
+        Self::create_named(root, png, GUID::new()?.to_u128())
+    }
+
+    pub(super) fn group(images: &[copiago_core::clip::ImageItem]) -> Result<Self> {
+        let root = paste_root()?;
+        // Keep managed_name compatible with stale-file collection. A common
+        // random prefix and ordered suffix preserve order when sorted by name.
+        let base = GUID::new()?.to_u128() & !0xff;
+        let mut first = Self::create_named(&root, &images[0].bytes, base)?;
+        for (i, image) in images.iter().enumerate().skip(1) {
+            first
+                .siblings
+                .push(Self::create_named(&root, &image.bytes, base + i as u128)?);
+        }
+        Ok(first)
+    }
+
+    pub(super) fn paths(&self) -> Vec<PathBuf> {
+        std::iter::once(self.path.clone())
+            .chain(self.siblings.iter().map(|file| file.path.clone()))
+            .collect()
+    }
+
+    pub(super) fn multiple(&self) -> bool {
+        !self.siblings.is_empty()
+    }
+
+    fn create_named(root: &Path, png: &[u8], id: u128) -> Result<Self> {
         let directory = open_directory(root, true)?;
         cleanup_if_unused(root);
-        let path = root.join(format!("CopiaGo-{:032x}.png", GUID::new()?.to_u128()));
+        let path = root.join(format!("CopiaGo-{id:032x}.png"));
         let writer = File::options()
             .write(true)
             .create_new(true)
@@ -40,6 +69,7 @@ impl PasteFile {
             .open(&path)?;
         let mut file = Self {
             path,
+            siblings: Vec::new(),
             guard: Some(writer),
             _directory: directory,
             remove_on_drop: true,
@@ -66,6 +96,9 @@ impl PasteFile {
 
     pub(super) fn defer_cleanup(mut self) {
         self.remove_on_drop = false;
+        for file in &mut self.siblings {
+            file.remove_on_drop = false;
+        }
     }
 }
 

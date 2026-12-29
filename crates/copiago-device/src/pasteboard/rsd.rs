@@ -321,6 +321,21 @@ fn set_request(item: SetItem) -> XPCObject {
     };
     let file_types;
     let (types, data): (&[&str], Dictionary) = match item {
+        SetItem::Images(images, _) => {
+            // A sequence of SETs would overwrite all but the last image.
+            return set_items_request(
+                images
+                    .into_iter()
+                    .map(|bytes| {
+                        let data = Dictionary::from_iter([entry(PNG_UTI, bytes)]);
+                        idevice::xpc!({
+                            "types": vec![PNG_UTI],
+                            "data": XPCObject::Dictionary(data),
+                        })
+                    })
+                    .collect(),
+            );
+        }
         SetItem::Text(text) => (
             &INLINE_TEXT,
             INLINE_TEXT
@@ -445,6 +460,27 @@ mod tests {
     }
 
     #[test]
+    fn one_set_contains_every_image_in_order() {
+        let images = vec![vec![3], vec![2], vec![3]];
+        let wire = set_request(SetItem::Images(images.clone(), [0; 32]))
+            .encode()
+            .unwrap();
+        let decoded = XPCObject::decode(&wire).unwrap();
+        let request = decoded.as_dictionary().unwrap();
+        assert_eq!(request["command"].as_string(), Some("SET"));
+        let items = request["items"].as_array().unwrap();
+        assert_eq!(items.len(), images.len());
+        for (item, expected) in items.iter().zip(images) {
+            let data = item.as_dictionary().unwrap()["data"]
+                .as_dictionary()
+                .unwrap();
+            assert_eq!(data.len(), 1);
+            let value = &data[PNG_UTI].as_dictionary().unwrap()["data"];
+            assert!(matches!(value,XPCObject::Data(bytes) if *bytes == expected));
+        }
+    }
+
+    #[test]
     fn set_serializes_ordered_text_representations_and_png_bytes() {
         let png = push_png();
         for (item, types, expected) in [
@@ -513,6 +549,17 @@ mod tests {
 
         let mut state = PasteboardState::default();
         let mut check = Ok(());
+        // Synthetic duplicates exercise item multiplicity separately from the
+        // numbered real-photo and target-app checks in the Windows checklist.
+        let duplicate_group = |count| {
+            Clip::Images(vec![
+                copiago_core::clip::ImageItem {
+                    bytes: push_png(),
+                    uti: PNG_UTI.to_owned(),
+                };
+                count
+            ])
+        };
         for (kind, clip) in [
             ("text", Clip::Text(PUSH_TEXT.to_owned())),
             (
@@ -522,6 +569,9 @@ mod tests {
                     uti: PNG_UTI.to_owned(),
                 },
             ),
+            ("png_2", duplicate_group(2)),
+            ("png_3", duplicate_group(3)),
+            ("png_10", duplicate_group(10)),
         ] {
             let started = Instant::now();
             if state.push(&mut backend, clip.clone()).await.is_err() {

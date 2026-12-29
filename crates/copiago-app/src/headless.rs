@@ -268,7 +268,8 @@ impl Host<'_> {
         {
             return;
         }
-        let read = match self.clipboard.read() {
+        let reading = self.sync.begin_windows_read();
+        let read = match self.clipboard.read_if_current(&reading) {
             Ok(read) => read,
             Err(error) => {
                 self.log
@@ -276,6 +277,25 @@ impl Host<'_> {
                 return;
             }
         };
+        if let copiago_win::clipboard::ClipboardRead::ImageFiles(paths) = &read.content {
+            if self.sync.auto_push_images() && !read.marked {
+                let images = crate::clipboard::local_images(paths)
+                    .and_then(|(items, _)| crate::clipboard::normalized_images(&items));
+                match images {
+                    Ok(items) if reading.matches(self.clipboard.sequence_number()) => {
+                        self.broadcast(
+                            Clip::Images(items),
+                            copiago_core::settings::SyncKind::Image,
+                        );
+                    }
+                    Err(error) => self
+                        .log
+                        .event("clipboard_read_failed", format_args!("{error}")),
+                    _ => {}
+                }
+            }
+            return;
+        }
         let Some((clip, kind, _)) = self.sync.read_windows(read) else {
             return;
         };
@@ -621,6 +641,9 @@ impl Host<'_> {
                             result
                         })
                     }
+                    Clip::Images(items) => crate::clipboard::normalized_images(&items)
+                        .and_then(|pngs| copiago_win::clipboard::PreparedImages::new(&pngs))
+                        .and_then(|group| self.clipboard.publish_images(group, sequence)),
                     Clip::File(_) | Clip::OutboundFile { .. } => {
                         unreachable!("the headless host only writes text and images")
                     }

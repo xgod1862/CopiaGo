@@ -30,6 +30,7 @@ struct Target {
     key: i64,
     epoch: u64,
     mode: Mode,
+    save_photos: bool,
 }
 
 enum Action {
@@ -172,6 +173,7 @@ impl Host<'_> {
                         key: view.key,
                         epoch: phone.sender.target_epoch,
                         mode: Self::delivery_mode(phone),
+                        save_photos: phone.settings.settings().save_photos,
                     },
                 ))
             })
@@ -304,8 +306,23 @@ fn confirm(
     });
     let details = HSTRING::from(names);
     let mut choices = Vec::new();
+    let media = files
+        .paths
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(copiago_device::is_media)
+        })
+        .count();
     for (name, target) in targets {
         let mode = match target.mode {
+            Mode::Unified if target.save_photos && media > 0 => tr!(
+                language,
+                "存入相册 {media} 项 · 存入文件 {docs} 项",
+                media = media,
+                docs = count - media
+            ),
             Mode::Shortcut | Mode::Unified => tr!(language, "通过快捷指令自动保存"),
             Mode::Zip => tr!(language, "在 iPhone 上手动粘贴 ZIP"),
             Mode::Manual if count > 1 => tr!(language, "在 iPhone 上手动粘贴 ZIP"),
@@ -377,6 +394,7 @@ fn closing_the_dialog_never_selects_the_first_phone_or_local_share() {
                     key: 11,
                     epoch: 1,
                     mode: Mode::Manual,
+                    save_photos: false,
                 }),
                 HSTRING::new(),
             ),

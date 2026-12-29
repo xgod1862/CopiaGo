@@ -24,7 +24,7 @@ use windows_sys::Win32::System::DataExchange::{
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::Ole::{
-    CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY,
+    CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -117,6 +117,9 @@ impl From<ImageError> for ClipboardError {
 type Result<T> = std::result::Result<T, ClipboardError>;
 
 pub enum ClipboardRead {
+    /// The whole selection carries an explicit copy effect. Unknown effects,
+    /// cuts and mixed file types stay on the regular file-reference path.
+    ImageFiles(Vec<PathBuf>),
     Files(Vec<PathBuf>),
     Empty,
     /// CopiaGo wrote this itself, usually a copy from the phone. Never send it back.
@@ -146,6 +149,23 @@ pub struct Clipboard {
 /// Registered format numbers only. No HWND or open clipboard crosses threads.
 pub struct ClipboardReader {
     formats: Formats,
+}
+
+/// One CF_HDROP list backed by the entire set of normalized temporary PNGs.
+/// Dropping an incomplete or superseded preparation removes every staged file.
+pub struct PreparedImages(PasteFile);
+
+impl PreparedImages {
+    pub fn new(images: &[copiago_core::clip::ImageItem]) -> Result<Self> {
+        if !copiago_core::clip::valid_images(images)
+            || images.iter().any(|image| {
+                image.uti != "public.png" || !image.bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            })
+        {
+            return Err(ClipboardError::InvalidImage);
+        }
+        Ok(Self(PasteFile::group(images)?))
+    }
 }
 
 /// A completed conversion, ready to transfer to Windows on the owner thread.
@@ -183,6 +203,13 @@ impl PreparedImage {
         image.file = PasteFile::prepare(&mut image.png).ok();
         Ok(image)
     }
+}
+
+/// Explorer may also allow creating a shortcut. Only accept an explicit
+/// COPY with no MOVE bit. An absent or unreadable effect never opts in.
+fn is_copy_effect(bytes: &[u8]) -> bool {
+    bytes.starts_with(&DROPEFFECT_COPY.to_le_bytes())
+        || bytes.starts_with(&(DROPEFFECT_COPY | DROPEFFECT_LINK).to_le_bytes())
 }
 
 fn current_sequence() -> u32 {
@@ -319,9 +346,16 @@ impl ClipboardReader {
                     return if marked {
                         Ok(Some(ReadData::Empty))
                     } else {
-                        clipboard
-                            .file_list()
-                            .map(|paths| Some(ReadData::Files(paths)))
+                        let paths = clipboard.file_list()?;
+                        let images = paths.len() >= 2
+                            && paths.iter().all(|p| PreparedFiles::is_image_path(p))
+                            && clipboard.available(self.formats.drop_effect)
+                            && clipboard
+                                .with_data(self.formats.drop_effect, |bytes| {
+                                    Ok(is_copy_effect(bytes))
+                                })
+                                .unwrap_or(false);
+                        Ok(Some(ReadData::Files(paths, images)))
                     };
                 }
                 self.read_candidate(clipboard, min_tier, &mut candidate_error)
@@ -348,9 +382,13 @@ impl ClipboardReader {
 
             // Decode or encode after closing the clipboard.
             match data {
-                ReadData::Files(paths) => {
+                ReadData::Files(paths, images) => {
                     return Ok(ClipboardCopy {
-                        content: ClipboardRead::Files(paths),
+                        content: if images {
+                            ClipboardRead::ImageFiles(paths)
+                        } else {
+                            ClipboardRead::Files(paths)
+                        },
                         marked,
                     });
                 }
@@ -483,6 +521,13 @@ impl Clipboard {
         )
     }
 
+    /// Publish only the complete file list. Exposing the first DIB here would
+    /// let consumers silently paste a single photo instead of the selection.
+    pub fn publish_images(&self, images: PreparedImages, sequence: u32) -> Result<bool> {
+        let list = OwnedMemory::from_bytes(&encode_file_list(&images.0.paths())?)?;
+        self.write_if_current([], sequence, Some((images.0, list)), None)
+    }
+
     pub fn write_files(&self, paths: &[PathBuf]) -> Result<()> {
         let sequence = self.sequence_number();
         require_published(self.publish_files(PreparedFiles::new(paths.to_vec()), sequence)?)
@@ -530,9 +575,15 @@ impl Clipboard {
                 let _ = clipboard.set(self.formats.png, image.png);
             }
             clipboard.set_required(contents)?;
-            if let Some((file, list)) = file
-                && clipboard.set(CF_HDROP.into(), list).is_ok()
-            {
+            if let Some((file, list)) = file {
+                if let Err(error) = clipboard.set(CF_HDROP.into(), list) {
+                    // Single images still have two required in-memory formats.
+                    return if file.multiple() {
+                        Err(error.into())
+                    } else {
+                        Ok(true)
+                    };
+                }
                 self.paste_file.replace(Some(file));
                 if let Some(effect) = effect {
                     let _ = clipboard.set(self.formats.drop_effect, effect);
@@ -561,8 +612,15 @@ impl Clipboard {
                 != self.owner
                 || !clipboard.available(self.formats.owner)
                 || !clipboard.available(CF_HDROP.into())
-                || clipboard.file_list()? != std::slice::from_ref(&file.path)
+                || clipboard.file_list()? != file.paths()
             {
+                detached = true;
+                return Ok(());
+            }
+            if file.multiple() {
+                // No single bitmap can stand for this group. Close just this
+                // paste before unlinking the currently advertised PNGs.
+                clipboard.empty()?;
                 detached = true;
                 return Ok(());
             }
@@ -708,7 +766,7 @@ enum ReadTier {
 }
 
 enum ReadData {
-    Files(Vec<PathBuf>),
+    Files(Vec<PathBuf>, bool),
     Empty,
     Own,
     Text(String),

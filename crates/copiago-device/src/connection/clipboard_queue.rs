@@ -130,6 +130,13 @@ fn charge(clip: &Clip) -> usize {
     // Account for retained allocations. A minimum charge also limits queue
     // metadata growth when the host submits many tiny copies.
     let payload = match clip {
+        Clip::Images(items) => {
+            items.capacity() * size_of::<copiago_core::clip::ImageItem>()
+                + items
+                    .iter()
+                    .map(|item| item.bytes.capacity() + item.uti.capacity())
+                    .sum::<usize>()
+        }
         Clip::Text(text) => text.capacity(),
         Clip::OutboundFile { bytes, .. } => bytes.capacity(),
         Clip::Image { bytes, uti } => bytes.capacity() + uti.capacity(),

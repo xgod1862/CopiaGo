@@ -156,6 +156,15 @@ impl Snapshot {
         self.items.iter_mut().find_map(|item| item.take_entry(uti))
     }
 
+    /// A mixed or truncated selection cannot confirm a PNG batch.
+    pub(super) fn png_count(&self) -> usize {
+        if self.items.iter().all(|item| item.declares(PNG_UTI)) {
+            self.items.len()
+        } else {
+            0
+        }
+    }
+
     fn declares_image(&self) -> bool {
         self.types()
             .any(|name| IMAGE_FORMATS.iter().any(|(uti, _)| *uti == name))
@@ -174,6 +183,27 @@ impl Snapshot {
 
     fn item_at(&self, index: usize) -> Option<&Item> {
         self.items.iter().find(|item| item.index == index)
+    }
+
+    /// Require one representation per wire item. A partial PromiseSecondary
+    /// reply must be replaced in full, never combined with another snapshot.
+    fn take_images(&mut self, expected: usize) -> Option<Clip> {
+        use copiago_core::clip::{ImageItem, MAX_IMAGES, valid_images};
+        if !(2..=MAX_IMAGES).contains(&expected) || self.items.len() != expected {
+            return None;
+        }
+        let mut images = Vec::with_capacity(expected);
+        for item in &mut self.items {
+            let Clip::Image { bytes, uti } = IMAGE_FORMATS
+                .into_iter()
+                .find_map(|(uti, _)| item.take_image(uti))
+                .or_else(|| archive_image(item.take_inline(WEB_ARCHIVE)?.into_data()?))?
+            else {
+                return None;
+            };
+            images.push(ImageItem { bytes, uti });
+        }
+        valid_images(&images).then_some(Clip::Images(images))
     }
 
     fn take_image(&mut self) -> Option<(usize, Clip)> {
@@ -231,6 +261,7 @@ impl Snapshot {
             event: Some(DeviceEvent::ReadFailed {
                 kind: self.copied_kind(),
                 image: self.declares_image(),
+                image_group: self.items.len() > 1 && self.declares_image(),
                 timed_out,
             }),
             change: self.change,
@@ -496,6 +527,15 @@ pub(super) async fn read_clip(
             trace.read(started.elapsed(), Some(uti));
             *image_trace = trace;
         }
+        Ok(Some(DeviceEvent::Clip {
+            clip: Clip::Images(items),
+            image_trace,
+            ..
+        })) => {
+            trace.read_group(started.elapsed());
+            diagnostic::detail(format_args!("event=image_batch count={}", items.len()));
+            *image_trace = trace;
+        }
         other if trace.is_image() => {
             trace.read(started.elapsed(), None);
             match other {
@@ -550,6 +590,10 @@ async fn read_content(
         return Ok(listing.into_update(None));
     }
 
+    if listing.items.len() > copiago_core::clip::MAX_IMAGES && listing.declares_image() {
+        return Ok(listing.read_failed("image count limit", false));
+    }
+
     if let Some(target) = text::secondary(&listing) {
         return text::read(backend, listing, target).await;
     }
@@ -571,6 +615,41 @@ async fn read_content(
         return Ok(listing.skip());
     }
     trace.observe(&secondary);
+    if (listing.items.len() > 1 || secondary.items.len() > 1)
+        && (listing.declares_image() || secondary.declares_image())
+    {
+        if listing.has_different_change(&secondary) {
+            return Ok(listing.skip());
+        }
+        let expected = listing.items.len();
+        if expected > copiago_core::clip::MAX_IMAGES || expected != secondary.items.len() {
+            return Ok(listing.read_failed("image count mismatch", false));
+        }
+        if let Some(batch) = secondary.take_images(expected) {
+            return Ok(secondary.into_update(Some(batch)));
+        }
+        // Do not retain large primary representations during the bounded retry.
+        for item in &mut secondary.items {
+            item.entries.clear();
+        }
+        return match pull(backend, PullPolicy::AllResolved).await {
+            Ok(PullReply::Snapshot(resolved)) if resolved.remote => Ok(remote_update()),
+            Ok(PullReply::Snapshot(resolved))
+                if secondary.has_different_change(&resolved)
+                    || listing.has_different_change(&resolved)
+                    || file_offer::content_type(&resolved).is_some() =>
+            {
+                Ok(secondary.skip())
+            }
+            Ok(PullReply::Snapshot(mut resolved)) => match resolved.take_images(expected) {
+                Some(batch) => Ok(resolved.into_update(Some(batch))),
+                None => Ok(listing.read_failed("image batch incomplete", false)),
+            },
+            Ok(PullReply::TooLarge) => Ok(listing.read_failed("image batch too large", false)),
+            Err(PasteboardError::RequestTimeout) => Ok(listing.timed_out()),
+            Err(error) => Err(error),
+        };
+    }
     if let Some((index, mut image)) = secondary.take_image() {
         if matches!(&image, Clip::Image { uti, .. } if uti == HEIC_UTI)
             && let Some(change) = secondary.change.as_ref()

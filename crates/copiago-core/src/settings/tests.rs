@@ -74,3 +74,15 @@ fn theme_defaults_to_system_and_round_trips_without_changing_legacy_data() {
         assert_eq!(read_document(&path).unwrap()["extra"].get(), "[123]");
     }
 }
+
+#[test]
+fn explorer_group_sync_requires_its_own_opt_in() -> io::Result<()> {
+    let dir = TestDir::new();
+    assert!(!Settings::default().push_image_files);
+    assert!(!Settings::update(dir.path(), SettingsChange::Push(true))?.push_image_files);
+    Settings::update(dir.path(), SettingsChange::PushImageFiles(true))?;
+    let saved = Settings::read(dir.path())?;
+    assert!(saved.push_image_files && saved.push && !saved.pc_history);
+    assert!(!Settings::update(dir.path(), SettingsChange::PushImageFiles(false))?.push_image_files);
+    Ok(())
+}

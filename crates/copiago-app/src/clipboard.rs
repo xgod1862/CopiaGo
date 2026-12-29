@@ -11,6 +11,9 @@ use copiago_win::clipboard::{
 };
 use tokio::sync::mpsc;
 
+mod image_group;
+pub(super) use image_group::{local_images, normalized_images, read_local_image};
+
 /// A phone copy that goes to both Windows and other phones needs only one
 /// decode and one PNG encode. The unlocked PNG stays owned by the Windows
 /// publication, so make the relay copy before handing it to the UI thread.
@@ -122,6 +125,12 @@ impl ClipboardSync {
         }
     }
 
+    pub(super) fn auto_push_images(&self) -> bool {
+        self.auto_push()
+            && self.settings.push_image_files
+            && self.settings.push_types.contains(&SyncKind::Image)
+    }
+
     pub(super) fn auto_push(&self) -> bool {
         !self.epoch.paused() && self.settings.push && self.connected
     }
@@ -161,8 +170,12 @@ impl ClipboardSync {
         record || self.auto_push()
     }
 
+    pub(super) fn newer_copy(&self, at: std::time::Instant) -> bool {
+        self.latest.max(self.taken_at).is_some_and(|last| last > at)
+    }
+
     pub(super) fn admit_copy(&mut self, at: std::time::Instant) -> bool {
-        if self.latest.max(self.taken_at).is_some_and(|last| last > at) {
+        if self.newer_copy(at) {
             return false;
         }
         self.taken_at = None;
@@ -220,7 +233,10 @@ impl ClipboardSync {
                 },
                 SyncKind::Image,
             ),
-            ClipboardRead::Files(_) | ClipboardRead::Empty | ClipboardRead::Own => return None,
+            ClipboardRead::ImageFiles(_)
+            | ClipboardRead::Files(_)
+            | ClipboardRead::Empty
+            | ClipboardRead::Own => return None,
         };
         let record = record_history && !copy.marked;
         let push = self.auto_push()
@@ -249,7 +265,10 @@ impl ClipboardSync {
                 },
                 SyncKind::Image,
             ),
-            ClipboardRead::Files(_) | ClipboardRead::Empty | ClipboardRead::Own => return None,
+            ClipboardRead::ImageFiles(_)
+            | ClipboardRead::Files(_)
+            | ClipboardRead::Empty
+            | ClipboardRead::Own => return None,
         };
         self.settings
             .push_types
@@ -266,7 +285,10 @@ impl ClipboardSync {
         let kind = match copy.content {
             ClipboardRead::Text(_) => SyncKind::Text,
             ClipboardRead::Png(_) => SyncKind::Image,
-            ClipboardRead::Files(_) | ClipboardRead::Empty | ClipboardRead::Own => return None,
+            ClipboardRead::ImageFiles(_)
+            | ClipboardRead::Files(_)
+            | ClipboardRead::Empty
+            | ClipboardRead::Own => return None,
         };
         (self.auto_push() && !self.settings.push_types.contains(&kind)).then_some(kind)
     }
@@ -320,6 +342,7 @@ impl ClipboardSync {
         }
         match clip {
             Clip::Text(_) => Some(clip.clone()),
+            Clip::Images(items) => normalized_images(items).ok().map(Clip::Images),
             Clip::Image { bytes, .. } => copiago_win::image::png_for_device(bytes.clone())
                 .ok()
                 .map(|bytes| Clip::Image {
@@ -418,7 +441,7 @@ pub(super) fn fan_out<K: Copy + Eq>(
     origin: Option<K>,
     mut send: impl FnMut(K, Clip),
 ) {
-    if !matches!(clip, Clip::Text(_) | Clip::Image { .. }) {
+    if !matches!(clip, Clip::Text(_) | Clip::Image { .. } | Clip::Images(_)) {
         return;
     }
     let mut keys = keys.into_iter().filter(|k| Some(*k) != origin);
@@ -441,7 +464,7 @@ pub(super) fn superseded(started: u32, now: u32) -> bool {
 pub(super) fn clip_kind(clip: &Clip) -> SyncKind {
     match clip {
         Clip::Text(_) => SyncKind::Text,
-        Clip::Image { .. } => SyncKind::Image,
+        Clip::Image { .. } | Clip::Images(_) => SyncKind::Image,
         Clip::File(_) | Clip::OutboundFile { .. } => SyncKind::File,
     }
 }

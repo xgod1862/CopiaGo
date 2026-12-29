@@ -1007,6 +1007,27 @@ pub(super) fn inspect_selection(request: &Request<HistoryRowId>) -> Result<u64, 
     Ok(total)
 }
 
+/// Resolve an explicitly requested group of originals under the identities
+/// captured by history. Rechecking stamps in the normal send worker protects
+/// the gap between preparation, recipient selection and a later retry.
+pub(super) fn original_images(
+    pins: Vec<copiago_core::files::local::PinnedPath>,
+) -> io::Result<Request<HistoryRowId>> {
+    let mut stamps = Vec::with_capacity(pins.len());
+    let mut paths = Vec::with_capacity(pins.len());
+    for pin in &pins {
+        let (_, stamp) =
+            open_local(pin.path(), u64::MAX, false).map_err(|_| io::ErrorKind::NotFound)?;
+        stamps.push(stamp);
+        paths.push(pin.path().to_owned());
+    }
+    let request = Request::new(None, paths, Mode::Manual);
+    if !request.verify_sources(stamps) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(request)
+}
+
 fn normal_path(path: &Path) -> bool {
     let Some(s) = path.to_str() else { return false };
     let b = s.as_bytes();

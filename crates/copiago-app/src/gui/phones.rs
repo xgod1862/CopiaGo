@@ -20,6 +20,12 @@ pub(super) enum PendingSend {
         paths: Vec<PathBuf>,
         row: Option<HistoryRowId>,
     },
+    Originals {
+        row: HistoryRowId,
+        group: i64,
+        ids: Vec<i64>,
+        request: Request<HistoryRowId>,
+    },
     Received(HistoryRowId),
 }
 
@@ -389,6 +395,24 @@ impl Host<'_> {
                 }
                 for key in recipients {
                     self.with_phone(key, |host| host.send_to_phone(None, paths.clone()));
+                }
+            }
+            PendingSend::Originals {
+                row,
+                group,
+                ids,
+                request,
+            } => {
+                if self
+                    .history_page
+                    .entry(row)
+                    .is_none_or(|entry| entry.image_group != group)
+                    || self.history_page.image_group(row) != ids
+                {
+                    return;
+                }
+                for key in recipients {
+                    self.with_phone(key, |host| host.send_request(request.clone()));
                 }
             }
             PendingSend::Received(row) => {

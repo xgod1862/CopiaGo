@@ -191,12 +191,17 @@ impl Host<'_> {
             DeviceEvent::ReadFailed {
                 kind,
                 image,
+                image_group,
                 timed_out,
             } => {
                 self.invalidate_paste();
                 self.clear_waiting_offer();
                 diagnostic::event(format_args!("event=pull_unreadable timed_out={timed_out}"));
-                let notice = if timed_out && image {
+                let notice = if image_group && !timed_out {
+                    message!(
+                        "未收到完整的图片组，整组未同步。请确认原图已下载，分批复制（每批最多 50 张、合计 64 MB）"
+                    )
+                } else if timed_out && image {
                     // Photos kept in iCloud must download before the phone can hand
                     // them over; a screenshot is always local.
                     message!(

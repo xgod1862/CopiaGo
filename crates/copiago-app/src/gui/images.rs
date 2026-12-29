@@ -138,6 +138,7 @@ impl<T: Send + 'static> Queue<T> {
             }
             SettingsChange::Push(_)
             | SettingsChange::PushTypes(_)
+            | SettingsChange::PushImageFiles(_)
             | SettingsChange::PushMarked(_) => self.cancel(Operation::ReadWindows),
             _ => {}
         }

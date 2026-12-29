@@ -666,3 +666,19 @@ iPhone 暂未连接	iPhone disconnected
 其中 {count} 项已存入相册	{count} saved to Photos
 已存入相册	Saved to Photos
 未发送。存入相册需要 1.2.0 或更新的「CopiaGo传文件」。请添加支持相册的版本，或重新发送并选择全部存入「文件」。	Not sent. Photos requires CopiaGo传文件 1.2.0 or later. Install a compatible version or send again and choose Files for all items.
+复制整组	Copy all
+发送整组	Send all
+发送原文件	Send originals
+包括多选的图片文件	Include multiple image files
+开启图片同步后，复制多张本机图片时整组发送	Sync multiple local photos copied together when image sync is on
+整组图片过大，未同步。请分批复制（最多 50 张，原图和转换后的 PNG 各合计不超过 64 MB），或改用「发送文件」	The entire group was skipped. Copy fewer images (up to 50, with both the originals and converted PNGs totaling up to 64 MB each) or use Send Files.
+部分图片无法读取或转换，整组未同步。请检查原图，或改用「发送文件」	Some images could not be read or converted. The whole group was skipped. Check the originals or use Send Files.
+ · 单张图片超过 32 MB，整组未加入历史	 · An image exceeds 32 MB. The group was left out of history.
+已同步 {count} 张图片 · 可在文件夹中粘贴{note}	Synced {count} images · Paste in a folder{note}
+整组图片未能放入剪贴板。请检查磁盘空间和剪贴板占用后重试	Could not copy the images. Check available disk space and clipboard access, then retry.
+{count} 个原文件	{count} original files
+未收到完整的图片组，整组未同步。请确认原图已下载，分批复制（每批最多 50 张、合计 64 MB）	The image group was incomplete and was skipped. Download the originals and copy smaller groups (up to 50 images or 64 MB in total).
+无法确认 iPhone 已收到全部图片。请先核对手机剪贴板，再重试或改用「发送文件」	Could not confirm the entire group on iPhone. Check the clipboard before retrying or use Send Files.
+ {count} 张图片	{count} images
+已有更新的复制内容，整组图片未发送	A newer copy took priority. The group was not sent.
+存入相册 {media} 项 · 存入文件 {docs} 项	Photos ({media}) · Files ({docs})

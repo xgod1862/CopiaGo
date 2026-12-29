@@ -269,6 +269,7 @@ fn writes_each_json_setting_using_the_python_schema() {
             pull_types: vec![SyncKind::Text, SyncKind::Image],
             push_types: vec![SyncKind::Text],
             push_marked: false,
+            push_image_files: false,
             file_ask_mb: 0,
             receive_folder: None,
             notifications: false,

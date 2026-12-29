@@ -65,7 +65,15 @@ pub enum FileTarget {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageGroupAction {
+    Copy,
+    Send,
+    Originals,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryAction {
+    ImageGroup(HistoryRowId, ImageGroupAction),
     ConfirmRecipients,
     OpenFile(FileTarget),
     LoadText(HistoryRowId),
@@ -1072,6 +1080,12 @@ impl HistoryPage {
             .count();
         hash ^= (links as u64) << 20;
         hash ^= self.names_revision.rotate_left(37);
+        if record.entry.image_group != 0 {
+            // Re-layout counts, ordinals and the footer after removing a sibling.
+            let members = self.image_group(id);
+            let position = members.partition_point(|other| *other < id.id);
+            hash ^= (position as u64) << 48 | (members.len() as u64) << 56;
+        }
         if let Some(text) = &record.expanded {
             hash ^= 1 | (text.offset() as u64) << 32;
         }
@@ -1092,6 +1106,25 @@ impl HistoryPage {
 
     pub fn entry(&self, id: HistoryRowId) -> Option<&Entry> {
         self.record(id).map(|record| &record.entry)
+    }
+
+    /// Rebuild from live rows, never from a cached original list. Repeated
+    /// images retain distinct row IDs and an independently deleted row stays gone.
+    pub fn image_group(&self, id: HistoryRowId) -> Vec<i64> {
+        let Some(entry) = self.entry(id).filter(|e| e.image_group != 0) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<_> = self
+            .list(id.source)
+            .records
+            .iter()
+            .filter(|r| {
+                r.entry.image_group == entry.image_group && r.entry.device_key == entry.device_key
+            })
+            .map(|r| r.entry.id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub(crate) fn can_send(&self, id: HistoryRowId) -> bool {
@@ -1236,6 +1269,7 @@ impl HistoryPage {
                 | HistoryTarget::Action(
                     HistoryAction::OpenFile(FileTarget::History { row: id, .. })
                     | HistoryAction::Copy(id)
+                    | HistoryAction::ImageGroup(id, _)
                     | HistoryAction::Send(id)
                     | HistoryAction::Delete(id)
                     | HistoryAction::RevealFile(id),
@@ -1500,6 +1534,20 @@ impl HistoryPage {
             HistoryAction::LoadText(id) | HistoryAction::CopySelection { row: id, .. } => {
                 self.visible(id) && self.entry(id).is_some_and(|e| e.kind == "text")
             }
+            HistoryAction::ImageGroup(id, action) => {
+                let group = self.image_group(id);
+                self.visible(id)
+                    && group.last() == Some(&id.id)
+                    && match action {
+                        ImageGroupAction::Copy => id.source == Source::Phone && group.len() > 1,
+                        ImageGroupAction::Send => {
+                            id.source == Source::Pc
+                                && group.len() > 1
+                                && self.send_mark_for(id) != Some(SendMark::Sending)
+                        }
+                        ImageGroupAction::Originals => id.source == Source::Pc,
+                    }
+            }
             HistoryAction::Copy(id) | HistoryAction::Delete(id) => self.visible(id),
             HistoryAction::RevealFile(id) => self.visible(id) && self.can_reveal_file(id),
             // A second click while the phone has not answered would queue a duplicate.
@@ -1622,6 +1670,7 @@ fn replace(list: &mut List, snapshot: HistoryList, revision: &mut u64) {
                     old.entry.id == entry.id
                         && old.entry.created == entry.created
                         && old.entry.observed_ns == entry.observed_ns
+                        && old.entry.image_group == entry.image_group
                         && old.entry.kind == entry.kind
                         && old.entry.chars == entry.chars
                         && old.entry.size == entry.size

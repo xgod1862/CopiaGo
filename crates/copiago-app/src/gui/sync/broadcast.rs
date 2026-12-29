@@ -8,6 +8,7 @@ pub(in crate::gui) struct Broadcasts(HashMap<u64, Broadcast>);
 struct Broadcast {
     row: HistoryRowId,
     kind: SyncKind,
+    images: usize,
     waiting: Vec<i64>,
     sent: usize,
     failed: usize,
@@ -19,13 +20,20 @@ impl Broadcasts {
         self.0.values().any(|send| send.row == row)
     }
 
-    pub(super) fn begin(&mut self, row: HistoryRowId, kind: SyncKind, targets: &[i64]) -> u64 {
+    pub(super) fn begin(
+        &mut self,
+        row: HistoryRowId,
+        kind: SyncKind,
+        images: usize,
+        targets: &[i64],
+    ) -> u64 {
         let id = crate::gui::phones::next_task();
         self.0.insert(
             id,
             Broadcast {
                 row,
                 kind,
+                images,
                 waiting: targets.to_vec(),
                 sent: 0,
                 failed: 0,
@@ -68,10 +76,13 @@ impl Host<'_> {
             ),
             (sent, None) if sent > 1 => message!(
                 "已发送{kind}到 {sent} 台 iPhone",
-                kind = kind_name(send.kind),
+                kind = push_name(send.kind, send.images),
                 sent = sent
             ),
-            _ => message!("已发送{kind}到 iPhone", kind = kind_name(send.kind)),
+            _ => message!(
+                "已发送{kind}到 iPhone",
+                kind = push_name(send.kind, send.images)
+            ),
         };
         // A cleared row ID may already refer to a different revision.
         if self.history_page.send_mark_for(row) == Some(SendMark::Sending) {
@@ -129,7 +140,7 @@ mod tests {
             id: 5,
         };
         for (a, b) in [(false, true), (true, false), (true, true), (false, false)] {
-            let id = sends.begin(row, SyncKind::Image, &[1, 2]);
+            let id = sends.begin(row, SyncKind::Image, 3, &[1, 2]);
             let err = |ok: bool| (!ok).then(|| message!("iPhone 未连接，无法发送"));
             assert!(sends.complete(id, 1, err(a)).is_none());
             assert!(sends.complete(id, 1, None).is_none());

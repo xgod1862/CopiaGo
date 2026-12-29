@@ -58,6 +58,7 @@ pub enum PasteboardError {
     FileCancelled,
     FileSuperseded,
     FileVerificationFailed,
+    ImageGroupUnconfirmed,
     ShortcutUnavailable,
     ShortcutRejected,
     ShortcutUnconfirmed,
@@ -78,6 +79,7 @@ impl fmt::Display for PasteboardError {
             Self::FileCancelled => "file_cancelled",
             Self::FileSuperseded => "file_superseded",
             Self::FileVerificationFailed => "file_verification_failed",
+            Self::ImageGroupUnconfirmed => "image_group_unconfirmed",
             Self::ShortcutUnavailable => "shortcut_unavailable",
             Self::ShortcutRejected => "shortcut_rejected",
             Self::ShortcutUnconfirmed => "shortcut_unconfirmed",
@@ -147,6 +149,7 @@ enum SetItem {
     },
     Text(String),
     Png(Vec<u8>),
+    Images(Vec<Vec<u8>>, [u8; 32]),
 }
 
 /// State owned by the worker for one paired phone. Drop it when switching phones.
@@ -226,6 +229,15 @@ impl PasteboardState {
                     digest: fingerprint,
                     id: id.unwrap_or_default(),
                 });
+            }
+            Clip::Images(items)
+                if copiago_core::clip::valid_images(&items)
+                    && items.iter().all(|item| item.uti == PNG_UTI) =>
+            {
+                SetItem::Images(
+                    items.into_iter().map(|item| item.bytes).collect(),
+                    fingerprint,
+                )
             }
             Clip::Text(text) => SetItem::Text(text),
             Clip::Image { bytes, uti } if uti == PNG_UTI && !bytes.is_empty() => {
@@ -823,14 +835,66 @@ async fn read_lane<B: PasteboardBackend>(
     (lane, outcome)
 }
 
+/// Check the number of actual PNG items independently of SET acceptance.
+/// An unconfirmed result is never retried over a possibly newer phone copy.
+async fn verify_images(
+    backend: &mut impl PasteboardBackend,
+    change: &mut Option<PasteboardChange>,
+    expected: usize,
+    digest: [u8; 32],
+) -> Result<(), PasteboardError> {
+    let unconfirmed = PasteboardError::ImageGroupUnconfirmed;
+    let listing = pull_snapshot(backend, PullPolicy::AllPromised)
+        .await
+        .map_err(|_| unconfirmed)?;
+    let count = listing.png_count();
+    copiago_core::diagnostic::event(format_args!(
+        "event=image_batch_check expected={expected} actual={count}"
+    ));
+    if count != expected {
+        return Err(unconfirmed);
+    }
+    if let (Some(accepted), Some(current)) = (&*change, &listing.change) {
+        return if accepted == current {
+            Ok(())
+        } else {
+            Err(unconfirmed)
+        };
+    }
+    // A different group could have the same length. Only a byte-for-byte
+    // ordered readback can substitute for matching change identifiers.
+    let update = read_clip(backend, listing, || Language::ZhCn)
+        .await
+        .map_err(|_| unconfirmed)?;
+    if !matches!(update.event, Some(DeviceEvent::Clip {clip: clip @ Clip::Images(_), ..})
+        if clip.fingerprint() == digest)
+    {
+        return Err(unconfirmed);
+    }
+    if change.is_none() {
+        *change = update.change;
+    }
+    Ok(())
+}
+
 async fn set_with_timeout(
     backend: &mut impl PasteboardBackend,
     item: SetItem,
 ) -> (Option<PasteboardChange>, Result<(), PasteboardError>) {
     let mut change = None;
-    let result = timeout(SET_TIMEOUT, backend.set(item, &mut change))
-        .await
-        .unwrap_or(Err(PasteboardError::RequestTimeout));
+    let group = match &item {
+        SetItem::Images(items, digest) => Some((items.len(), *digest)),
+        _ => None,
+    };
+    let result = timeout(SET_TIMEOUT, async {
+        backend.set(item, &mut change).await?;
+        if let Some((expected, digest)) = group {
+            verify_images(backend, &mut change, expected, digest).await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err(PasteboardError::RequestTimeout));
     (change, result)
 }
 

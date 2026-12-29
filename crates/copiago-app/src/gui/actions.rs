@@ -146,6 +146,7 @@ impl Host<'_> {
                 };
                 self.finish_history_copy(id, copied, hide, now);
             }
+            HistoryAction::ImageGroup(id, action) => self.use_image_group(id, action),
             HistoryAction::Send(id) => self.send_from_history(id),
             HistoryAction::RevealFile(id) => self.reveal_file(id),
             HistoryAction::Delete(id) => {

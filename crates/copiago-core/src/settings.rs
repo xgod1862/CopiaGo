@@ -81,6 +81,8 @@ pub struct Settings {
     pub push: bool,
     pub pull_types: Vec<SyncKind>,
     pub push_types: Vec<SyncKind>,
+    /// Separate consent to read and sync an Explorer selection as images.
+    pub push_image_files: bool,
     /// Also send copies another app marked as private, such as passwords copied from a
     /// password manager. They are never kept in PC history.
     pub push_marked: bool,
@@ -117,6 +119,7 @@ pub enum SettingsChange {
     Push(bool),
     PullTypes(Vec<SyncKind>),
     PushTypes(Vec<SyncKind>),
+    PushImageFiles(bool),
     PushMarked(bool),
     FileAskMb(u8),
     ReceiveFolder(Option<PathBuf>),
@@ -215,6 +218,7 @@ impl Settings {
             push: read_bool(document, "push", false),
             pull_types: read_types(raw_setting(document, "pull_types"), &PULL_TYPES),
             push_types: read_types(raw_setting(document, "push_types"), &PUSH_TYPES),
+            push_image_files: read_bool(document, "push_image_files", false),
             push_marked: read_bool(document, "push_marked", true),
             file_ask_mb: read_file_ask_mb(raw_setting(document, "file_ask_mb")),
             receive_folder: serde_json::from_str::<PathBuf>(raw_setting(
@@ -253,6 +257,7 @@ impl SettingsChange {
                 "push_types",
                 to_raw_value(&stored_types(&PUSH_TYPES, &kinds)),
             ),
+            Self::PushImageFiles(value) => ("push_image_files", to_raw_value(&value)),
             Self::PushMarked(value) => ("push_marked", to_raw_value(&value)),
             Self::FileAskMb(value) if FILE_ASK_MB_CHOICES.contains(&value) => {
                 ("file_ask_mb", to_raw_value(&value))

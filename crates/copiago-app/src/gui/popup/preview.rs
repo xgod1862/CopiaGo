@@ -56,8 +56,7 @@ impl Host<'_> {
             self.images.submit(
                 Operation::Preview,
                 move || {
-                    let StoredClip::Image(bytes) = History::new(&data_dir).get(row.id).ok()??
-                    else {
+                    let StoredClip::Image(bytes) = preview_image(&data_dir, row)? else {
                         return None;
                     };
                     preview_region(&bytes, rect, limit).ok()
@@ -95,12 +94,7 @@ impl Host<'_> {
         let data_dir = self.data_dir.clone();
         self.images.submit(
             Operation::Preview,
-            move || {
-                original(
-                    History::new(&data_dir).get(request.row.id).ok().flatten(),
-                    request.limit,
-                )
-            },
+            move || original(preview_image(&data_dir, request.row), request.limit),
             move |host, picture, now| {
                 if let Err(error) = host.popup.finish_preview(&host.history_page, picture, now) {
                     host.render_failed(error);
@@ -206,6 +200,19 @@ fn click(
         _ => {}
     }
     None
+}
+
+fn preview_image(root: &std::path::Path, row: HistoryRowId) -> Option<StoredClip> {
+    match History::new(root).get(row.id).ok()?? {
+        StoredClip::Saved(file) => {
+            let pin = file.pin().ok()?;
+            let bytes =
+                crate::clipboard::read_local_image(&pin, copiago_core::clip::MAX_IMAGE_BATCH_BYTES)
+                    .ok()?;
+            Some(StoredClip::Image(bytes))
+        }
+        clip => Some(clip),
+    }
 }
 
 fn original(clip: Option<StoredClip>, limit: (u32, u32)) -> Option<(BgraImage, [u32; 2])> {

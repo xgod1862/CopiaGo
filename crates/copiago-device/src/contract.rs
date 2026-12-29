@@ -59,6 +59,8 @@ pub enum DeviceEvent {
         kind: Message,
         /// The copy declared an image type, so photo-specific advice applies.
         image: bool,
+        /// A selection could not be read in full. Never imply that one image was synced.
+        image_group: bool,
         timed_out: bool,
     },
     /// The phone's pasteboard holds content handed off from a Mac or another Apple

@@ -338,6 +338,76 @@ fn native_clipboard_round_trip() {
         matches!(clipboard.read().map(|copy| copy.content), Ok(ClipboardRead::Png(png)) if png == PNG)
     );
 
+    // Real CF_HDROP with the Shell's Preferred DropEffect. Only a pure
+    // image COPY can enter the explicit image-sync path.
+    for (second, effect, expected) in [
+        ("two.JPG", 1u32, true),
+        ("two.jpg", 5, true),
+        ("two.jpg", 2, false),
+        ("note.pdf", 1, false),
+    ] {
+        let paths = [
+            PathBuf::from(r"C:\one.png"),
+            PathBuf::from(format!(r"C:\{second}")),
+        ];
+        replace(
+            external.0,
+            [
+                (
+                    CF_HDROP.into(),
+                    OwnedMemory::from_bytes(&encode_file_list(&paths).unwrap()).unwrap(),
+                ),
+                (
+                    clipboard.formats.drop_effect,
+                    OwnedMemory::from_bytes(&effect.to_le_bytes()).unwrap(),
+                ),
+            ],
+        );
+        match clipboard.read().unwrap().content {
+            ClipboardRead::ImageFiles(found) if expected => assert_eq!(found, paths),
+            ClipboardRead::Files(found) if !expected => assert_eq!(found, paths),
+            _ => panic!("wrong Shell selection classification"),
+        }
+    }
+    let image = copiago_core::clip::ImageItem {
+        bytes: PNG.to_vec(),
+        uti: "public.png".into(),
+    };
+    let images = vec![image; 3];
+    let group = PreparedImages::new(&images).unwrap();
+    let group_paths = group.0.paths();
+    assert_eq!(group_paths.len(), 3);
+    assert!(group_paths.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        clipboard
+            .publish_images(group, clipboard.sequence_number())
+            .unwrap()
+    );
+    assert!(matches!(
+        clipboard.read().unwrap().content,
+        ClipboardRead::Own
+    ));
+    OpenClipboardGuard::run(external.0, |open| {
+        assert_eq!(open.file_list()?, group_paths);
+        assert!(!open.available(CF_DIBV5.into()));
+        for path in &group_paths {
+            assert_eq!(std::fs::read(path)?, PNG);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let stale = clipboard.sequence_number();
+    let pending = PreparedImages::new(&images).unwrap();
+    let pending_paths = pending.0.paths();
+    clipboard.write_text(TEXT).unwrap();
+    assert!(!clipboard.publish_images(pending, stale).unwrap());
+    assert!(
+        group_paths
+            .iter()
+            .chain(&pending_paths)
+            .all(|path| !path.exists())
+    );
+
     let paths = test_paths();
     replace(
         external.0,
@@ -717,4 +787,15 @@ fn shell_drop_names_and_count_limit_without_touching_the_clipboard() {
     // SAFETY: The local owner retains the shell allocation for the call.
     let result = unsafe { OpenClipboardGuard::read_hdrop(encoded.handle()) };
     assert!(matches!(result, Err(ClipboardError::InvalidFileList)));
+}
+
+#[test]
+fn shell_cut_unknown_or_ambiguous_effects_never_authorize_picture_sync() {
+    for effect in [0u32, 2, 3, 4, 6, 7, u32::MAX] {
+        assert!(!is_copy_effect(&effect.to_le_bytes()));
+    }
+    for effect in [1u32, 5] {
+        assert!(is_copy_effect(&effect.to_le_bytes()));
+    }
+    assert!(!is_copy_effect(&[1]));
 }

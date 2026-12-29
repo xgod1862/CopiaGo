@@ -18,7 +18,9 @@ use crate::win32::parent_dir;
 
 use self::sqlite::{Connection, Param};
 
+mod image_group;
 mod local_files;
+pub use image_group::ImageGroup;
 mod sqlite;
 pub use local_files::FileItem;
 #[cfg(test)]
@@ -56,6 +58,8 @@ impl Source {
 pub struct Entry {
     /// Local pairing key. Zero denotes the PC or unattributed legacy rows.
     pub device_key: i64,
+    /// Nonzero only for members of one explicit image selection.
+    pub image_group: i64,
     /// In original selection order, including unavailable siblings.
     pub files: Vec<FileItem>,
     pub id: i64,
@@ -142,7 +146,7 @@ impl History {
         thumbnail: impl FnOnce(&[u8], u32, u32) -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
         let (kind, raw) = match clip {
-            Clip::OutboundFile { .. } => return Ok(false),
+            Clip::OutboundFile { .. } | Clip::Images(_) => return Ok(false),
             Clip::Text(text) => (SyncKind::Text, text.as_bytes()),
             Clip::Image { bytes, .. } => (SyncKind::Image, bytes.as_slice()),
             Clip::File(offer) => match offer.data.as_deref() {
@@ -155,7 +159,7 @@ impl History {
         }
 
         let preview = Zeroizing::new(match clip {
-            Clip::OutboundFile { .. } => unreachable!(),
+            Clip::OutboundFile { .. } | Clip::Images(_) => unreachable!(),
             Clip::Text(text) => text_preview(text),
             Clip::Image { .. } => thumbnail(raw, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)?,
             Clip::File(offer) => format!("{}\n{}", offer.name, raw.len()).into_bytes(),
@@ -292,7 +296,8 @@ impl History {
         let mut statement = db.prepare(
             c"SELECT id, created, kind, preview, length(payload),
                      CASE WHEN kind = 'text' AND length(payload) <= ? THEN payload END,
-                     location, origins, CASE WHEN kind = 'pc_files' THEN payload END, device_key, observed_ns
+                     location, origins, CASE WHEN kind = 'pc_files' THEN payload END, device_key, observed_ns,
+                     image_group, image_thumb
               FROM items WHERE source = ? ORDER BY observed_ns DESC, id DESC",
             &[
                 Param::Integer(COUNT_TEXT_BYTES),
@@ -345,7 +350,21 @@ impl History {
                 }
                 _ => Vec::new(),
             };
+            let group = row.integer(11)?;
+            let (kind, preview, size) = if group != 0 && kind == "pc_files" {
+                // The payload is still an encrypted reference. Only the small
+                // thumbnail is retained, and older builds see a normal file.
+                let thumb = Zeroizing::new(unprotect_history(row.blob(12)?).unwrap_or_default());
+                let (size, thumbnail) = thumb
+                    .split_first_chunk::<8>()
+                    .map(|(len, data)| (u64::from_le_bytes(*len), data.to_vec()))
+                    .unwrap_or_default();
+                ("image".to_owned(), thumbnail, size)
+            } else {
+                (kind, preview, stored.saturating_sub(overhead))
+            };
             entries.push(Entry {
+                image_group: group,
                 device_key: row.integer(9)?,
                 observed_ns: row.integer(10)?,
                 files,
@@ -353,7 +372,7 @@ impl History {
                 created: row.text(1)?.to_owned(),
                 kind,
                 preview,
-                size: stored.saturating_sub(overhead),
+                size,
                 chars,
             });
         }
@@ -371,7 +390,7 @@ impl History {
             return Ok(None);
         };
         let mut statement = db.prepare(
-            c"SELECT kind, payload, preview, location, origins FROM items WHERE id = ?",
+            c"SELECT kind, payload, preview, location, origins, image_group FROM items WHERE id = ?",
             &[Param::Integer(item_id)],
         )?;
         let Some(mut row) = statement.next()? else {
@@ -388,6 +407,15 @@ impl History {
                 return Ok(Some(StoredClip::Saved(file)));
             }
             return Ok(Some(StoredClip::Received { location }));
+        }
+        if row.integer(5)? != 0 && row.text(0)? == "pc_files" {
+            let origins = row.blob(4)?.to_vec();
+            let file = local_files::pc(row.blob(1)?, &origins)
+                .into_iter()
+                .next()
+                .and_then(|item| item.local)
+                .ok_or(ErrorKind::NotFound)?;
+            return Ok(Some(StoredClip::Saved(file)));
         }
         let raw = unprotect_history(row.blob(1)?)?;
         let clip = match row.text(0)? {
@@ -460,6 +488,14 @@ impl History {
             (
                 "source",
                 c"ALTER TABLE items ADD COLUMN source TEXT NOT NULL DEFAULT 'phone'",
+            ),
+            (
+                "image_group",
+                c"ALTER TABLE items ADD COLUMN image_group INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "image_thumb",
+                c"ALTER TABLE items ADD COLUMN image_thumb BLOB",
             ),
             // Python and earlier Rust versions ignore unknown columns.
             ("location", c"ALTER TABLE items ADD COLUMN location BLOB"),
@@ -593,14 +629,14 @@ fn is_duplicate(
     origins: &[u8],
 ) -> io::Result<bool> {
     let mut statement = db.prepare(
-        c"SELECT kind, payload, location, origins FROM items WHERE source = ? AND device_key = ? ORDER BY observed_ns DESC, id DESC LIMIT 1",
+        c"SELECT kind, payload, location, origins, image_group FROM items WHERE source = ? AND device_key = ? ORDER BY observed_ns DESC, id DESC LIMIT 1",
         &[Param::Text(source.as_str()),Param::Integer(key)],
     )?;
     let Some(mut previous) = statement.next()? else {
         return Ok(false);
     };
     // A located file has an empty payload that would otherwise match an empty file.
-    if previous.text(0)? != kind || !previous.blob(2)?.is_empty() {
+    if previous.integer(4)? != 0 || previous.text(0)? != kind || !previous.blob(2)?.is_empty() {
         return Ok(false);
     }
     if !local_files::same_origins(previous.blob(3)?, origins) {
@@ -613,7 +649,7 @@ fn is_duplicate(
 
 fn prune(db: &Connection, source: Source) -> io::Result<()> {
     let mut rows = db.prepare(
-        c"SELECT id, length(preview) + length(payload) + coalesce(length(origins), 0), observed_ns FROM items WHERE source = ? ORDER BY observed_ns DESC, id DESC",
+        c"SELECT id, length(preview) + length(payload) + coalesce(length(origins), 0) + coalesce(length(image_thumb), 0), observed_ns FROM items WHERE source = ? ORDER BY observed_ns DESC, id DESC",
         &[Param::Text(source.as_str())],
     )?;
     let mut total = 0;

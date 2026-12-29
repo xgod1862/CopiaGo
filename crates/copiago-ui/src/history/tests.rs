@@ -958,3 +958,37 @@ fn finishing_one_send_does_not_enable_another_busy_row() {
         Some(HistoryAction::Send(a))
     );
 }
+
+#[test]
+fn group_uses_only_live_siblings_and_moves_the_footer_after_deletion() {
+    let pictures = |ids: &[i64]| {
+        let mut list = history(ids, true);
+        for e in &mut list.entries {
+            e.kind = "image".into();
+            e.image_group = if e.id < 4 { 123 } else { 456 };
+        }
+        list
+    };
+    let pc = |id| HistoryRowId {
+        source: Source::Pc,
+        id,
+    };
+    let action = |row| HistoryAction::ImageGroup(row, ImageGroupAction::Send);
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_entries(history(&[], false), pictures(&[5, 4, 3, 2, 1]));
+    assert_eq!(page.image_group(pc(2)), vec![1, 2, 3]);
+    assert!(page.can_activate(action(pc(3))));
+    assert!(!page.can_activate(action(pc(2))));
+    let revision = page.row_revision(pc(2));
+    page.set_entries(history(&[], false), pictures(&[5, 4, 2, 1]));
+    assert_ne!(page.row_revision(pc(2)), revision);
+    assert_eq!(page.image_group(pc(2)), vec![1, 2]);
+    assert!(page.can_activate(action(pc(2))));
+    assert!(!page.can_activate(action(pc(3))));
+    page.set_entries(history(&[], false), pictures(&[5, 4, 2]));
+    assert!(!page.can_activate(action(pc(2))));
+    assert!(page.can_activate(HistoryAction::ImageGroup(
+        pc(2),
+        ImageGroupAction::Originals
+    )));
+}

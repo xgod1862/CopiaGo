@@ -427,3 +427,86 @@ fn late_thumbnail_keeps_its_copy_time_and_is_pruned_before_newer_text() {
     assert_eq!(rows.len(), MAX_ITEMS);
     assert!(rows.iter().all(|r| r.device_key == 2));
 }
+
+#[test]
+fn grouped_images_preserve_duplicates_across_reopen_and_delete_independently() -> io::Result<()> {
+    let dir = TestDir::new();
+    let items: Vec<_> = [1, 2, 1]
+        .into_iter()
+        .map(|value| crate::clip::ImageItem {
+            bytes: vec![value],
+            uti: "public.png".into(),
+        })
+        .collect();
+    let db = history(&dir).for_phone(7);
+    db.add_image_group(ImageGroup::prepare(&items, None, |b| Ok(b.to_vec()))?)?;
+    let rows = history(&dir).entries(Source::Phone)?;
+    assert_eq!(rows.len(), 3);
+    let group = rows[0].image_group;
+    assert_ne!(group, 0);
+    assert!(
+        rows.iter()
+            .all(|r| r.image_group == group && r.kind == "image" && r.device_key == 7)
+    );
+    for (row, item) in rows.iter().rev().zip(&items) {
+        assert!(db.get(row.id)? == Some(StoredClip::Image(item.bytes.clone())));
+    }
+    db.remove(rows[1].id)?;
+    assert_eq!(db.entries(Source::Phone)?.len(), 2);
+    // The next independent single must not be deduplicated against the last sibling.
+    assert!(db.add(
+        Source::Phone,
+        &Clip::Image {
+            bytes: vec![1],
+            uti: "public.png".into()
+        },
+        |_, _, _| Ok(vec![1])
+    )?);
+    assert_eq!(db.entries(Source::Phone)?[0].image_group, 0);
+    db.add_image_group(ImageGroup::prepare(&items, None, |_| Ok(vec![3]))?)?;
+    let rows = db.entries(Source::Phone)?;
+    assert_eq!(rows.len(), 6);
+    assert_ne!(rows[0].image_group, group);
+    db.clear_phone(7)?;
+    assert!(db.entries(Source::Phone)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn grouped_pc_images_keep_references_and_refuse_replacements() -> io::Result<()> {
+    use crate::files::local::LocalFile;
+    let dir = TestDir::new();
+    let db = history(&dir);
+    let paths = [dir.path().join("first.png"), dir.path().join("second.png")];
+    let items: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let bytes = vec![5; 2048];
+            fs::write(path, &bytes).unwrap();
+            crate::clip::ImageItem {
+                bytes,
+                uti: String::new(),
+            }
+        })
+        .collect();
+    let pins: Vec<_> = paths
+        .iter()
+        .map(|p| LocalFile::capture(p).unwrap().pin().unwrap())
+        .collect();
+    db.add_image_group(ImageGroup::prepare(&items, Some(&pins), |_| {
+        Ok(vec![1, 2, 3])
+    })?)?;
+    drop(pins);
+    let rows = db.entries(Source::Pc)?;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.size == 2048 && r.preview == [1, 2, 3] && r.kind == "image")
+    );
+    assert!(matches!(db.get(rows[0].id)?, Some(StoredClip::Saved(_))));
+    fs::rename(&paths[1], dir.path().join("other.png"))?;
+    fs::write(&paths[1], b"different")?;
+    assert!(db.get(rows[0].id).is_err());
+    assert!(db.entries(Source::Pc)?[0].files[0].local.is_none());
+    Ok(())
+}

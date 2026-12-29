@@ -1,5 +1,7 @@
 # Windows 接手指南 · 文件传输与无线连接
 
+本次文件发送、多图、快捷指令和扫码下载请先读[测试分支联调步骤](qa/windows-enhancements.md)。下方旧版实验参数不适用于本轮。
+
 2026-12-16 后续统一指令的协议、生成与升级验证见[单指令 V2](qa/unified-shortcut.md)。下方的三个实验副本只用于旧实验对照。
 
 [本期路线图](roadmap.md)已随 [CopiaGo 1.4.1](https://github.com/xgod1862/CopiaGo/releases/tag/v1.4.1) 完成。当前版本请参考[文件发送指南](qa/windows-to-iphone.md)、[真机联调](qa/windows-20261216.md)和[无线恢复记录](qa/windows-20261217-reconnect.md)。

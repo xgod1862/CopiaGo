@@ -61,6 +61,7 @@ pub enum Event {
     Ready(String),
     Confirm(Ipv4Addr, String),
     Sending,
+    Waiting,
     Sent,
     Closed,
     Expired,
@@ -236,25 +237,37 @@ impl Session {
                 if !self.sent {
                     self.event(Event::Sending);
                 }
-                let mut left = range.end - range.start;
-                let mut buf = vec![0u8; 64 * 1024];
-                while left > 0 && self.transfer_active() {
-                    let count = left.min(buf.len() as u64) as usize;
-                    file.file.read_exact(&mut buf[..count])?;
-                    if !self.transfer_active() {
-                        return Ok(());
-                    }
-                    socket.write_all(&buf[..count])?;
-                    left -= count as u64;
+                let result = self.send_body(&mut socket, file, range);
+                if !self.sent && self.active() {
+                    self.event(Event::Waiting);
                 }
-                if left == 0 && self.transfer_active() {
-                    socket.flush()?;
-                    self.complete(range, file.size);
-                }
-                Ok(())
+                result
             }
             _ => http::deny(&mut socket),
         }
+    }
+    fn send_body(
+        &mut self,
+        socket: &mut impl Write,
+        file: &mut Download<impl Read + Seek>,
+        range: Range<u64>,
+    ) -> io::Result<()> {
+        let mut left = range.end - range.start;
+        let mut buf = vec![0u8; 64 * 1024];
+        while left > 0 && self.transfer_active() {
+            let count = left.min(buf.len() as u64) as usize;
+            file.file.read_exact(&mut buf[..count])?;
+            if !self.transfer_active() {
+                return Ok(());
+            }
+            socket.write_all(&buf[..count])?;
+            left -= count as u64;
+        }
+        if left == 0 && self.transfer_active() {
+            socket.flush()?;
+            self.complete(range, file.size);
+        }
+        Ok(())
     }
 }
 

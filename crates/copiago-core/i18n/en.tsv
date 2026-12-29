@@ -717,3 +717,5 @@ CopiaGo · 扫码传文件	CopiaGo · Share via QR
 替换上次保留的选择，连接后再确认	Replace the previous selection and confirm after reconnecting
 无法监测网络或电源变化，已禁用扫码分享。请重启应用。	QR sharing disabled because network or power changes cannot be monitored. Restart the app.
 已有更新的复制内容，图片未发送	A newer copy is available. The image was not sent.
+尚未发完，等待 Safari 继续下载	Incomplete. Waiting for Safari to resume.
+可在原页面重试。请先检查 Safari 下载列表，避免重复下载。	Check Safari Downloads before trying again on the original page to avoid duplicate downloads.

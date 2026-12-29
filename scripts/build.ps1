@@ -13,6 +13,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $workspace = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
+# Run the isolated registration and upgrade scenarios even on unsigned CI builds.
+& (Join-Path $PSScriptRoot 'test-explorer-deploy.ps1')
 $targetDir = Join-Path $workspace 'target'
 if (!$OutputDir) { $OutputDir = Join-Path $targetDir 'packages' }
 

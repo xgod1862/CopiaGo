@@ -121,6 +121,7 @@ fn browser_claim_approval_resume_and_cancellation_over_tcp() {
         let reply = slice(&mut session, "-4");
         assert!(reply.contains("Content-Range: bytes 4-7/8") && reply.ends_with("efgh"));
         assert_eq!(rx.try_recv(), Ok(Event::Sending));
+        assert_eq!(rx.try_recv(), Ok(Event::Waiting));
         assert!(rx.try_recv().is_err());
     }
     assert!(slice(&mut session, "0-3").ends_with("abcd"));

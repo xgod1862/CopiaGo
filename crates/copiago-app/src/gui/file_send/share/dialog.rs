@@ -354,6 +354,16 @@ impl Dialog {
                     view.visible(PRIMARY, true);
                 }
                 Event::Sending => view.text(TITLE, &tr!(lang, "正在向 Safari 发送文件…")),
+                Event::Waiting => {
+                    view.text(TITLE, &tr!(lang, "尚未发完，等待 Safari 继续下载"));
+                    view.text(
+                        INFO,
+                        &tr!(
+                            lang,
+                            "可在原页面重试。请先检查 Safari 下载列表，避免重复下载。"
+                        ),
+                    );
+                }
                 Event::Sent => {
                     view.text(TITLE, &tr!(lang, "数据已发送，保存未确认"));
                     view.text(

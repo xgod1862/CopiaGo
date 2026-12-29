@@ -11,7 +11,6 @@ $ErrorActionPreference = 'Stop'
 if ($env:VSCMD_ARG_TGT_ARCH -ne $Architecture) {
     throw "Run in the Visual Studio developer shell targeting $Architecture."
 }
-& (Join-Path $PSScriptRoot '..\..\scripts\test-explorer-deploy.ps1')
 $identityDir = Join-Path $Directory 'identity'
 [void][IO.Directory]::CreateDirectory($identityDir)
 $exe = Get-Item -LiteralPath $StagedExe

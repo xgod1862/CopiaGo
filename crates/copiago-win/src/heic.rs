@@ -100,6 +100,7 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
     if info.item_type.0 != *b"grid" {
         return Ok(None);
     }
+    use heifer_isobmff::boxes::Property;
     let grid = file.grid(id).map_err(|_| Failure::Invalid)?;
     check_size(grid.output_width, grid.output_height)?;
     if info.has_alpha {
@@ -111,6 +112,22 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
         return Ok(None);
     };
     check_size(w, h)?;
+    // Heifer 1.9 falls back to a whole image if a crop follows a
+    // transform or a tile needs independent processing. In these cases
+    // the restricted per-tile budget would reject a valid large preview.
+    let mut transformed = false;
+    for prop in file.item_properties(id).map_err(|_| Failure::Invalid)? {
+        match prop {
+            Property::Mirror(_) | Property::Rotation(_) => transformed = true,
+            Property::CleanAperture { .. } if transformed => return Ok(None),
+            _ => {}
+        }
+    }
+    if u64::from(w) * u64::from(grid.columns) < u64::from(grid.output_width)
+        || u64::from(h) * u64::from(grid.rows) < u64::from(grid.output_height)
+    {
+        return Ok(None);
+    }
     let declared_tile_pixels = u64::from(w) * u64::from(h);
     let mut pixels = declared_tile_pixels;
     let mut vui = None;
@@ -122,6 +139,23 @@ fn grid_plan(file: &HeifFile<'_>, info: ImageInfo) -> Result<Option<Grid>, Failu
     for &tile in tiles {
         if !items.insert(tile) {
             continue;
+        }
+        if file.item(tile).map_err(|_| Failure::Invalid)?.item_type.0 != *b"hvc1"
+            || !file.referencing_items(tile, b"auxl").is_empty()
+            || !file.referenced_items(tile, b"pred").is_empty()
+            || file
+                .item_properties(tile)
+                .map_err(|_| Failure::Invalid)?
+                .any(|prop| {
+                    matches!(
+                        prop,
+                        Property::CleanAperture { .. }
+                            | Property::Rotation(_)
+                            | Property::Mirror(_)
+                    )
+                })
+        {
+            return Ok(None);
         }
         let Some(config) = file.hevc_config(tile).map_err(|_| Failure::Invalid)? else {
             return Ok(None);
@@ -623,6 +657,25 @@ mod tests {
         let mut spec = ImageSpec::new(4032, 3024, config, &slices);
         spec.crop = crop;
         writer.add_image(&spec)
+    }
+
+    #[test]
+    #[ignore = "large image decode, run in release mode"]
+    fn transformed_tiles_need_a_whole_grid_decode_budget() {
+        let mut writer = HeifWriter::new();
+        let a = large_picture(&mut writer, Some((4032, 3024)));
+        let b = large_picture(&mut writer, Some((4032, 3024)));
+        writer.add_grid(1, 2, 8064, 3024, &[a, b], None, None);
+        let bytes = writer.finish();
+        let (fit, original) = decode(&bytes, Request::Fit(64, 64)).unwrap();
+        assert_eq!(original, [8064, 3024]);
+        assert_eq!((fit.width, fit.height), (64, 24));
+        let (crop, _) = decode(&bytes, Request::Crop([4000, 0, 64, 64], [64, 64])).unwrap();
+        assert_eq!((crop.width, crop.height), (64, 64));
+        assert_eq!(
+            decode(&bytes, Request::Thumbnail(64, 64)),
+            Err(Failure::TooLarge)
+        );
     }
 
     #[test]

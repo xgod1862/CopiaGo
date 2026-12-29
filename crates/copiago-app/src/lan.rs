@@ -87,6 +87,7 @@ struct Session {
     code: String,
     owner: Option<Ipv4Addr>,
     until: Instant,
+    accept_until: Option<Instant>,
     control: Control,
     events: Sender<Event>,
     approved: bool,
@@ -109,6 +110,7 @@ impl Session {
             cookie: format!("cg={}", random_id()?),
             code: format!("{:06}", code % 1_000_000),
             owner: None,
+            accept_until: None,
             until: Instant::now() + CLAIM_TTL,
             control,
             events,
@@ -120,6 +122,11 @@ impl Session {
     }
 
     fn active(&self) -> bool {
+        self.transfer_active() && self.accept_until.is_none_or(|end| Instant::now() < end)
+    }
+
+    /// The retry grace limits new requests, not the body of an admitted download.
+    fn transfer_active(&self) -> bool {
         !self.control.stopped() && Instant::now() < self.until
     }
 
@@ -156,7 +163,7 @@ impl Session {
         });
         if part == (0..size) {
             self.sent = true;
-            self.until = Instant::now() + RETRY_GRACE;
+            self.accept_until = Some(Instant::now() + RETRY_GRACE);
             self.event(Event::Sent);
         } else if self.covered.len() < 256 {
             self.covered.push(part);
@@ -231,16 +238,16 @@ impl Session {
                 }
                 let mut left = range.end - range.start;
                 let mut buf = vec![0u8; 64 * 1024];
-                while left > 0 && self.active() {
+                while left > 0 && self.transfer_active() {
                     let count = left.min(buf.len() as u64) as usize;
                     file.file.read_exact(&mut buf[..count])?;
-                    if !self.active() {
+                    if !self.transfer_active() {
                         return Ok(());
                     }
                     socket.write_all(&buf[..count])?;
                     left -= count as u64;
                 }
-                if left == 0 && self.active() {
+                if left == 0 && self.transfer_active() {
                     socket.flush()?;
                     self.complete(range, file.size);
                 }

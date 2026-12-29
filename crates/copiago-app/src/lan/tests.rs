@@ -66,6 +66,8 @@ fn browser_claim_approval_resume_and_cancellation_over_tcp() {
     };
     let send = |s: &mut Session, request: String| round_trip(s, peer, &request);
     let landing = send(&mut session, req("GET", "", ""));
+    // no-referrer causes browsers to send Origin: null on this same-origin form.
+    assert!(landing.contains("Referrer-Policy: same-origin\r\n"));
     assert!(landing.contains("请求下载") && !landing.contains("filename"));
     assert!(send(&mut session, req("HEAD", "", "")).ends_with("\r\n\r\n"));
     assert!(send(&mut session, req("GET", "/file", "")).starts_with("HTTP/1.1 404"));
@@ -126,7 +128,13 @@ fn browser_claim_approval_resume_and_cancellation_over_tcp() {
     assert_eq!(rx.try_recv(), Ok(Event::Sent));
     assert!(send(&mut session, req("GET", "/file", &auth)).ends_with("abcdefgh"));
     assert!(rx.try_recv().is_err());
+    // A response admitted just before the grace period ended can finish,
+    // but a new request cannot start. A manual stop still takes effect.
+    session.accept_until = Some(Instant::now());
+    assert!(!session.active());
+    assert!(session.transfer_active());
     control.cancel();
+    assert!(!session.transfer_active());
     assert!(!session.active());
 }
 
@@ -138,6 +146,7 @@ fn invalid_headers_methods_origins_and_ranges_are_refused() {
         "Range: bytes=1-\r\nRange: bytes=2-\r\n",
         "Content-Length: 1\r\n",
         "Transfer-Encoding: chunked\r\n",
+        "Origin: null\r\n",
         "Origin: http://another.test\r\n",
     ] {
         let req = format!("POST {root}/claim HTTP/1.1\r\nHost: local\r\n{header}\r\n");

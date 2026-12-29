@@ -73,6 +73,8 @@ Test-Deployment 'Registration silently failed' 'add' -NoRegistration -IgnoreRegi
 Test-Deployment 'Stale installer' '' -Mode Remove -OldPath 'D:\Other copy'
 Test-Deployment 'Newer installed build' '' -Mode Remove -OldVersion '1.6.0.0'
 Test-Deployment 'Uninstall other publisher' '' -Mode Remove -Publisher 'CN=Other' -Reject
+Test-Deployment 'Remove old registration after failed upgrade' 'remove' -Mode Remove -OldVersion '1.4.0.0'
+Test-Deployment 'Relocated old registration remains intact' '' -Mode Remove -OldVersion '1.4.0.0' -OldPath 'D:\Other'
 Test-Deployment 'Uninstall current package' 'remove' -Mode Remove
 Test-Deployment 'Uninstall twice' '' -Mode Remove -NoRegistration
 Write-Output 'Explorer deployment tests passed.'

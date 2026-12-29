@@ -91,6 +91,15 @@ jobs:
             "- ``$($_.Name)`` SHA-256 ``$hash``" >> $env:GITHUB_STEP_SUMMARY
           }
 
+      - name: Test Windows 11 Explorer packaging with a disposable signing key
+        if: env.BUILD_INSTALLER == 'true'
+        shell: powershell
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          .\scripts\test-explorer-package.ps1 -IsccPath (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+
       - name: Upload packages
         if: env.BUILD_INSTALLER == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

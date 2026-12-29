@@ -119,6 +119,30 @@ pub fn cleanup_paste_files() {
     }
 }
 
+/// During upgrade or uninstall the normal startup sweep may never run again.
+/// Retry short-lived Explorer locks off the UI thread. Never invalidate a live paste.
+pub fn cleanup_after_exit() -> io::Result<()> {
+    let root = paste_root()?;
+    let _directory = match open_directory(&root, false) {
+        Ok(dir) => dir,
+        Err(super::ClipboardError::Win32(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(error) => return Err(io::Error::other(error.to_string())),
+    };
+    retry_cleanup(|| cleanup_if_unused(&root))
+}
+
+fn retry_cleanup(mut sweep: impl FnMut() -> bool) -> io::Result<()> {
+    for delay in [0, 50, 100, 200, 400] {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        if sweep() {
+            return Ok(());
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::WouldBlock))
+}
+
 fn open_directory(root: &Path, create: bool) -> Result<File> {
     let Some(std::path::Component::Prefix(prefix)) = root.components().next() else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
@@ -152,29 +176,43 @@ fn open_directory(root: &Path, create: bool) -> Result<File> {
     Ok(directory)
 }
 
-fn cleanup_if_unused(root: &Path) {
+fn cleanup_if_unused(root: &Path) -> bool {
     // A previous instance may have exited with the clipboard still busy.
     // Check format availability without asking another owner to render data.
     // SAFETY: Format queries take no pointers and need no clipboard lock.
     let available = |format| unsafe { super::IsClipboardFormatAvailable(format) != 0 };
     if available(super::CF_HDROP.into()) && super::Formats::owner_format().map_or(true, available) {
-        return;
+        return false;
     }
-    remove_stale_files(root);
+    remove_stale_files(root)
 }
 
-fn remove_stale_files(root: &Path) {
+fn remove_stale_files(root: &Path) -> bool {
     // Active files deny deletion, even across independent app instances.
     // Retry abandoned copies after a crash or a reader holding the file open.
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            if managed_name(&entry.file_name().to_string_lossy())
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
-            {
-                let _ = fs::remove_file(entry.path());
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        if !managed_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {
+                if let Err(error) = fs::remove_file(entry.path()) {
+                    complete &= error.kind() == io::ErrorKind::NotFound;
+                }
             }
+            Err(_) => complete = false,
+            _ => {}
         }
     }
+    complete
 }
 
 fn managed_name(name: &str) -> bool {
@@ -195,6 +233,32 @@ impl Drop for PasteFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_retries_a_transient_reader_without_deleting_ordinary_files() {
+        let root = std::env::temp_dir().join(format!("CopiaGo-test-{:?}", GUID::new().unwrap()));
+        let file = PasteFile::create(&root, b"image").unwrap();
+        let path = file.path.clone();
+        file.defer_cleanup();
+        let mut lock = Some(
+            File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+                .unwrap(),
+        );
+        let mut sweeps = 0;
+        retry_cleanup(|| {
+            sweeps += 1;
+            let done = remove_stale_files(&root);
+            drop(lock.take());
+            done
+        })
+        .unwrap();
+        assert_eq!(sweeps, 2);
+        assert!(!path.exists());
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn active_pastes_survive_cleanup_but_abandoned_copies_do_not() {

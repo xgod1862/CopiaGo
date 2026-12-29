@@ -8,7 +8,9 @@ param(
     [string]$TestId,
     [string]$TestInstallDir,
     [string]$SignToolCommand,
-    [string]$ExplorerPublisher
+    [string]$ExplorerPublisher,
+    [ValidatePattern('^[0-9a-fA-F]{40}$')]
+    [string]$ExplorerCertificateThumbprint
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +20,19 @@ $workspace = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $targetDir = Join-Path $workspace 'target'
 if (!$OutputDir) { $OutputDir = Join-Path $targetDir 'packages' }
 
+# Derive both identities from a single, explicitly selected signing certificate.
+# No password, automatic certificate selection or change to certificate trust.
+if ($ExplorerCertificateThumbprint) {
+    if ($SignToolCommand -or $ExplorerPublisher -or $TestId) {
+        throw 'Specify either ExplorerCertificateThumbprint or an external signing command and publisher.'
+    }
+    $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$ExplorerCertificateThumbprint"
+    if (!$cert.HasPrivateKey -or !$cert.Subject -or $cert.NotAfter -le (Get-Date) -or $cert.NotBefore -gt (Get-Date)) {
+        throw 'A valid code signing certificate with a private key is required.'
+    }
+    $ExplorerPublisher = $cert.Subject
+    $SignToolCommand = 'signtool.exe sign /fd SHA256 /sha1 ' + $cert.Thumbprint + ' $f'
+}
 if ($ExplorerPublisher -and (!$SignToolCommand -or $TestId)) {
     throw 'ExplorerPublisher requires a signed release build.'
 }
@@ -92,6 +107,10 @@ try {
     if ($SignToolCommand) {
         $isccArgs += '/DSignRelease', "/SCopiaGoRelease=$SignToolCommand"
     }
+    if (!$TestId) {
+        & (Join-Path $workspace 'installer\explorer\embed.ps1') -Directory $stage.FullName
+        $isccArgs += "/DDeploymentDir=$($stage.FullName)"
+    }
     if ($ExplorerPublisher) {
         $explorer = Join-Path $stage.FullName 'explorer'
         & (Join-Path $workspace 'installer\explorer\package.ps1') -StagedExe (Join-Path $payload.FullName 'copiago.exe') -Directory $explorer -Publisher $ExplorerPublisher -Architecture $arch
@@ -102,13 +121,18 @@ try {
 
     if ($ExplorerPublisher) {
         # Refuse to distribute a broken optional identity even if a custom signer exited successfully.
-        foreach ($file in 'CopiaGo.Explorer.msix', 'CopiaGoExplorer.dll') {
-            & signtool.exe verify /pa (Join-Path $explorer $file)
+        foreach ($file in (Join-Path $stage.FullName $setupName), (Join-Path $explorer 'CopiaGo.Explorer.msix'), (Join-Path $explorer 'CopiaGoExplorer.dll'), (Join-Path $payload.FullName 'copiago.exe')) {
+            & signtool.exe verify /pa $file
             if ($LASTEXITCODE -ne 0) { throw "Explorer signature check failed for $file." }
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -ne $ExplorerPublisher) {
+                throw "Unexpected Explorer signing identity for $file."
+            }
         }
     }
 
-    # ISCC signs the staged EXE when requested, so the ZIP uses that same copy.
+    # Both packages use the same signed executable. The portable ZIP does not
+    # ship or register the identity package or the menu extension.
     $stagedExe = Get-Item -LiteralPath (Join-Path $payload.FullName 'copiago.exe')
     $setup = Get-Item -LiteralPath (Join-Path $stage.FullName $setupName)
     $payloadBytes = (Get-ChildItem -LiteralPath $payload.FullName -File -Recurse |

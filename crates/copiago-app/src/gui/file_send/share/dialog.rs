@@ -327,7 +327,10 @@ impl Dialog {
         }
         let lang = self.language;
         if self.cancel.stopped() {
-            self.finish(view, &tr!(lang, "网络已变化，分享已停止。请重新选择网络。"));
+            self.finish(
+                view,
+                &tr!(lang, "分享已停止。请检查文件来源和网络后重新发起。"),
+            );
             return;
         }
         while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -370,7 +373,7 @@ impl Dialog {
                         INFO,
                         &tr!(
                             lang,
-                            "请在 Safari 下载列表中核对。为支持重试，15 秒后自动关闭分享。"
+                            "请在 iPhone「文件」App 的 Safari 下载位置核对。15 秒后关闭分享。"
                         ),
                     );
                 }
@@ -379,7 +382,7 @@ impl Dialog {
                     return;
                 }
                 Event::Closed => {
-                    self.finish(view, &tr!(lang, "请在 Safari 下载列表中核对收到的文件。"));
+                    self.finish(view, &tr!(lang, "请打开 iPhone「文件」App，点「浏览」，在「下载」或 Safari 设置的下载位置核对文件。"));
                     return;
                 }
             }

@@ -26,7 +26,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use self::files::{Answer, PendingOffer};
 use crate::{
     VERSION,
-    clipboard::{ClipboardSync, PhoneClip, PushQueueError, superseded},
+    clipboard::{ClipboardSync, PhoneClip, PushQueueError, PushSource, superseded},
     launch::Launch,
     pause::{Pause, SyncPause},
     window::{
@@ -262,9 +262,15 @@ impl Host<'_> {
     }
     fn on_windows_clipboard(&mut self) {
         self.clipboard.clipboard_changed();
+        let sequence = self.clipboard.sequence_number();
+        if self.sync.local_copy_waiting(sequence) {
+            for peer in self.peers.values_mut() {
+                peer.outgoing.cancel_queued_image();
+            }
+        }
         if !self
             .sync
-            .should_read_windows(self.clipboard.sequence_number(), false)
+            .should_read_windows(sequence, false, std::time::Instant::now())
         {
             return;
         }
@@ -286,6 +292,7 @@ impl Host<'_> {
                         self.broadcast(
                             Clip::Images(items),
                             copiago_core::settings::SyncKind::Image,
+                            PushSource::Windows,
                         );
                     }
                     Err(error) => self
@@ -299,9 +306,14 @@ impl Host<'_> {
         let Some((clip, kind, _)) = self.sync.read_windows(read) else {
             return;
         };
-        self.broadcast(clip, kind);
+        self.broadcast(clip, kind, PushSource::Windows);
     }
-    fn broadcast(&mut self, clip: Clip, kind: copiago_core::settings::SyncKind) {
+    fn broadcast(
+        &mut self,
+        clip: Clip,
+        kind: copiago_core::settings::SyncKind,
+        source: PushSource,
+    ) {
         let keys: Vec<_> = self
             .peers
             .iter()
@@ -312,7 +324,7 @@ impl Host<'_> {
             let peer = self.peers.get_mut(&key).unwrap();
             match peer
                 .outgoing
-                .queue_push(copy, None, false, &peer.worker.commands)
+                .queue_push(copy, None, source.clone(), &peer.worker.commands)
             {
                 Ok(true) => self
                     .log
@@ -366,7 +378,7 @@ impl Host<'_> {
                 peer.pending_offer.clear();
                 peer.outgoing.allow_resend();
                 if let Some(copy) = outgoing {
-                    self.broadcast(copy, crate::clipboard::clip_kind(&clip));
+                    self.broadcast(copy, crate::clipboard::clip_kind(&clip), PushSource::Relay);
                 }
                 self.on_phone_clipboard(clip, stale, image_trace, sequence);
             }
@@ -383,7 +395,10 @@ impl Host<'_> {
             DeviceEvent::PushResult(_, Err(error)) => {
                 if matches!(
                     error,
-                    PasteboardError::PushBusy | PasteboardError::ImageGroupUnconfirmed
+                    PasteboardError::PushBusy
+                        | PasteboardError::ImageGroupUnconfirmed
+                        | PasteboardError::ImageCheckFailed
+                        | PasteboardError::ImageSuperseded
                 ) {
                     peer.outgoing.allow_resend();
                 }
@@ -635,7 +650,7 @@ impl Host<'_> {
                         if let Some(copy) = copy
                             && !superseded(sequence, self.clipboard.sequence_number())
                         {
-                            self.broadcast(copy, kind);
+                            self.broadcast(copy, kind, PushSource::Relay);
                         }
                         staged.and_then(|image| {
                             let start = Instant::now();

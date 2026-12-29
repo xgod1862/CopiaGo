@@ -872,7 +872,8 @@ impl Builder<'_> {
                     self.state.shortcut_id.share_url()
                 } else if value {
                     format!(
-                        "{}:{}:{}:{:?}:{:?}",
+                        "{}:{}:{}:{}:{:?}:{:?}",
+                        self.state.folder_help,
                         settings.save_photos,
                         settings.save_synced_photos,
                         settings.unified_file_shortcut,
@@ -1001,12 +1002,11 @@ impl Builder<'_> {
         }
         let settings = self.state.settings();
         let revision = settings.shortcut_revision;
-        let needs_update = revision
-            .zip(self.state.shortcut_offer)
-            .is_some_and(|(actual, (_, minimum))| actual < minimum);
+        let hint =
+            crate::shortcut::update_hint(revision, self.state.shortcut_offer, settings.save_photos);
         let caption = tr!(
             language,
-            if needs_update {
+            if hint.is_some() {
                 "扫码更新"
             } else {
                 "重新添加"
@@ -1024,13 +1024,11 @@ impl Builder<'_> {
             self.target(true),
             &tr!(
                 language,
-                if needs_update {
-                    "建议更新以保持文件保存兼容"
-                } else if settings.unified_file_shortcut {
+                hint.unwrap_or(if settings.unified_file_shortcut {
                     "快捷指令已添加 · 逐项保存和回执"
                 } else {
                     "快捷指令已添加 · 旧版兼容模式"
-                }
+                })
             ),
             Rect::new(x, y - 4.0, button.x - x - 8.0, 28.0),
             Font::Regular,
@@ -1046,7 +1044,7 @@ impl Builder<'_> {
         )?;
         self.add_button(
             added,
-            tr!(language, "重新添加快捷指令").into_owned(),
+            caption.into_owned(),
             SettingsAction::ShowFileShortcut,
             true,
             ControlRole::Button,
@@ -1103,7 +1101,54 @@ impl Builder<'_> {
                 )?;
             }
         }
-        Ok(h)
+        // Place the collapse control after the steps so keyboard navigation
+        // and reveal() include the newly expanded instructions.
+        if self.state.folder_help {
+            for step in [
+                "1. 解锁 iPhone，查看「快捷指令」的报错。若拒绝过访问，在「CopiaGo传文件」的详细信息 → 隐私中检查授权，再按提示允许。",
+                "2. 若提示找不到目录，在「文件 → 浏览 → 我的 iPhone」新建或找到「下载」，不要选 iCloud 云盘。",
+                "3. 若无法选本机根目录，编辑「CopiaGo传文件」。把创建 CopiaGo 文件夹的上级改为本机「下载」，再移除前面创建 Downloads 的动作。保留后续保存位置。",
+                "4. 先用一个新文件测试，核对「我的 iPhone → 下载 → CopiaGo」。只重试确认缺少的文件。",
+            ] {
+                let note = scene.wrapped_text(
+                    &tr!(language, step),
+                    TextStyle {
+                        font: Font::Regular,
+                        size: NOTE_SIZE,
+                        max_width: INNER - RADIO_INDENT - 32.,
+                        color: scene.theme().ink,
+                    },
+                    10,
+                )?;
+                note.visual.SetOffset(xy(x, y + h))?;
+                self.target(true).Children()?.InsertAtTop(&note.visual)?;
+                h += note.size.Y + 8.;
+            }
+        }
+        let help = tr!(
+            language,
+            if self.state.folder_help {
+                "收起目录与授权帮助"
+            } else {
+                "目录与授权帮助"
+            }
+        );
+        let width = self.measure.width(&help, Font::Regular, 12.5)?.ceil() + 28.;
+        let control = Button::text(
+            scene,
+            Rect::new(x, y + h, width, 28.),
+            ButtonStyle::Neutral,
+            &help,
+            self.scene.theme(),
+        )?;
+        self.add_button(
+            control,
+            help.into_owned(),
+            SettingsAction::ToggleFolderHelp,
+            true,
+            ControlRole::Button,
+        )?;
+        Ok(h + 38.)
     }
 
     fn command_row(

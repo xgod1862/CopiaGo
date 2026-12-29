@@ -294,6 +294,15 @@ begin
   if not CloseInstalledCopies(WizardDirValue) or
      ((RelocateFrom <> '') and not CloseInstalledCopies(RelocateFrom)) then
     Result := CustomMessage('CloseCopiaGoFailed');
+#ifdef DeploymentDir
+  #ifndef ExplorerDir
+  // Retire the optional extension when switching to the classic edition.
+  // Its two signed files allow the uninstaller to retry if removal fails.
+  if (Result = '') and FileExists(AddBackslash(WizardDirValue) + 'CopiaGo.Explorer.msix') and
+     FileExists(AddBackslash(WizardDirValue) + 'CopiaGoExplorer.dll') then
+    UpdateExplorerIdentity(False, WizardDirValue);
+  #endif
+#endif
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -305,7 +314,7 @@ begin
 #ifndef TestId
   RelocateOldInstall;
 #ifdef ExplorerDir
-  UpdateExplorerIdentity(True);
+  UpdateExplorerIdentity(True, ExpandConstant('{app}'));
 #endif
 #endif
   PythonExe := ExpandConstant('{app}\{#PythonExeName}');

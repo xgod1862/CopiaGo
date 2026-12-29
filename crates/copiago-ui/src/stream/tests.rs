@@ -265,6 +265,7 @@ fn row(name: &str, size: u64, state: RowState) -> Row {
         #[cfg(windows)]
         local_file: None,
         name: name.to_owned(),
+        photos: false,
         size,
         state,
         reason: None,
@@ -373,6 +374,35 @@ fn unconfirmed_rows_warn_before_retry() {
         zh(finished.summary().unwrap()),
         "先核对「照片」或「我的 iPhone → 下载 → CopiaGo」，只重试缺失项，以免重复保存。 · 已保存 1 · 未确认 1"
     );
+}
+
+#[test]
+fn only_unsaved_album_rows_offer_an_explicit_files_retry() {
+    let mut single = card(vec![row("clip.mp4", 12, RowState::SaveFailed)], true);
+    assert!(!single.offers_file_retry(0));
+    single.rows[0].photos = true;
+    for state in [
+        RowState::Failed,
+        RowState::NotStarted,
+        RowState::SaveFailed,
+        RowState::Unconfirmed,
+        RowState::SaveUnconfirmed,
+    ] {
+        single.rows[0].state = state;
+        assert!(single.offers_file_retry(0));
+        assert!(!single.offers_file_retry(1));
+        if matches!(state, RowState::Unconfirmed | RowState::SaveUnconfirmed) {
+            assert!(zh(single.summary().unwrap()).contains("先核对"));
+        }
+    }
+    single.finished = false;
+    assert!(!single.offers_file_retry(0));
+    single.finished = true;
+    single.rows[0].state = RowState::Rejected;
+    assert!(!single.offers_file_retry(0));
+    single.rows[0].state = RowState::Saved;
+    assert!(!single.offers_file_retry(0));
+    assert_eq!(zh(single.header()), "已存入相册");
 }
 
 #[test]

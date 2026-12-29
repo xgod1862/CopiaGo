@@ -71,10 +71,30 @@ impl CardTrack {
             card.update_shortcut = false;
             card.cancelled = false;
             card.note = None;
+            // Keep the existing source links. Only the explicit override may
+            // replace an album destination with Files on the selected row.
+            if let Some(batch) = batch {
+                for (i, (row, (name, _))) in card.rows.iter_mut().zip(batch.results()).enumerate() {
+                    if row.photos && !batch.to_photos(i) {
+                        row.photos = false;
+                        row.name = message!("文件 · {name}", name = name)
+                            .render(language)
+                            .into_owned();
+                    }
+                }
+            }
             return;
         }
-        if request.row.is_none() {
-            self.build_card(task, request, batch, language, None);
+        // A single history row cannot represent separate Photos and Files
+        // receipts, even when every item succeeds on the first attempt.
+        match request.row {
+            None => self.build_card(task, request, batch, language, None),
+            Some(row) if request.save_photos => {
+                if let Some(revision) = self.history_revision {
+                    self.build_card(task, request, batch, language, Some((row, revision)));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -129,6 +149,7 @@ impl CardTrack {
                         .filter(|_| origin.is_none() && request.images.is_none())
                         .and_then(|path| LocalFile::capture(path)),
                     name: album::display_name(name, batch.to_photos(index), language),
+                    photos: batch.to_photos(index),
                     size: 0,
                     state: RowState::Queued,
                     reason: None,
@@ -147,6 +168,7 @@ impl CardTrack {
                     request.save_photos,
                     language,
                 ),
+                photos: request.save_photos,
                 size: 0,
                 state: RowState::Preparing,
                 reason: None,
@@ -156,7 +178,7 @@ impl CardTrack {
         self.card = Some(Card {
             id: task,
             task,
-            per_item: rows.len() > 1,
+            per_item: rows.len() > 1 || (request.save_photos && batch.is_some()),
             retry_zip: false,
             update_shortcut: false,
             origin,

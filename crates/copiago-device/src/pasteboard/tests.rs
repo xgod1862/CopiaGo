@@ -212,7 +212,11 @@ impl PasteboardBackend for FakeBackend {
         &mut self,
         item: SetItem,
         accepted: &mut Option<PasteboardChange>,
+        image: Option<&ImageFence>,
     ) -> Result<(), PasteboardError> {
+        if let Some(fence) = image {
+            fence.check(self).await?;
+        }
         let Some(Request::Set {
             item: expected,
             accepted: early,
@@ -389,6 +393,65 @@ async fn unavailable_wrong_format_or_slow_jpeg_falls_back_to_png() {
         );
         assert_clip(update.event, test_image(PNG, &png));
     }
+}
+
+#[tokio::test]
+async fn newer_phone_copy_during_heic_resolution_drops_the_original_and_the_alternate() {
+    for before in [true, false] {
+        let mut backend = heic_with_promised_alternatives();
+        if !before {
+            backend = backend.alternate_listing(heic_listing(128)).resolve(
+                0,
+                JPEG,
+                Some(b"\xff\xd8\xff\x01"),
+            );
+        }
+        let update = next_update(backend.alternate_listing(text_at(2, "newer"))).await;
+        assert!(update.skipped && update.event.is_none());
+        // Leave the new count visible to the next device poll.
+        assert!(update.change == heic_listing(128).change);
+    }
+}
+
+#[tokio::test]
+async fn final_failed_alternate_still_rechecks_before_falling_back_to_heic() {
+    for changed in [true, false] {
+        let backend = heic_with_promised_alternatives()
+            .alternate_listing(heic_listing(128))
+            .resolve(0, JPEG, None)
+            .alternate_listing(heic_listing(128))
+            .resolve(0, PNG, None)
+            .alternate_listing(if changed {
+                text_at(2, "newer")
+            } else {
+                heic_listing(128)
+            });
+        let update = next_update(backend).await;
+        if changed {
+            assert!(update.skipped && update.event.is_none());
+        } else {
+            assert_clip(update.event, test_image(HEIC, b"heic"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn heic_never_falls_back_when_the_final_change_check_times_out() {
+    let update = next_update(
+        heic_with_promised_alternatives()
+            .alternate_listing(heic_listing(128))
+            .resolve(0, JPEG, Some(b"\xff\xd8\xff\x01"))
+            .delay_alternate_listing(Duration::from_secs(16), heic_listing(128)),
+    )
+    .await;
+    assert!(matches!(
+        update.event,
+        Some(DeviceEvent::ReadFailed {
+            image: true,
+            timed_out: true,
+            ..
+        })
+    ));
 }
 
 fn heic_with_promised_alternatives() -> FakeBackend {
@@ -955,7 +1018,11 @@ async fn pause_while_offline_ignores_old_commands_and_reconnect_snapshot_but_all
             vec![
                 (
                     10,
-                    DeviceCommand::AutoPush(Clip::Text("old".into()), Some(1), before),
+                    DeviceCommand::GuardedPush(
+                        Clip::Text("old".into()),
+                        Some(1),
+                        crate::PushGuard::automatic(before),
+                    ),
                 ),
                 (
                     20,

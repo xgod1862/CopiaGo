@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$StagedExe,
     [Parameter(Mandatory)][string]$Directory,
     [Parameter(Mandatory)][string]$Publisher,
-    [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture
+    [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
+    [switch]$Development
 )
 $ErrorActionPreference = 'Stop'
 if ($env:VSCMD_ARG_TGT_ARCH -ne $Architecture) {
@@ -16,6 +17,7 @@ $identityDir = Join-Path $Directory 'identity'
 $exe = Get-Item -LiteralPath $StagedExe
 $v = $exe.VersionInfo
 [xml]$package = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml') -Raw
+if ($Development) { $package.Package.Identity.SetAttribute('Name', 'Xgod.CopiaGo.Explorer.Dev') }
 $package.Package.Identity.Publisher = $Publisher
 $package.Package.Identity.Version = "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)"
 $package.Package.Identity.ProcessorArchitecture = $Architecture
@@ -59,15 +61,3 @@ try {
 } finally {
     Pop-Location
 }
-
-# Compile the deployment commands into Inno's signed setup/uninstaller. Only the
-# static script and one of two fixed verbs become command text. No runtime PS1
-# loading, execution policy change, certificate installation or path interpolation.
-$deploy = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')
-$code = foreach ($line in $deploy) {
-    if (!$line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
-    if ($line.Contains('"')) { throw 'Unexpected double quote in deploy.ps1.' }
-    "    '" + $line.Replace("'", "''") + "' + #13#10 +"
-}
-$script = @('function ExplorerDeployment: String;', 'begin', '  Result :=') + $code + @("    '';", 'end;')
-[IO.File]::WriteAllLines((Join-Path $Directory 'deployment-source.iss'), [string[]]$script)

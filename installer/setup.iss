@@ -104,7 +104,7 @@ Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [CustomMessages]
-#ifdef ExplorerDir
+#ifdef DeploymentDir
 english.ExplorerAddFailed=The Windows 11 menu extension could not be registered. You can turn on Send to phone in Settings, then right-click a file and choose Show more options.
 chinesesimp.ExplorerAddFailed=未能注册 Windows 11 一级菜单。仍可在「设置 → 通用」中打开「发送到手机」，再右键单击文件并选择「显示更多选项」。
 english.ExplorerRemoveFailed=Windows could not confirm removal of the CopiaGo menu extension. The classic menu entry will still be removed for this installation.
@@ -155,7 +155,7 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:OpenCopiaGo}"; Flags: postins
 #endif
 
 [Code]
-#ifdef ExplorerDir
+#ifdef DeploymentDir
 #include "explorer\deploy.iss"
 #endif
 #include "upgrade.iss"
@@ -172,9 +172,12 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir, LegacyDir, BackupDir: String;
 begin
-#ifdef ExplorerDir
-  if CurUninstallStep = usUninstall then
-    UpdateExplorerIdentity(False);
+#ifdef DeploymentDir
+  // Retry removal after a signed-to-classic upgrade that could not unregister.
+  if (CurUninstallStep = usUninstall) and
+     FileExists(ExpandConstant('{app}\CopiaGo.Explorer.msix')) and
+     FileExists(ExpandConstant('{app}\CopiaGoExplorer.dll')) then
+    UpdateExplorerIdentity(False, ExpandConstant('{app}'));
 #endif
   if CurUninstallStep <> usPostUninstall then
     Exit;

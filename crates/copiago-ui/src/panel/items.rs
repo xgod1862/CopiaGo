@@ -1192,13 +1192,14 @@ pub(super) fn update_card(
     let Some(visual) = &mut item.card else {
         return Ok(false);
     };
-    // A link was retired after the application detected a missing file.
-    if item.links.len()
-        != card
-            .rows
-            .iter()
-            .filter(|row| row.local_file.is_some())
-            .count()
+    // Changed retry destinations and retired file links both affect hit targets.
+    if !visual.matches_rows(card)
+        || item.links.len()
+            != card
+                .rows
+                .iter()
+                .filter(|row| row.local_file.is_some())
+                .count()
     {
         return Ok(false);
     }

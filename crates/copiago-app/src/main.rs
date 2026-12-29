@@ -60,8 +60,10 @@ fn main() -> ExitCode {
         }
         #[cfg(windows)]
         (Some("--cleanup-paste-files"), None) => {
-            copiago_win::clipboard::cleanup_paste_files();
-            ExitCode::SUCCESS
+            match copiago_win::clipboard::cleanup_after_exit() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            }
         }
         #[cfg(windows)]
         (Some(service::REPAIR_FLAG), None) => {

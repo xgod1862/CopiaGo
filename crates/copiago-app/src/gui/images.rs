@@ -22,7 +22,13 @@ pub(super) enum Operation {
     /// A paused copy has no automatic recipients. A new send after resume
     /// must not cancel its already captured local history during decoding.
     PausedHistory,
+    /// File paths are already captured. Finish their PC history independently
+    /// of phone copies, disconnections or changes to automatic delivery.
+    PcGroupHistory,
     SendHistory,
+    /// A local file selection survives a lost session. Its original
+    /// recipients must be checked again when the worker returns.
+    SelectFiles,
     Preview,
 }
 
@@ -138,6 +144,17 @@ impl<T: Send + 'static> Queue<T> {
     }
 
     pub(super) fn settings_changed(&mut self, change: &SettingsChange) {
+        let denied =
+            matches!(change, SettingsChange::PushTypes(kinds) if !kinds.contains(&SyncKind::Image));
+        if matches!(change, SettingsChange::Relay(false)) || denied {
+            // Shared conversions can still publish to Windows, but permission
+            // to forward their result cannot survive an off/on cycle.
+            self.relay_revision = self.relay_revision.wrapping_add(1);
+            self.cancel_matching(|op| matches!(op, Operation::Relay(_)));
+        }
+        if matches!(change, SettingsChange::Push(false)) || denied {
+            self.group_revision = self.group_revision.wrapping_add(1);
+        }
         match change {
             SettingsChange::AllHistory(false) => {
                 self.invalidate_history(Source::Phone);
@@ -145,10 +162,6 @@ impl<T: Send + 'static> Queue<T> {
             }
             SettingsChange::History(false) => self.invalidate_history(Source::Phone),
             SettingsChange::PcHistory(false) => self.invalidate_history(Source::Pc),
-            SettingsChange::Relay(false) => {
-                self.relay_revision = self.relay_revision.wrapping_add(1);
-                self.cancel_matching(|op| matches!(op, Operation::Relay(_)));
-            }
             SettingsChange::Pull(false) => self.pull_revision = self.pull_revision.wrapping_add(1),
             // Both Windows and relay require permission to receive images.
             SettingsChange::PullTypes(types) if !types.contains(&SyncKind::Image) => {
@@ -212,7 +225,7 @@ impl<T: Send + 'static> Queue<T> {
     }
 
     fn push(&mut self, op: Operation, work: Work<T>) {
-        if op == Operation::PausedHistory {
+        if matches!(op, Operation::PausedHistory | Operation::PcGroupHistory) {
             // A running read may already own the bytes. Only an unstarted
             // read must be replaced, as it can no longer capture that copy.
             self.waiting.retain(|(queued, _)| *queued != op);
@@ -491,7 +504,7 @@ mod tests {
                 // An external copy during history decryption would instead win.
                 assert!(!queue.current_copy(copy, 11));
                 sync.mark_written(11);
-                assert!(!sync.should_read_windows(11, true));
+                assert!(!sync.should_read_windows(11, true, Instant::now()));
             }
         }
         assert!(
@@ -650,6 +663,31 @@ mod tests {
     }
 
     #[test]
+    fn revoking_image_push_during_shared_conversion_drops_only_the_relay() {
+        let mut q = Queue::new(WindowWaker::default());
+        let relay = q.relay_revision();
+        let pull = q.pull_revision();
+        for op in [
+            Operation::Phone(1),
+            Operation::Relay(2),
+            Operation::SendHistory,
+        ] {
+            q.push(op, Box::new(|| ()));
+        }
+        q.settings_changed(&SettingsChange::PushTypes(vec![SyncKind::Text]));
+        q.settings_changed(&SettingsChange::PushTypes(vec![
+            SyncKind::Text,
+            SyncKind::Image,
+        ]));
+        assert_ne!(relay, q.relay_revision());
+        assert_eq!(pull, q.pull_revision());
+        assert_eq!(
+            q.waiting.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            vec![Operation::Phone(1), Operation::SendHistory]
+        );
+    }
+
+    #[test]
     fn multi_device_removing_image_permission_cancels_shared_and_relay_only_jobs() {
         let mut queue = Queue::new(WindowWaker::default());
         queue.push(Operation::Phone(1), Box::new(|| ()));
@@ -735,6 +773,23 @@ mod tests {
     }
 
     #[test]
+    fn captured_pc_group_survives_a_phone_copy_or_disabling_push() {
+        let mut queue = Images::new(WindowWaker::default());
+        let original = queue.group_revision();
+        let history = queue.history_revision(Source::Pc);
+        queue.submit(Operation::PcGroupHistory, || (), |_, _, _| {});
+        queue.phone_changed(1);
+        queue.cancel_session(1);
+        queue.settings_changed(&SettingsChange::Push(false));
+        queue.settings_changed(&SettingsChange::Push(true));
+        assert!(queue.pending());
+        assert_ne!(original, queue.group_revision());
+        assert_eq!(history, queue.history_revision(Source::Pc));
+        queue.invalidate_history(Source::Pc);
+        assert_ne!(history, queue.history_revision(Source::Pc));
+    }
+
+    #[test]
     fn a_new_phone_copy_prevents_an_older_windows_image_from_being_pushed_back() {
         let mut queue = Images::new(WindowWaker::default());
         queue.submit(Operation::ReadWindows, || (), |_, _, _| {});
@@ -765,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn session_change_discards_phone_work_but_preserves_an_explicit_local_copy() {
+    fn session_change_preserves_local_copies_and_file_selections() {
         let mut queue = Images::new(WindowWaker::default());
         for op in [
             Operation::Phone(1),
@@ -773,12 +828,14 @@ mod tests {
             Operation::ReadWindows,
             Operation::SendHistory,
             Operation::CopyHistory,
+            Operation::SelectFiles,
         ] {
             queue.submit(op, || (), |_, _, _| {});
         }
         queue.cancel_session(1);
-        assert_eq!(queue.waiting.len(), 1);
+        assert_eq!(queue.waiting.len(), 2);
         assert!(queue.waiting[0].0 == Operation::CopyHistory);
+        assert!(queue.waiting[1].0 == Operation::SelectFiles);
     }
 
     #[test]

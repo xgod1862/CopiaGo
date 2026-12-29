@@ -3,7 +3,7 @@
 mod file_image;
 mod memory;
 pub use file_image::PreparedFiles;
-pub use paste_file::cleanup_paste_files;
+pub use paste_file::{cleanup_after_exit, cleanup_paste_files};
 mod paste_file;
 #[cfg(test)]
 mod tests;
@@ -180,10 +180,15 @@ pub struct PreparedImage {
 unsafe impl Send for PreparedImage {}
 
 impl PreparedImage {
-    /// Borrow the already normalized PNG on the preparation thread. In particular
-    /// this avoids decoding a large HEIC a second time for its history thumbnail.
+    /// Borrow the already normalized PNG on the preparation thread.
     pub fn with_png<T>(&mut self, read: impl FnOnce(&[u8]) -> T) -> io::Result<T> {
         self.png.with_bytes(|bytes| read(bytes))
+    }
+
+    /// Scale the prepared PNG without decoding the original HEIC again. Only
+    /// the locally owned copy can use the larger clipboard encoding budget.
+    pub fn thumbnail_png(&mut self, width: u32, height: u32) -> Result<Vec<u8>> {
+        Ok(self.with_png(|png| image::prepared_png_thumbnail(png, width, height))??)
     }
 
     /// Prepare the bitmap and PNG without creating or cleaning Explorer paste files.
@@ -659,7 +664,12 @@ fn prepare_image_write(encoded: &[u8]) -> Result<(OwnedMemory, OwnedMemory)> {
         dib.with_bytes(|data| image::write_dib_v5(source, size, data))??;
         let png = match original_png {
             Some(png) => OwnedMemory::from_bytes(png)?,
-            None => OwnedMemory::from_bytes(&image::encode_source_png(factory, source, size)?)?,
+            None => OwnedMemory::from_bytes(&image::encode_source_png(
+                factory,
+                source,
+                size,
+                image::PngTarget::Clipboard,
+            )?)?,
         };
         Ok((dib, png))
     })
@@ -689,7 +699,7 @@ fn finish_image_write(
 
 fn prepare_heic(encoded: &[u8]) -> Result<(OwnedMemory, OwnedMemory)> {
     let frame = image::decode_heic(encoded)?;
-    let png = image::encode_png(&frame)?;
+    let png = image::encode_bgra_png(&frame, image::PngTarget::Clipboard)?;
     let mut dib = OwnedMemory::new(frame.dib_bytes())?;
     dib.with_bytes(|data| frame.write_dib(data))??;
     drop(frame);

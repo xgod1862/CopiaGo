@@ -52,7 +52,32 @@ fn choose_destination(
 pub(super) struct Choice {
     origin: Option<HistoryOrigin<HistoryRowId>>,
     epoch: u64,
+    session: u64,
+    start: SendStart,
     rx: mpsc::Receiver<Result<Option<Request<HistoryRowId>>, PrepareError>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Route {
+    Send,
+    Reconfirm,
+    Reject,
+}
+
+impl Choice {
+    fn route(&self, sender: &FileSender, online: bool, photos_enabled: bool) -> Route {
+        if self.epoch != sender.target_epoch || !photos_enabled {
+            Route::Reject
+        } else if online && self.session == sender.connection_serial {
+            Route::Send
+        } else if self.start == SendStart::Local {
+            Route::Reconfirm
+        } else {
+            // A received file may refer to private temporary storage, never
+            // offer it through the LAN fallback for local selections.
+            Route::Reject
+        }
+    }
 }
 
 impl FileSender {
@@ -67,7 +92,11 @@ impl FileSender {
 impl Host<'_> {
     /// Prompt for mixed sends and before the first verified media send. Keep
     /// the UI free while the worker pins sources and asks where they should go.
-    pub(super) fn ask_photo_destination(&mut self, request: &mut Request<HistoryRowId>) -> bool {
+    pub(super) fn ask_photo_destination(
+        &mut self,
+        request: &mut Request<HistoryRowId>,
+        start: SendStart,
+    ) -> bool {
         let photos = request
             .paths
             .iter()
@@ -98,6 +127,8 @@ impl Host<'_> {
         let choice = Choice {
             origin: request.origin.clone(),
             epoch: self.phone.sender.target_epoch,
+            session: self.phone.sender.connection_serial,
+            start,
             rx,
         };
         let wake = self.phone.sender.wake;
@@ -136,19 +167,30 @@ impl Host<'_> {
         let Some(choice) = &self.phone.sender.destination else {
             return;
         };
+        let route = choice.route(
+            &self.phone.sender,
+            self.phone.online(),
+            self.phone.settings.settings().save_photos,
+        );
+        if route == Route::Reconfirm && self.explorer.confirming() {
+            // Another interrupted recipient may be asking first. Keep this
+            // answer queued instead of dropping either selection.
+            return;
+        }
         let result = match choice.rx.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Err(PrepareError::WorkerExited),
         };
-        let unchanged = self.phone.online()
-            && self.phone.sender.target_epoch == choice.epoch
-            && self.phone.settings.settings().save_photos;
+        let start = choice.start;
         // start_file rechecks every history row, including standalone cards.
         self.phone.sender.destination = None;
         match result {
-            Ok(Some(request)) if unchanged => self.start_file(request, None, None),
-            Ok(Some(_)) => self.report_send(message!("连接或发送方式已变化，请重新选择文件")),
+            Ok(Some(request)) => match route {
+                Route::Send => self.start_file(request, None, start),
+                Route::Reconfirm => self.reconfirm_local_send(request),
+                Route::Reject => self.report_send(message!("连接或发送方式已变化，请重新选择文件")),
+            },
             Ok(None) => {}
             Err(error) => self.report_send(error.notice()),
         }
@@ -172,7 +214,12 @@ impl Host<'_> {
 
     /// Reuse V2 transfer, progress and receipt handling without staging any
     /// unencrypted image files or replacing the just-synced clipboard.
-    pub(in crate::gui) fn save_clip_photos(&mut self, images: Arc<[Arc<[u8]>]>, automatic: bool) {
+    pub(in crate::gui) fn save_clip_photos(
+        &mut self,
+        images: Arc<[Arc<[u8]>]>,
+        origin: Option<HistoryOrigin<HistoryRowId>>,
+    ) {
+        let automatic = origin.is_none();
         let settings = self.phone.settings.settings();
         if !settings.save_photos
             || (automatic
@@ -202,10 +249,49 @@ impl Host<'_> {
             .collect();
         let mut request = Request::new(None, names, Mode::Unified);
         request.auto_photos = automatic;
+        request.origin = origin;
         request.images = Some(images);
         request.save_photos = true;
-        self.start_file(request, None, None);
+        self.start_file(request, None, SendStart::Private);
     }
+}
+
+#[test]
+fn disconnect_reuses_only_explicit_local_sources_and_never_the_old_consent() {
+    let mut sender = FileSender::new(WindowWaker::default());
+    let (tx, rx) = mpsc::channel();
+    sender.destination = Some(Choice {
+        epoch: 0,
+        session: 0,
+        start: SendStart::Local,
+        origin: None,
+        rx,
+    });
+    assert!(
+        sender
+            .destination
+            .as_ref()
+            .unwrap()
+            .route(&sender, true, true)
+            == Route::Send
+    );
+    assert!(sender.disconnected().is_none());
+    sender.cancel_task("history_removed");
+    let mut choice = sender.destination.take().unwrap();
+    assert!(choice.route(&sender, false, true) == Route::Reconfirm);
+    assert!(choice.route(&sender, true, true) == Route::Reconfirm);
+    assert!(choice.route(&sender, true, false) == Route::Reject);
+    let request = Request::new(None, vec!["a.jpg".into(), "b.pdf".into()], Mode::Unified);
+    tx.send(Ok(Some(request.clone()))).unwrap();
+    assert_eq!(
+        choice.rx.try_recv().unwrap().unwrap().unwrap().paths,
+        request.paths
+    );
+    choice.start = SendStart::Private;
+    assert!(choice.route(&sender, false, true) == Route::Reject);
+    choice.start = SendStart::Local;
+    sender.switch_target(1);
+    assert!(choice.route(&sender, true, true) == Route::Reject);
 }
 
 #[test]
@@ -246,6 +332,8 @@ fn deleting_a_sibling_revokes_an_open_destination_even_without_a_status_row() {
     let (tx, rx) = mpsc::channel();
     sender.destination = Some(Choice {
         epoch: 0,
+        session: 0,
+        start: SendStart::Local,
         origin: request.origin.clone(),
         rx,
     });

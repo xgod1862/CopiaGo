@@ -16,7 +16,8 @@ use copiago_win::{
     tray::NotificationKind,
 };
 
-use crate::clipboard::{PhoneClip, PushQueueError, clip_kind, superseded};
+use crate::clipboard::{PhoneClip, PushQueueError, PushSource, clip_kind, superseded};
+use crate::file_task::HistoryOrigin;
 
 use super::{
     Host,
@@ -313,6 +314,7 @@ impl FileUi {
 #[derive(Default)]
 pub(super) struct PushTracker {
     photo_revision: u64,
+    manual_photo_revision: u64,
     last_observation: Option<Instant>,
     pending: HashMap<u64, PendingPush>,
 }
@@ -328,6 +330,50 @@ struct CopyTargets {
 /// Share the extra immutable PNG storage between phones. Only confirmed
 /// clipboard pushes may start an independent Photos task.
 type AlbumImages = std::sync::Arc<[std::sync::Arc<[u8]>]>;
+
+/// A clipboard ACK can arrive after the source entry was deleted. Pin every
+/// selected history revision through the follow-up save and its retries.
+#[derive(Clone)]
+struct PendingAlbum {
+    images: AlbumImages,
+    origin: Option<HistoryOrigin<HistoryRowId>>,
+}
+
+/// Capture all original members even when the optional Photos save is off.
+fn history_image_origin(
+    page: &copiago_ui::history::HistoryPage,
+    row: HistoryRowId,
+    count: usize,
+) -> Option<HistoryOrigin<HistoryRowId>> {
+    let rows = if count == 1 {
+        vec![row]
+    } else {
+        let ids = page.image_group(row);
+        if ids.len() != count {
+            return None;
+        }
+        ids.into_iter()
+            .map(|id| HistoryRowId { id, ..row })
+            .collect()
+    };
+    HistoryOrigin::capture(rows, |id| page.file_source_revision(id))
+}
+
+impl PendingAlbum {
+    fn capture(
+        page: &copiago_ui::history::HistoryPage,
+        row: Option<HistoryRowId>,
+        clip: &Clip,
+    ) -> Option<Self> {
+        let images = album_pngs(clip)?;
+        let origin = if let Some(row) = row {
+            Some(history_image_origin(page, row, images.len())?)
+        } else {
+            None
+        };
+        Some(Self { images, origin })
+    }
+}
 
 fn album_pngs(clip: &Clip) -> Option<AlbumImages> {
     match clip {
@@ -349,7 +395,7 @@ fn album_pngs(clip: &Clip) -> Option<AlbumImages> {
 }
 
 struct PendingPush {
-    album: Option<AlbumImages>,
+    album: Option<PendingAlbum>,
     kind: SyncKind,
     images: usize,
     row: Option<HistoryRowId>,
@@ -361,6 +407,10 @@ impl PushTracker {
     /// but it still supersedes images being prepared for that phone.
     pub(super) fn invalidate_images(&mut self) {
         self.last_observation = Some(Instant::now());
+    }
+
+    fn manual_photos_allowed(&self, key: i64, photos: &[(i64, u64)]) -> bool {
+        photos.contains(&(key, self.manual_photo_revision))
     }
 
     fn accepts_images(&self, at: Instant) -> bool {
@@ -378,6 +428,9 @@ impl PushTracker {
 
     pub(super) fn stop_photos(&mut self, only_auto: bool) {
         self.photo_revision = self.photo_revision.wrapping_add(1);
+        if !only_auto {
+            self.manual_photo_revision = self.manual_photo_revision.wrapping_add(1);
+        }
         for pending in self.pending.values_mut() {
             if !only_auto || pending.row.is_none() {
                 pending.album = None;
@@ -442,6 +495,15 @@ impl Host<'_> {
         );
     }
 
+    /// Capture per-phone consent before an asynchronous history conversion.
+    /// Enabling Photos later cannot grant storage permission retroactively.
+    fn history_photo_targets(&self) -> Vec<(i64, u64)> {
+        self.phones()
+            .filter(|p| p.online() && p.settings.settings().save_photos)
+            .map(|p| (p.key, p.pushes.manual_photo_revision))
+            .collect()
+    }
+
     fn retain_image_targets(&self, keys: &mut Vec<i64>, at: Instant) {
         keys.retain(|key| {
             self.phones()
@@ -456,7 +518,15 @@ impl Host<'_> {
     pub(super) fn observe_windows_copy(&mut self, sequence: u32, now: Instant) {
         self.clipboard.clipboard_changed();
         let record = self.phone.settings.settings().pc_history;
-        if !self.clipboard_sync.should_read_windows(sequence, record) {
+        if self.clipboard_sync.local_copy_waiting(sequence) {
+            for phone in std::iter::once(&mut self.phone).chain(self.peers.values_mut()) {
+                phone.outgoing.cancel_queued_image();
+            }
+        }
+        if !self
+            .clipboard_sync
+            .should_read_windows(sequence, record, now)
+        {
             return;
         }
         self.images.cancel(Operation::ReadWindows);
@@ -645,13 +715,16 @@ impl Host<'_> {
                     let save = kind == SyncKind::Image
                         && source.is_none()
                         && prefs.save_photos
-                        && (row.is_some()
-                            || (prefs.save_synced_photos
-                                && photos.contains(&(key, host.phone.pushes.photo_revision))));
+                        && if row.is_some() {
+                            host.phone.pushes.manual_photos_allowed(key, photos)
+                        } else {
+                            prefs.save_synced_photos
+                                && photos.contains(&(key, host.phone.pushes.photo_revision))
+                        };
                     if save && album.is_none() {
-                        album = album_pngs(&copy);
+                        album = PendingAlbum::capture(&host.history_page, row, &copy);
                     }
-                    host.enqueue(id, copy, kind, row);
+                    host.enqueue(id, copy, kind, row, source);
                     if save && let Some(push) = host.phone.pushes.pending.get_mut(&id) {
                         push.album = album.clone();
                     }
@@ -669,6 +742,7 @@ impl Host<'_> {
         clip: Clip,
         kind: SyncKind,
         row: Option<HistoryRowId>,
+        from_phone: Option<i64>,
     ) {
         let delivery = match &clip {
             Clip::OutboundFile {
@@ -678,10 +752,29 @@ impl Host<'_> {
         };
         let images = image_count(&clip);
         let manual = row.is_some() || delivery.is_some();
+        let source = if let Some(row) = row
+            && kind == SyncKind::Image
+        {
+            let Some(origin) = history_image_origin(&self.history_page, row, images.max(1)) else {
+                self.recipient_result(
+                    id,
+                    self.phone.key,
+                    Some(message!("历史记录已变化，请重新选择文件")),
+                );
+                return;
+            };
+            PushSource::Manual(Some(origin))
+        } else if manual {
+            PushSource::Manual(None)
+        } else if from_phone.is_some() {
+            PushSource::Relay
+        } else {
+            PushSource::Windows
+        };
         match self
             .phone
             .outgoing
-            .queue_push(clip, Some(id), manual, &self.phone.worker.commands)
+            .queue_push(clip, Some(id), source, &self.phone.worker.commands)
         {
             Ok(true) => {
                 self.phone.pushes.pending.insert(
@@ -748,39 +841,51 @@ impl Host<'_> {
             return;
         }
         self.images.cancel(Operation::SendHistory);
-        if !self.any_online() {
-            if row.source == Source::Pc
-                && let Some(entry) = self.history_page.entry(row)
-                && entry.kind == "pc_files"
-            {
-                let files = entry
-                    .files
-                    .iter()
-                    .map(|item| item.local.clone())
-                    .collect::<Option<Vec<_>>>();
-                let Some(files) = files.filter(|files| !files.is_empty()) else {
-                    self.report_send(message!("找不到原文件，请重新选择文件"));
-                    return;
-                };
-                let Some(origin) = self.file_origin([row]) else {
-                    return;
-                };
-                self.images.submit(
-                    Operation::SendHistory,
-                    move || {
-                        files
-                            .into_iter()
-                            .map(|f| f.pin())
-                            .collect::<io::Result<_>>()
-                            .and_then(|pins| crate::gui::file_send::pinned_files(pins, origin))
-                    },
-                    move |host, request, _| match request {
-                        Ok(request) => host.confirm_local_request(request),
-                        Err(_) => host.report_send(message!("文件已更改，请重新选择文件")),
-                    },
-                );
+        self.images.cancel(Operation::SelectFiles);
+        if row.source == Source::Pc
+            && let Some(entry) = self.history_page.entry(row)
+            && entry.kind == "pc_files"
+        {
+            // Use the history identities even when a phone is still online.
+            // Otherwise a replaced path could be pinned only after disconnect.
+            let files = entry
+                .files
+                .iter()
+                .map(|item| item.local.clone())
+                .collect::<Option<Vec<_>>>();
+            let Some(files) = files.filter(|files| !files.is_empty()) else {
+                self.report_send(message!("找不到原文件，请重新选择文件"));
                 return;
-            }
+            };
+            let Some(origin) = self.file_origin([row]) else {
+                return;
+            };
+            let targets = self.file_targets();
+            self.images.submit(
+                Operation::SelectFiles,
+                move || {
+                    files
+                        .into_iter()
+                        .map(|f| f.pin())
+                        .collect::<io::Result<_>>()
+                        .and_then(|pins| crate::gui::file_send::pinned_files(pins, origin))
+                },
+                move |host, request, _| match request {
+                    Ok(mut request) if host.check_file_history(&request) => {
+                        if targets.is_empty() || targets != host.file_targets() {
+                            host.confirm_local_request(request);
+                        } else {
+                            request.row = host.peers.is_empty().then_some(row);
+                            host.prepare_files(request);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => host.report_send(message!("文件已更改，请重新选择文件")),
+                },
+            );
+            return;
+        }
+        if !self.any_online() {
             diagnostic::event(format_args!(
                 "event=history_send_failed stage=preflight reason=disconnected"
             ));
@@ -801,6 +906,7 @@ impl Host<'_> {
             .file_revision(row)
             .or_else(|| self.history_page.image_revision(row));
         let mut image_targets = targets.clone();
+        let photos = self.history_photo_targets();
         let send_image = move |host: &mut Host<'_>, clip, _| {
             if revision.is_none()
                 || host
@@ -819,7 +925,7 @@ impl Host<'_> {
                 host.report_send(message!("已有更新的复制内容，图片未发送"));
                 return;
             }
-            host.send_history_clip(row, clip, image_targets);
+            host.send_history_clip(row, clip, image_targets, &photos);
         };
         let clip = match self.history.get(row.id) {
             Err(err) => {
@@ -829,10 +935,6 @@ impl Host<'_> {
                     err.raw_os_error()
                 ));
                 Err(message!("无法读取这条历史"))
-            }
-            Ok(Some(StoredClip::PcFiles(paths))) if row.source == Source::Pc => {
-                self.prepare_files(Some(row), paths);
-                return;
             }
             Ok(Some(StoredClip::Saved(file))) if row.source == Source::Pc => {
                 self.images.submit(
@@ -861,7 +963,7 @@ impl Host<'_> {
             }
             _ => Err(message!("无法读取这条历史")),
         };
-        self.send_history_clip(row, clip, targets);
+        self.send_history_clip(row, clip, targets, &[]);
     }
 
     fn send_history_clip(
@@ -869,11 +971,12 @@ impl Host<'_> {
         row: HistoryRowId,
         clip: Result<Clip, Message>,
         targets: Vec<i64>,
+        photos: &[(i64, u64)],
     ) {
         match clip {
             Ok(clip) => {
                 let kind = clip_kind(&clip);
-                self.broadcast_to(clip, kind, Some(row), None, targets);
+                self.broadcast_to_with_album(clip, kind, Some(row), None, targets, photos);
             }
             Err(notice) => {
                 diagnostic::event(format_args!(
@@ -962,8 +1065,8 @@ impl Host<'_> {
                     let notice = message!("已发送{kind}到 iPhone", kind = push_name(kind, images));
                     self.set_status(notice, StatusTone::Success);
                 }
-                if let Some(images) = album {
-                    self.save_clip_photos(images, row.is_none());
+                if let Some(album) = album {
+                    self.save_clip_photos(album.images, album.origin);
                 }
             }
             Err(error) => {
@@ -1189,9 +1292,10 @@ impl Host<'_> {
                 let prepare_time = preparing.elapsed();
                 let thumbnail = match &mut staged {
                     Ok(image) if record && uti == "public.heic" && bytes.len() <= history::MAX_ITEM_BYTES => {
-                        image.with_png(|png| {
-                            history_preview(png, history::THUMBNAIL_WIDTH, history::THUMBNAIL_HEIGHT)
-                        }).and_then(|result| result)
+                        match image.thumbnail_png(history::THUMBNAIL_WIDTH, history::THUMBNAIL_HEIGHT) {
+                            Err(ClipboardError::ImageTooLarge) => Ok(Vec::new()),
+                            result => result.map_err(io::Error::other),
+                        }
                     }
                     Ok(_) | Err(ClipboardError::Win32(_)) => prepare_thumbnail(bytes, record),
                     _ => Ok(Vec::new()),
@@ -2289,6 +2393,10 @@ fn push_error(error: PasteboardError, kind: SyncKind) -> Message {
         PasteboardError::PushBusy => message!("待发送的内容过多，已暂停发送。请稍后再试"),
         PasteboardError::FileCancelled => message!("已取消发送"),
         PasteboardError::FileSuperseded => message!("手机剪贴板已变化，请重新发送"),
+        PasteboardError::ImageSuperseded => message!("已有更新的复制内容，图片未发送"),
+        PasteboardError::ImageCheckFailed => {
+            message!("无法核对 iPhone 剪贴板，图片未发送。请解锁手机后重试")
+        }
         PasteboardError::ImageGroupUnconfirmed => {
             message!("无法确认 iPhone 已收到全部图片。请先核对手机剪贴板，再重试或改用「发送文件」")
         }
@@ -2484,6 +2592,65 @@ fn photo_saves_preserve_the_whole_normalized_batch_in_order() {
 }
 
 #[test]
+fn clipboard_album_retries_follow_only_the_selected_history_rows() {
+    use copiago_core::clip::ImageItem;
+    use copiago_ui::history::HistoryPage;
+    let list = |ids: &[i64]| HistoryList {
+        enabled: true,
+        entries: ids
+            .iter()
+            .map(|&id| history::Entry {
+                id,
+                kind: "image".into(),
+                image_group: if id <= 2 { 42 } else { 0 },
+                ..history::Entry::default()
+            })
+            .collect(),
+    };
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_entries(HistoryList::default(), list(&[3, 2, 1]));
+    let row = |id| HistoryRowId {
+        source: Source::Pc,
+        id,
+    };
+    let image = Clip::Image {
+        bytes: vec![1],
+        uti: "public.png".into(),
+    };
+    let group = Clip::Images(vec![
+        ImageItem {
+            bytes: vec![2],
+            uti: "public.png".into()
+        };
+        2
+    ]);
+    let origin = |id, clip| {
+        PendingAlbum::capture(&page, Some(row(id)), clip)
+            .unwrap()
+            .origin
+            .unwrap()
+    };
+    let single = origin(3, &image);
+    let member = origin(2, &image);
+    let both = origin(2, &group);
+    assert!(
+        PendingAlbum::capture(&page, None, &image)
+            .unwrap()
+            .origin
+            .is_none()
+    );
+    page.set_entries(HistoryList::default(), list(&[3, 2]));
+    assert!(single.current(|r| page.file_source_revision(r)));
+    assert!(member.current(|r| page.file_source_revision(r)));
+    assert!(!both.current(|r| page.file_source_revision(r)));
+    assert!(PendingAlbum::capture(&page, Some(row(2)), &group).is_none());
+    page.set_entries(HistoryList::default(), list(&[2]));
+    page.set_entries(HistoryList::default(), list(&[3, 2, 1]));
+    assert!(!single.current(|r| page.file_source_revision(r)));
+    assert!(!both.current(|r| page.file_source_revision(r)));
+}
+
+#[test]
 fn revoking_group_saves_does_not_revoke_screenshots_and_reenable_cannot_revive_old_reads() {
     let mut tracker = PushTracker::default();
     let revision = tracker.photo_revision;
@@ -2491,7 +2658,10 @@ fn revoking_group_saves_does_not_revoke_screenshots_and_reenable_cannot_revive_o
         tracker.pending.insert(
             id,
             PendingPush {
-                album: Some([std::sync::Arc::from([1u8])].into()),
+                album: Some(PendingAlbum {
+                    images: [std::sync::Arc::from([1u8])].into(),
+                    origin: None,
+                }),
                 images,
                 kind: SyncKind::Image,
                 row: None,
@@ -2518,4 +2688,17 @@ fn an_unpublished_phone_offer_only_invalidates_that_recipient() {
     assert!(!a.accepts_images(copied));
     assert!(b.accepts_images(copied));
     assert!(a.accepts_images(Instant::now()));
+}
+
+#[test]
+fn enabling_photos_during_manual_conversion_cannot_grant_consent() {
+    let mut tracker = PushTracker::default();
+    let allowed = [(1, tracker.manual_photo_revision)];
+    assert!(!tracker.manual_photos_allowed(1, &[]));
+    assert!(!tracker.manual_photos_allowed(2, &allowed));
+    tracker.stop_photos(true);
+    assert!(tracker.manual_photos_allowed(1, &allowed));
+    tracker.stop_photos(false);
+    assert!(!tracker.manual_photos_allowed(1, &allowed));
+    assert!(tracker.manual_photos_allowed(1, &[(1, tracker.manual_photo_revision)]));
 }

@@ -22,6 +22,7 @@ fn row(state: RowState) -> Row {
     Row {
         local_file: None,
         name: "a.pdf".into(),
+        photos: false,
         size: 10,
         state,
         reason: None,
@@ -991,4 +992,55 @@ fn group_uses_only_live_siblings_and_moves_the_footer_after_deletion() {
         pc(2),
         ImageGroupAction::Originals
     )));
+}
+
+#[test]
+fn new_phone_is_not_a_recipient_of_an_existing_selection() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.pick_recipients("files".into(), vec![1, 2]);
+    assert_eq!(page.recipient_keys(), Some([1, 2].as_slice()));
+    page.dismiss_overlay();
+    assert_eq!(page.recipient_keys(), None);
+}
+
+#[test]
+fn explorer_send_exposes_task_hidden_by_phone_or_text_filter() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    page.set_filters(Filter::Phone, Some(ContentFilter::Text));
+    page.device = Some(42);
+    page.show_file_tasks();
+    assert!(page.shows_files_from(Source::Pc));
+    assert!(page.device.is_none());
+    page.set_filters(Filter::Pc, None);
+    page.show_file_tasks();
+    assert_eq!(page.filter(), Filter::Pc);
+}
+
+#[test]
+fn clearing_one_phone_only_revokes_its_forwarded_file_sources() {
+    let mut page = HistoryPage::new(Language::ZhCn);
+    let mut phone = history(&[1, 2], true);
+    for entry in &mut phone.entries {
+        entry.kind = "file".into();
+        entry.device_key = entry.id;
+    }
+    let mut pc = history(&[3], true);
+    pc.entries[0].kind = "pc_files".into();
+    page.set_entries(phone, pc);
+    page.device = Some(1);
+    let row = HistoryRowId {
+        id: 1,
+        source: Source::Phone,
+    };
+    assert!(page.file_source_revision(row).is_some());
+    assert_eq!(page.cleared_file_sources(Source::Phone), [row]);
+    assert_eq!(
+        page.cleared_file_sources(Source::Pc),
+        [HistoryRowId {
+            id: 3,
+            source: Source::Pc
+        }]
+    );
+    page.set_entries(HistoryList::default(), HistoryList::default());
+    assert!(page.file_source_revision(row).is_none());
 }

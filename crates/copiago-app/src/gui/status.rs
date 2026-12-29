@@ -393,6 +393,7 @@ impl Host<'_> {
             self.file_disconnected();
             if matches!(previous, ConnectionPhase::Connected { .. }) {
                 self.phone.pushes.invalidate_images();
+                self.phone.outgoing.cancel_queued_image();
                 self.interrupt_broadcasts();
                 self.images.cancel_phone(self.phone.key);
                 if !self.peers.values().any(super::phones::Phone::online) {

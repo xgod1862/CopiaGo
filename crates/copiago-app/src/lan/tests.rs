@@ -3,6 +3,7 @@ use std::{io::Cursor, sync::mpsc};
 
 fn network() -> Network {
     Network {
+        luid: 13,
         address: Ipv4Addr::new(192, 168, 22, 1),
         prefix: 24,
     }
@@ -27,7 +28,53 @@ fn only_confirmed_private_subnet_is_allowed() {
     }
     let ctrl = Control::default();
     ctrl.cancel();
-    assert!(run(network(), payload(), ctrl, mpsc::channel().0, false).is_err());
+    assert!(
+        run(network(), payload(), ctrl, mpsc::channel().0, false, || {
+            true
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn shared_address_must_belong_only_to_the_selected_interface() {
+    let selected = network();
+    let other = Network {
+        luid: 18,
+        ..selected
+    };
+    let current = |candidates| {
+        Network::unambiguous(candidates)
+            .into_iter()
+            .any(|(_, n)| n == selected)
+    };
+    let wifi = (Some("Wi-Fi".to_owned()), selected);
+    assert!(current(vec![wifi.clone()]));
+    assert!(!current(vec![(Some("Wi-Fi".to_owned()), other)]));
+    assert!(!current(vec![
+        wifi.clone(),
+        (Some("Ethernet".to_owned()), other)
+    ]));
+    assert!(!current(vec![
+        wifi.clone(),
+        (
+            None,
+            Network {
+                prefix: 32,
+                ..other
+            }
+        )
+    ]));
+    assert!(current(vec![
+        wifi,
+        (
+            None,
+            Network {
+                address: Ipv4Addr::new(10, 0, 0, 1),
+                ..other
+            }
+        )
+    ]));
 }
 
 fn payload() -> Download<Cursor<Vec<u8>>> {
@@ -50,6 +97,151 @@ fn round_trip(session: &mut Session, peer: Ipv4Addr, request: &str) -> String {
     let mut result = String::new();
     client.read_to_string(&mut result).unwrap();
     result
+}
+
+#[test]
+fn full_get_interrupted_after_one_block_then_range_resume_reports_sent() {
+    let (tx, rx) = mpsc::channel();
+    let mut session =
+        Session::new("192.168.22.1:38721".into(), Control::default(), tx, false).unwrap();
+    let peer = Ipv4Addr::new(192, 168, 22, 23);
+    session.owner = Some(peer);
+    session.approved = true;
+    let mut file = Download {
+        name: "large.bin".to_owned(),
+        size: 131072,
+        // Stop the source after one block for a deterministic interruption
+        // independent of the OS's TCP send buffer and close timing.
+        file: Cursor::new(vec![b'a'; 65536]),
+    };
+    for resume in [false, true] {
+        let range = if resume {
+            "Range: bytes=65536-\r\n"
+        } else {
+            ""
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        write!(
+            client,
+            "GET {}/file HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\n{range}\r\n",
+            session.root, session.host, session.cookie
+        )
+        .unwrap();
+        let received = std::thread::spawn(move || {
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            reply
+        });
+        let result = session.serve(peer, listener.accept().unwrap().0, &mut file);
+        let reply = received.join().unwrap();
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert_eq!(rx.try_recv(), Ok(Event::Sending));
+        if !resume {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            assert!(headers.starts_with("HTTP/1.1 200"));
+            assert_eq!(body, "a".repeat(65536));
+            assert_eq!(rx.try_recv(), Ok(Event::Waiting));
+            assert!(session.accept_until.is_none());
+            file.file.get_mut().resize(131072, b'b');
+        } else {
+            result.unwrap();
+            assert!(headers.contains("Content-Range: bytes 65536-131071/131072"));
+            assert_eq!(body, "b".repeat(65536));
+            assert_eq!(rx.try_recv(), Ok(Event::Sent));
+            assert!(session.accept_until.unwrap() <= Instant::now() + RETRY_GRACE);
+        }
+    }
+}
+
+#[test]
+fn interrupted_full_download_can_finish_with_a_suffix_over_tcp() {
+    let (tx, rx) = mpsc::channel();
+    let mut session =
+        Session::new("192.168.22.1:38721".into(), Control::default(), tx, false).unwrap();
+    let peer = Ipv4Addr::new(192, 168, 22, 23);
+    session.owner = Some(peer);
+    session.approved = true;
+    // The first socket accepts four bytes from a larger write, then closes.
+    let mut partial = [0; 4];
+    assert!(
+        session
+            .send_body(&mut &mut partial[..], &mut payload(), 0..8)
+            .is_err()
+    );
+    assert_eq!(&partial, b"abcd");
+    assert!(!session.sent && session.accept_until.is_none());
+    assert!(rx.try_recv().is_err());
+    let request = format!(
+        "GET {}/file HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nRange: bytes=4-\r\n\r\n",
+        session.root, session.host, session.cookie
+    );
+    let reply = round_trip(&mut session, peer, &request);
+    assert!(reply.contains("Content-Range: bytes 4-7/8") && reply.ends_with("efgh"));
+    assert_eq!(rx.try_recv(), Ok(Event::Sending));
+    assert_eq!(rx.try_recv(), Ok(Event::Sent));
+    assert!(session.accept_until.unwrap() <= Instant::now() + RETRY_GRACE);
+}
+
+#[test]
+fn interrupted_writes_never_count_missing_bytes_or_announce_completion() {
+    let (tx, rx) = mpsc::channel();
+    let mut session = Session::new("test".into(), Control::default(), tx, false).unwrap();
+    let mut partial = [0; 3];
+    assert!(
+        session
+            .send_body(&mut &mut partial[..], &mut payload(), 0..8)
+            .is_err()
+    );
+    session
+        .send_body(&mut io::sink(), &mut payload(), 4..8)
+        .unwrap();
+    assert!(!session.sent && session.accept_until.is_none()); // byte 3 still missing
+    // The next interrupted request overlaps the complete suffix. It must
+    // not start the retry grace while a browser still needs to reconnect.
+    let mut partial = [0; 5];
+    assert!(
+        session
+            .send_body(&mut &mut partial[..], &mut payload(), 0..8)
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+    session
+        .send_body(&mut io::sink(), &mut payload(), 5..8)
+        .unwrap();
+    assert_eq!(rx.try_recv(), Ok(Event::Sent));
+}
+
+#[test]
+fn approved_page_points_to_files_without_claiming_download_success() {
+    for (english, guide) in [(true, "Files app"), (false, "「文件」App")] {
+        let mut response = Vec::new();
+        http::page(
+            &mut response,
+            "/demo",
+            english,
+            Some("123456"),
+            false,
+            false,
+        )
+        .unwrap();
+        let waiting = std::str::from_utf8(&response).unwrap();
+        assert!(waiting.contains(r#"href="/demo""#));
+        assert!(waiting.contains(if english {
+            "Refresh status"
+        } else {
+            "刷新状态"
+        }));
+        assert!(!waiting.contains("/file"));
+        response.clear();
+        http::page(&mut response, "/demo", english, None, true, false).unwrap();
+        let html = String::from_utf8(response).unwrap();
+        assert!(html.contains(guide) && html.contains("Safari"));
+        assert!(!html.contains("已保存") && !html.contains("was saved"));
+    }
 }
 
 #[test]

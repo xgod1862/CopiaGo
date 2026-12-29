@@ -601,3 +601,107 @@ async fn clipboard_image_can_travel_without_a_temporary_file() {
     result.unwrap();
     assert_eq!(batch.final_download_result(), Some(SaveResult::Saved));
 }
+
+#[tokio::test]
+async fn files_override_retries_only_the_failed_photo_with_its_own_receipt() {
+    let batch = Batch::new(vec![
+        "clip.JPG".into(),
+        "clip (2).mp4".into(),
+        "doc.pdf".into(),
+    ])
+    .unwrap()
+    .with_photos();
+    for attempt in 0..2 {
+        let active = if attempt == 0 {
+            batch.clone()
+        } else {
+            assert!(batch.retry(1).unwrap().to_photos(1));
+            assert!(batch.retry_as_file(0).is_none());
+            assert!(batch.retry_as_file(2).is_none());
+            batch.retry_as_file(1).unwrap()
+        };
+        let (pc, mut phone) = tunnel();
+        let (session, url) = prepare(&pc, &active).await;
+        let client = async {
+            let items = manifest(&mut phone, &url).await;
+            assert_eq!(items.len(), if attempt == 0 { 3 } else { 1 });
+            for (item, index) in items.iter().zip(active.indices()) {
+                assert_eq!(item["id"], index + 1);
+                if attempt == 1 {
+                    assert_eq!(index, 1);
+                    assert_eq!(item["name"], "clip (2).mp4");
+                    assert_eq!(item["destination"], "files");
+                }
+                assert!(
+                    get(&mut phone, item["download"].as_str().unwrap(), None).await == data(index)
+                );
+                let report = match (attempt, index) {
+                    (0, 0) => "photos",
+                    (0, 1) => "failed",
+                    _ => "saved",
+                };
+                get(&mut phone, item["receipt"].as_str().unwrap(), Some(report)).await;
+            }
+        };
+        let mut progress = |_| {};
+        tokio::join!(session.run(1, &mut progress), client)
+            .0
+            .unwrap();
+        active.cancel();
+        if attempt == 0 {
+            assert_eq!(batch.items[1].result(), ItemResult::SaveFailed);
+        } else {
+            assert!(
+                active
+                    .results()
+                    .all(|(_, result)| result == ItemResult::Saved)
+            );
+            assert!(active.to_photos(0));
+            assert!(!active.to_photos(1));
+            assert!(active.retry_as_file(1).is_none());
+        }
+    }
+}
+
+#[test]
+fn only_a_confirmed_override_can_send_a_clipboard_png_to_files() {
+    let batch = Batch::new(vec!["test.png".into(), "other.pdf".into()]).unwrap();
+    let bytes: Arc<[u8]> = Arc::from(&b"\x89PNG\r\n\x1a\nimage"[..]);
+    assert!(batch.png(0, bytes.clone()).is_none());
+    let photos = batch.with_photos();
+    assert!(photos.retry_as_file(0).is_none());
+    assert!(photos.items[0].receipt.begin_final_write());
+    photos.cancel();
+    assert!(photos.retry_as_file(1).is_none());
+    assert!(photos.retry_as_file(2).is_none());
+    let as_file = photos.retry_as_file(0).unwrap();
+    assert!(as_file.png(0, bytes.clone()).is_some());
+    assert!(!as_file.to_photos(0));
+    as_file.reject(0);
+    as_file.cancel();
+    assert_eq!(as_file.items[0].result(), ItemResult::Failed);
+    assert!(as_file.has_unconfirmed_photos());
+    assert!(as_file.retry_as_file(0).is_none());
+    let retry = as_file.retry(0).unwrap();
+    assert!(!retry.to_photos(0));
+    assert!(retry.has_unconfirmed_photos());
+    assert!(retry.png(0, bytes).is_some());
+    assert!(retry.png(0, Arc::from(&b"non-png"[..])).is_none());
+}
+
+#[test]
+fn interrupted_override_does_not_claim_the_photo_ack_for_files() {
+    let album = Batch::new(vec!["photo.jpg".into()]).unwrap().with_photos();
+    album.items[0].receipt.mark_sent();
+    album.cancel();
+    assert_eq!(album.items[0].result(), ItemResult::SaveUnconfirmed);
+    let files = album.retry_as_file(0).unwrap();
+    files.cancel();
+    assert_eq!(files.items[0].result(), ItemResult::Pending);
+    assert!(files.has_unconfirmed_photos());
+    let retry = files.retry(0).unwrap();
+    retry.reject(0);
+    retry.cancel();
+    assert_eq!(retry.items[0].result(), ItemResult::Failed);
+    assert!(retry.has_unconfirmed_photos());
+}

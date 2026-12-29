@@ -26,7 +26,19 @@ const HEADER: f32 = 40.0;
 const LINE: f32 = 18.0;
 const ROW: f32 = 50.0;
 const SLOT: f32 = 92.0;
+const FILES_BUTTON: f32 = 80.0;
 const ICON: f32 = 30.0;
+
+#[test]
+fn files_retry_caption_fits_both_languages() -> Result<()> {
+    let measure = TextMeasurer::new()?;
+    for language in [Language::ZhCn, Language::En] {
+        let width = measure.width(&tr!(language, "改发文件"), Font::Regular, 12.5)?;
+        // Neutral buttons reserve 8 DIPs on either side for the inset.
+        assert!(width <= FILES_BUTTON - 16.0, "{language:?}: {width}");
+    }
+    Ok(())
+}
 
 /// Everything that decides the card's geometry. A change here rebuilds the card.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +116,7 @@ struct RowVisual {
     slot_key: SlotKey,
     percent: Option<FadeLabel>,
     button: Option<Button>,
+    files_button: Option<Button>,
     bar: Bar,
     bar_shown: bool,
 }
@@ -307,19 +320,35 @@ impl CardVisual {
     pub(super) fn buttons(&mut self) -> impl Iterator<Item = (HistoryTarget, &mut Button)> {
         let target = self.action_target();
         let card = self.card_id;
+        let task = self.task;
         self.action
             .iter_mut()
             .map(move |button| (target, button))
-            .chain(
-                self.rows
+            .chain(self.rows.iter_mut().enumerate().flat_map(move |(i, row)| {
+                row.files_button
                     .iter_mut()
-                    .enumerate()
-                    .filter_map(move |(i, row)| {
+                    .map(move |button| {
+                        (
+                            HistoryTarget::Action(HistoryAction::RetryAsFile(task, i)),
+                            button,
+                        )
+                    })
+                    .chain(
                         row.button
-                            .as_mut()
-                            .map(|button| (HistoryTarget::CardRow(card, i), button))
-                    }),
-            )
+                            .iter_mut()
+                            .map(move |button| (HistoryTarget::CardRow(card, i), button)),
+                    )
+            }))
+    }
+
+    /// A changed destination affects the title, local link bounds and space
+    /// reserved for actions. Rebuild those rows even when height is unchanged.
+    pub(super) fn matches_rows(&self, card: &Card) -> bool {
+        self.rows.len() == card.rows.len()
+            && self.rows.iter().enumerate().all(|(i, visual)| {
+                visual.name == card.rows[i].name
+                    && visual.files_button.is_some() == card.offers_file_retry(i)
+            })
     }
 
     /// Bounds of a button in the card's parent coordinates.
@@ -468,7 +497,22 @@ impl RowVisual {
             &extension,
         )?;
         let text_x = PAD + ICON + 10.0;
-        let text_width = WIDTH - PAD - SLOT - 8.0 - text_x;
+        let mut text_width = WIDTH - PAD - SLOT - 8.0 - text_x;
+        let files_button = if card.offers_file_retry(index) {
+            text_width -= FILES_BUTTON + 4.0;
+            let button = Button::text(
+                scene,
+                Rect::new(text_x + text_width + 8.0, top + 10.0, FILES_BUTTON, 26.0),
+                ButtonStyle::Neutral,
+                &tr!(language, "改发文件"),
+                scene.theme(),
+            )?
+            .with_enabled(card.can_act)?;
+            parent.Children()?.InsertAtTop(button.visual())?;
+            Some(button)
+        } else {
+            None
+        };
         let title = label(
             scene,
             parent,
@@ -524,6 +568,7 @@ impl RowVisual {
             slot_key: SlotKey::Text(String::new()),
             percent: None,
             button: None,
+            files_button,
             bar,
             bar_shown: false,
         };
@@ -551,6 +596,9 @@ impl RowVisual {
             detail_color(scene, row.state),
             !ticking,
         )?;
+        if let Some(button) = &mut self.files_button {
+            button.set_enabled(animator, card.can_act)?;
+        }
         self.paint_slot(scene, animator, card, index, row, language, true)?;
         self.paint_bar(animator, row)
     }
@@ -785,6 +833,14 @@ impl CardVisual {
             hits.push((button.bounds().translated(origin), self.action_target()));
         }
         for (index, row) in self.rows.iter().enumerate() {
+            if let Some(button) = &row.files_button
+                && button.enabled()
+            {
+                hits.push((
+                    button.bounds().translated(origin),
+                    HistoryTarget::Action(HistoryAction::RetryAsFile(self.task, index)),
+                ));
+            }
             if let Some(rect) = row.button_rect()
                 && row.button.as_ref().is_some_and(Button::enabled)
             {
@@ -810,6 +866,19 @@ impl CardVisual {
             ));
         }
         for (index, row) in self.rows.iter().enumerate() {
+            if let Some(button) = &row.files_button {
+                controls.push((
+                    HistoryTarget::Action(HistoryAction::RetryAsFile(self.task, index)),
+                    format!(
+                        "{} · {} · {}",
+                        tr!(language, "改发文件"),
+                        index + 1,
+                        row.name
+                    ),
+                    button.bounds().translated(origin),
+                    button.enabled(),
+                ));
+            }
             if let (Some(rect), Some(SlotKey::Action(caption))) =
                 (row.button_rect(), Some(&row.slot_key))
             {

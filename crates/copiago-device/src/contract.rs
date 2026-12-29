@@ -104,12 +104,72 @@ pub struct FileProgress {
     pub total_bytes: u64,
 }
 
+/// An explicit image send survives a pause, but never a newer copy. The host
+/// keeps a clone so a superseded image can be revoked even in a device queue.
+#[derive(Clone)]
+pub struct PushGuard {
+    pub epoch: Option<crate::SyncEpoch>,
+    pub(crate) queued_at: std::time::Instant,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+}
+
+impl PushGuard {
+    const SUPERSEDED: u8 = 1;
+    const WITHDRAWN: u8 = 2;
+
+    pub fn automatic(epoch: crate::SyncEpoch) -> Self {
+        Self {
+            epoch: Some(epoch),
+            queued_at: std::time::Instant::now(),
+            cancelled: None,
+        }
+    }
+
+    pub fn image(epoch: Option<crate::SyncEpoch>) -> Self {
+        Self {
+            epoch,
+            queued_at: std::time::Instant::now(),
+            cancelled: Some(Default::default()),
+        }
+    }
+
+    pub fn cancel_image(&self) {
+        if let Some(flag) = &self.cancelled {
+            flag.store(Self::SUPERSEDED, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The source was deleted or its permission was withdrawn. Do not report
+    /// a newer clipboard copy as the reason in this case.
+    pub fn withdraw_image(&self) {
+        if let Some(flag) = &self.cancelled {
+            flag.store(Self::WITHDRAWN, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancellation().is_some()
+    }
+
+    pub(crate) fn cancellation(&self) -> Option<PasteboardError> {
+        match self
+            .cancelled
+            .as_ref()?
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            Self::SUPERSEDED => Some(PasteboardError::ImageSuperseded),
+            Self::WITHDRAWN => Some(PasteboardError::FileCancelled),
+            _ => None,
+        }
+    }
+}
+
 /// Commands the host sends to the device worker.
 pub enum DeviceCommand {
     /// The optional host-supplied id is echoed on success, rejection and disconnect.
     Push(Clip, Option<u64>),
-    /// Like Push, but revoked by any subsequent pause, including a short one.
-    AutoPush(Clip, Option<u64>, crate::SyncEpoch),
+    /// Automatic copies are revoked by pause. Images also check for a newer copy.
+    GuardedPush(Clip, Option<u64>, PushGuard),
     /// The host-supplied id is echoed by progress and the terminal result.
     FetchOffer {
         offer: FileOffer,
@@ -130,10 +190,10 @@ pub enum DeviceCommand {
 }
 
 impl DeviceCommand {
-    pub(crate) fn into_push(self) -> (Clip, Option<u64>, Option<crate::SyncEpoch>) {
+    pub(crate) fn into_push(self) -> (Clip, Option<u64>, Option<PushGuard>) {
         match self {
             Self::Push(clip, id) => (clip, id, None),
-            Self::AutoPush(clip, id, epoch) => (clip, id, Some(epoch)),
+            Self::GuardedPush(clip, id, guard) => (clip, id, Some(guard)),
             _ => unreachable!("not a push"),
         }
     }

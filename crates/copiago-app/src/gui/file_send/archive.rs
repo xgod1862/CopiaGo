@@ -89,7 +89,10 @@ pub(super) fn prepare(
         } else {
             MAX_OUTBOUND_BYTES as u64 - overhead
         };
-        let (file, stamp) = open_local(path, limit, force_stream).inspect_err(|err| {
+        // ZIP entries must keep the same write/delete protection as raw
+        // downloads, including while earlier entries are being copied. Size
+        // and last-write time alone cannot detect every concurrent edit.
+        let (file, stamp) = open_local(path, limit, !direct).inspect_err(|err| {
             diagnostic::event(format_args!(
                 "event=file_push id={id} stage=open item={} small_tunnel={small_tunnel} result={err:?}",
                 index + 1

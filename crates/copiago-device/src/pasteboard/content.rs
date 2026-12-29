@@ -417,12 +417,20 @@ fn is_file_like(uti: &str) -> bool {
         || uti.starts_with("public.zip")
 }
 
+/// A failed representation can fall back to the original HEIC. A later
+/// pasteboard change invalidates every representation, including the HEIC.
+enum HeicAlternative {
+    Selected(Clip),
+    Changed,
+    Unconfirmed { timed_out: bool },
+}
+
 async fn heic_alternate(
     backend: &mut impl PasteboardBackend,
     item: &Item,
     change: &PasteboardChange,
     trace: &mut ImageTrace,
-) -> Option<Clip> {
+) -> Option<HeicAlternative> {
     let mut candidates = HEIC_ALTERNATIVES
         .into_iter()
         .filter(|uti| item.declares(uti))
@@ -431,13 +439,15 @@ async fn heic_alternate(
     candidates.peek()?;
     let result = timeout(ALTERNATE_TIMEOUT, async {
         trace.fallback = "metadata_failed";
-        let mut current = backend.alternate_listing().await.ok()?;
+        let Ok(mut current) = backend.alternate_listing().await else {
+            return Some(HeicAlternative::Unconfirmed { timed_out: false });
+        };
         if current.change.as_ref() != Some(change) {
             trace.fallback = "changed";
-            return None;
+            return Some(HeicAlternative::Changed);
         }
         trace.fallback = "unavailable";
-        while let Some(uti) = candidates.next() {
+        for uti in candidates {
             if !current.item_at(item.index)?.permits_alternate(uti) {
                 *trace.candidate(uti) = Alternative::Skipped;
                 continue;
@@ -460,16 +470,16 @@ async fn heic_alternate(
                         None
                     }
                 };
-            if bytes.is_none() && candidates.peek().is_none() {
-                break;
-            }
             // A RESOLVE DATA reply does not carry the change ID. Check it again
-            // before accepting these bytes or resolving the next representation.
+            // even after the last failed resolve, before using the original HEIC.
             trace.fallback = "metadata_failed";
-            current = backend.alternate_listing().await.ok()?;
+            let Ok(listing) = backend.alternate_listing().await else {
+                return Some(HeicAlternative::Unconfirmed { timed_out: false });
+            };
+            current = listing;
             if current.change.as_ref() != Some(change) {
                 trace.fallback = "changed";
-                return None;
+                return Some(HeicAlternative::Changed);
             }
             trace.fallback = "unavailable";
             if let Some(bytes) = bytes
@@ -477,10 +487,10 @@ async fn heic_alternate(
             {
                 *trace.candidate(uti) = Alternative::Selected;
                 trace.fallback = "selected";
-                return Some(Clip::Image {
+                return Some(HeicAlternative::Selected(Clip::Image {
                     bytes,
                     uti: uti.to_owned(),
-                });
+                }));
             }
         }
         None
@@ -488,7 +498,7 @@ async fn heic_alternate(
     .await;
     result.unwrap_or_else(|_| {
         trace.fallback = "timeout";
-        None
+        Some(HeicAlternative::Unconfirmed { timed_out: true })
     })
 }
 
@@ -615,12 +625,11 @@ async fn read_content(
         return Ok(listing.skip());
     }
     trace.observe(&secondary);
-    if (listing.items.len() > 1 || secondary.items.len() > 1)
-        && (listing.declares_image() || secondary.declares_image())
-    {
-        if listing.has_different_change(&secondary) {
-            return Ok(listing.skip());
-        }
+    let image = listing.declares_image() || secondary.declares_image();
+    if image && listing.has_different_change(&secondary) {
+        return Ok(listing.skip());
+    }
+    if image && (listing.items.len() > 1 || secondary.items.len() > 1) {
         let expected = listing.items.len();
         if expected > copiago_core::clip::MAX_IMAGES || expected != secondary.items.len() {
             return Ok(listing.read_failed("image count mismatch", false));
@@ -656,7 +665,13 @@ async fn read_content(
             && let Some(item) = secondary.item_at(index)
             && let Some(alternative) = heic_alternate(backend, item, change, trace).await
         {
-            image = alternative;
+            match alternative {
+                HeicAlternative::Selected(clip) => image = clip,
+                HeicAlternative::Changed => return Ok(secondary.skip()),
+                HeicAlternative::Unconfirmed { timed_out } => {
+                    return Ok(secondary.read_failed("image revision unavailable", timed_out));
+                }
+            }
         }
         return Ok(secondary.into_update(Some(image)));
     }
@@ -668,9 +683,13 @@ async fn read_content(
             Ok(PullReply::Snapshot(resolved)) if resolved.remote => Ok(remote_update()),
             Ok(PullReply::Snapshot(resolved))
                 if secondary.has_different_change(&resolved)
+                    || listing.has_different_change(&resolved)
                     || file_offer::content_type(&resolved).is_some() =>
             {
                 Ok(secondary.skip())
+            }
+            Ok(PullReply::Snapshot(resolved)) if resolved.items.len() != 1 => {
+                Ok(secondary.read_failed("image count mismatch", false))
             }
             Ok(PullReply::Snapshot(mut resolved)) => match resolved.take_image() {
                 Some((_, image)) => Ok(resolved.into_update(Some(image))),

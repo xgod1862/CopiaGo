@@ -1,6 +1,6 @@
 //! Explicit, in-memory sends from Explorer or a disconnected local file picker.
 //! Windows hands off a selection, never permission to send it.
-use super::{Host, Screen, file_send};
+use super::{Host, Screen, file_send, phones::PendingSend};
 use crate::{
     file_task::{Mode, Request},
     window::WindowWaker,
@@ -25,12 +25,49 @@ use windows::{
 
 type Files = Request<HistoryRowId>;
 
+/// A destination prompt can be one leg of a multi-phone send. Reconnect
+/// must not offer a sibling that may have already received the same files.
+struct LocalSelection {
+    files: Files,
+    recipients: Option<Vec<i64>>,
+}
+
+impl LocalSelection {
+    fn accepts(&self, key: i64) -> bool {
+        self.recipients
+            .as_ref()
+            .is_none_or(|keys| keys.contains(&key))
+    }
+}
+
+impl From<Files> for LocalSelection {
+    fn from(files: Files) -> Self {
+        Self {
+            files,
+            recipients: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Target {
+pub(super) struct Target {
     key: i64,
     epoch: u64,
+    session: u64,
     mode: Mode,
     save_photos: bool,
+}
+
+impl Target {
+    fn for_phone(phone: &super::Phone) -> Self {
+        Self {
+            key: phone.key,
+            epoch: phone.sender.target_epoch,
+            session: phone.sender.connection_serial,
+            mode: Host::delivery_mode(phone),
+            save_photos: phone.settings.settings().save_photos,
+        }
+    }
 }
 
 enum Action {
@@ -43,8 +80,8 @@ type Answer = Result<Option<Action>, Message>;
 
 /// Only a direct choice from the matching dialog can authorize the next step.
 enum Pending {
-    Ready(Files),
-    Confirming(Files, mpsc::Receiver<Answer>),
+    Ready(LocalSelection),
+    Confirming(LocalSelection, mpsc::Receiver<Answer>),
 }
 
 #[derive(Default)]
@@ -54,7 +91,7 @@ pub(super) struct Explorer {
     pending: Option<Pending>,
     // Independent of the current dialog: cancelling or rejecting a newer
     // selection must not discard the user's explicit reconnect request.
-    waiting: Option<Files>,
+    waiting: Option<LocalSelection>,
 }
 
 fn listen(wake: WindowWaker) -> io::Result<(Server, mpsc::Receiver<Selection>)> {
@@ -85,7 +122,13 @@ impl Explorer {
     /// Dropping the matching answer channel makes an already open dialog
     /// harmless. Keep unrelated Explorer selections and reconnects intact.
     pub(super) fn remove_history(&mut self, row: Option<HistoryRowId>) -> bool {
-        let removed = |files: &Files| files.origin.as_ref().is_some_and(|o| o.affected(row));
+        let removed = |selection: &LocalSelection| {
+            selection
+                .files
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.affected(row))
+        };
         let waiting = self.waiting.take_if(|files| removed(files)).is_some();
         let pending = self
             .pending
@@ -101,6 +144,38 @@ impl Explorer {
             && let Some(files) = self.waiting.take()
         {
             self.pending = Some(Pending::Ready(files));
+            return true;
+        }
+        false
+    }
+
+    /// A guide-page scan is a new, explicit choice for the retained local
+    /// selection. Consume it exactly once, including its history revision.
+    pub(super) fn take_for_share(&mut self) -> Option<Files> {
+        self.waiting.take().map(|selection| selection.files)
+    }
+
+    pub(super) fn confirming(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Losing all recipients only transfers the local selection to another
+    /// confirmation. A private receipt forwarded from a phone is never shared.
+    fn recover_sheet(
+        &mut self,
+        pending: &mut Option<PendingSend>,
+        recipients: &[i64],
+        online: &[i64],
+    ) -> bool {
+        if !recipients.iter().any(|k| online.contains(k))
+            && !self.confirming()
+            && let Some(PendingSend::Local(files)) =
+                pending.take_if(|send| matches!(send, PendingSend::Local(_)))
+        {
+            self.pending = Some(Pending::Ready(LocalSelection {
+                files,
+                recipients: Some(recipients.to_vec()),
+            }));
             return true;
         }
         false
@@ -186,34 +261,61 @@ impl Host<'_> {
 
     /// Preserve stamps captured from a history row through reconnect and authorization.
     pub(super) fn confirm_local_request(&mut self, files: Files) {
+        self.confirm_selection(files.into());
+    }
+
+    /// Keep the interrupted recipient's sources but require a new confirmation
+    /// of both the connection and the current destination settings.
+    pub(super) fn reconfirm_local_send(&mut self, mut files: Files) {
+        files.save_photos = false;
+        self.confirm_selection(LocalSelection {
+            files,
+            recipients: Some(vec![self.phone.key]),
+        });
+    }
+
+    fn confirm_selection(&mut self, selection: LocalSelection) {
         if self.explorer.pending.is_some() {
             self.reject_selection(message!("请先完成文件选择"));
             return;
         }
-        self.explorer.pending = Some(Pending::Ready(files));
+        self.explorer.pending = Some(Pending::Ready(selection));
         self.waker.wake();
     }
 
-    fn send_targets(&self) -> Vec<(String, Target)> {
+    /// Opening a history selection may outlive its original connection.
+    pub(super) fn file_targets(&self) -> Vec<Target> {
+        let mut targets: Vec<_> = self
+            .phones()
+            .filter(|p| p.online())
+            .map(Target::for_phone)
+            .collect();
+        targets.sort_unstable_by_key(|target| target.key);
+        targets
+    }
+
+    fn send_targets(&self, selection: &LocalSelection) -> Vec<(String, Target)> {
         self.views()
             .into_iter()
-            .filter(|view| view.online && !view.file_busy)
+            .filter(|view| selection.accepts(view.key) && view.online && !view.file_busy)
             .filter_map(|view| {
                 let phone = self.phones().find(|phone| phone.key == view.key)?;
-                Some((
-                    view.title,
-                    Target {
-                        key: view.key,
-                        epoch: phone.sender.target_epoch,
-                        mode: Self::delivery_mode(phone),
-                        save_photos: phone.settings.settings().save_photos,
-                    },
-                ))
+                Some((view.title, Target::for_phone(phone)))
             })
             .collect()
     }
 
     pub(super) fn poll_explorer(&mut self, now: Instant) {
+        if let Some(recipients) = self.history_page.recipient_keys() {
+            let online = self.online_keys();
+            if self
+                .explorer
+                .recover_sheet(&mut self.pending_send, recipients, &online)
+            {
+                self.history_page.dismiss_overlay();
+                self.redraw(now);
+            }
+        }
         if let Some(selection) = self
             .explorer
             .server
@@ -228,23 +330,25 @@ impl Host<'_> {
                 }
             }
         }
-        if self.explorer.waiting.is_some() && !self.send_targets().is_empty() {
+        if let Some(waiting) = &self.explorer.waiting
+            && !self.send_targets(waiting).is_empty()
+        {
             self.explorer.resume_waiting();
         }
         let Some(pending) = self.explorer.pending.take() else {
             return;
         };
-        let files = match pending {
-            Pending::Ready(files) => {
-                if !self.check_file_history(&files) {
+        let selection = match pending {
+            Pending::Ready(selection) => {
+                if !self.check_file_history(&selection.files) {
                     return;
                 }
-                files
+                selection
             }
-            Pending::Confirming(files, rx) => {
+            Pending::Confirming(selection, rx) => {
                 match rx.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => {
-                        self.explorer.pending = Some(Pending::Confirming(files, rx));
+                        self.explorer.pending = Some(Pending::Confirming(selection, rx));
                         return;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -256,9 +360,9 @@ impl Host<'_> {
                         return;
                     }
                     Ok(Ok(None)) => return,
-                    Ok(Ok(Some(_))) if !self.check_file_history(&files) => return,
+                    Ok(Ok(Some(_))) if !self.check_file_history(&selection.files) => return,
                     Ok(Ok(Some(Action::Connect))) => {
-                        self.explorer.waiting = Some(files);
+                        self.explorer.waiting = Some(selection);
                         let screen = if self.phone.settings.connection().device.is_some() {
                             Screen::Settings
                         } else {
@@ -268,34 +372,37 @@ impl Host<'_> {
                         return;
                     }
                     Ok(Ok(Some(Action::Share))) => {
-                        self.start_lan_share(files);
+                        self.start_lan_share(selection.files);
                         return;
                     }
                     Ok(Ok(Some(Action::Send(target)))) => {
                         // A changed phone, reconnect or file mode needs a new confirmation.
                         if self
-                            .send_targets()
+                            .send_targets(&selection)
                             .iter()
                             .any(|(_, current)| *current == target)
                         {
+                            self.history_page.show_file_tasks();
                             self.show(Screen::History, now, "explorer_send");
-                            self.with_phone(target.key, |host| host.send_request(files));
+                            self.with_phone(target.key, |host| host.send_request(selection.files));
                             self.redraw(now);
                             return;
                         }
-                        files
+                        selection
                     }
                 }
             }
         };
 
-        let choices = self.send_targets();
+        let choices = self.send_targets(&selection);
         let language = self.phone.settings.language();
-        let allow_share = !self.any_online();
+        let allow_share = !self
+            .phones()
+            .any(|p| selection.accepts(p.key) && p.online());
         let replacing = self.explorer.waiting.is_some();
         let (tx, rx) = mpsc::channel();
         let wake = self.waker;
-        let request = files.clone();
+        let request = selection.files.clone();
         match thread::Builder::new()
             .name("file-confirm".into())
             .spawn(move || {
@@ -303,7 +410,7 @@ impl Host<'_> {
                 let _ = tx.send(result);
                 wake.wake();
             }) {
-            Ok(_) => self.explorer.pending = Some(Pending::Confirming(files, rx)),
+            Ok(_) => self.explorer.pending = Some(Pending::Confirming(selection, rx)),
             Err(_) => self.report_send(message!("无法打开文件发送确认窗口")),
         }
     }
@@ -431,6 +538,58 @@ fn selected(choices: Vec<(Action, HSTRING)>, button: i32) -> Option<Action> {
 }
 
 #[test]
+fn lost_recipients_move_only_local_files_to_a_new_confirmation() {
+    use copiago_core::history::Source;
+    let row = HistoryRowId {
+        source: Source::Pc,
+        id: 7,
+    };
+    let mut files = Request::new(None, vec!["a.jpg".into(), "b.pdf".into()], Mode::Manual);
+    files.origin = crate::file_task::HistoryOrigin::capture([row], |_| Some(3));
+    let mut pending = Some(PendingSend::Local(files));
+    let mut explorer = Explorer::default();
+    assert!(!explorer.recover_sheet(&mut pending, &[1, 2], &[2, 3]));
+    assert!(explorer.recover_sheet(&mut pending, &[1, 2], &[3]));
+    assert!(pending.is_none());
+    let Some(Pending::Ready(selection)) = &explorer.pending else {
+        panic!()
+    };
+    assert_eq!(
+        &*selection.files.paths,
+        &[PathBuf::from("a.jpg"), "b.pdf".into()]
+    );
+    assert!(selection.accepts(1) && selection.accepts(2));
+    assert!(!selection.accepts(3));
+    assert!(explorer.remove_history(Some(row)));
+    let source = HistoryRowId {
+        source: Source::Phone,
+        id: 7,
+    };
+    let origin = crate::file_task::HistoryOrigin::capture([source], |_| Some(3)).unwrap();
+    let mut received = Some(PendingSend::Received(source, origin));
+    assert!(!explorer.recover_sheet(&mut received, &[1, 2], &[]));
+    assert!(matches!(received, Some(PendingSend::Received(..))));
+    assert!(!explorer.confirming());
+}
+
+#[test]
+fn interrupted_recipient_cannot_fall_back_to_an_already_sent_sibling() {
+    let mut explorer = Explorer {
+        waiting: Some(LocalSelection {
+            files: Request::new(None, vec!["a.jpg".into(), "b.pdf".into()], Mode::Manual),
+            recipients: Some(vec![2]),
+        }),
+        ..Explorer::default()
+    };
+    assert!(explorer.resume_waiting());
+    let Some(Pending::Ready(selection)) = explorer.pending else {
+        panic!()
+    };
+    assert!(selection.accepts(2));
+    assert!(!selection.accepts(1));
+}
+
+#[test]
 fn closing_the_dialog_never_selects_the_first_phone_or_local_share() {
     let options = || {
         vec![
@@ -438,6 +597,7 @@ fn closing_the_dialog_never_selects_the_first_phone_or_local_share() {
                 Action::Send(Target {
                     key: 11,
                     epoch: 1,
+                    session: 0,
                     mode: Mode::Manual,
                     save_photos: false,
                 }),
@@ -456,19 +616,19 @@ fn closing_the_dialog_never_selects_the_first_phone_or_local_share() {
 #[test]
 fn reconnect_keeps_a_when_a_second_dialog_is_cancelled_or_rejected() {
     let mut explorer = Explorer {
-        waiting: Some(Request::new(None, vec!["A".into()], Mode::Manual)),
+        waiting: Some(Request::new(None, vec!["A".into()], Mode::Manual).into()),
         ..Explorer::default()
     };
     let (_tx, rx) = mpsc::channel();
     explorer.pending = Some(Pending::Confirming(
-        Request::new(None, vec!["B".into()], Mode::Manual),
+        Request::new(None, vec!["B".into()], Mode::Manual).into(),
         rx,
     ));
     assert!(!explorer.resume_waiting());
     explorer.pending = None;
     assert!(explorer.resume_waiting());
     assert!(
-        matches!(explorer.pending,Some(Pending::Ready(ref f)) if f.paths[0]==std::path::Path::new("A"))
+        matches!(explorer.pending,Some(Pending::Ready(ref f)) if f.files.paths[0]==std::path::Path::new("A"))
     );
     assert!(explorer.waiting.is_none());
 }
@@ -485,22 +645,39 @@ fn removing_pc_history_revokes_waiting_ready_and_confirming_selections_only() {
     let mut pc_files = local();
     pc_files.origin = HistoryOrigin::capture([row(5)], |_| Some(12));
     let mut explorer = Explorer {
-        waiting: Some(pc_files.clone()),
-        pending: Some(Pending::Ready(local())),
+        waiting: Some(pc_files.clone().into()),
+        pending: Some(Pending::Ready(local().into())),
         ..Explorer::default()
     };
     assert!(!explorer.remove_history(Some(row(4))));
     assert!(explorer.remove_history(Some(row(5))));
     assert!(explorer.waiting.is_none());
     assert!(explorer.pending.take().is_some());
-    explorer.waiting = Some(pc_files.clone());
+    explorer.waiting = Some(pc_files.clone().into());
     assert!(explorer.resume_waiting());
     assert!(explorer.remove_history(None));
     assert!(explorer.pending.is_none());
     let (tx, rx) = mpsc::channel();
-    explorer.waiting = Some(local());
-    explorer.pending = Some(Pending::Confirming(pc_files, rx));
+    explorer.waiting = Some(local().into());
+    explorer.pending = Some(Pending::Confirming(pc_files.into(), rx));
     assert!(explorer.remove_history(None));
     assert!(tx.send(Ok(Some(Action::Share))).is_err());
     assert!(explorer.resume_waiting());
+}
+
+#[test]
+fn guide_scan_consumes_waiting_selection_without_a_second_reconnect() {
+    let mut explorer = Explorer {
+        waiting: Some(
+            Request::new(None, vec!["a.pdf".into(), "b.pdf".into()], Mode::Manual).into(),
+        ),
+        ..Explorer::default()
+    };
+    let request = explorer.take_for_share().unwrap();
+    assert_eq!(
+        &*request.paths,
+        &[PathBuf::from("a.pdf"), PathBuf::from("b.pdf")]
+    );
+    assert!(!explorer.resume_waiting());
+    assert!(explorer.take_for_share().is_none());
 }

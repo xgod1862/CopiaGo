@@ -47,7 +47,9 @@ pub use connection::{
     WIFI_UNREACHABLE, run_device,
 };
 #[cfg(windows)]
-pub use contract::{ConnState, DeviceCommand, DeviceEvent, FileProgress, Upload, UploadSource};
+pub use contract::{
+    ConnState, DeviceCommand, DeviceEvent, FileProgress, PushGuard, Upload, UploadSource,
+};
 #[cfg(any(windows, test))]
 pub use download::{UploadError, UploadProgress};
 #[cfg(windows)]

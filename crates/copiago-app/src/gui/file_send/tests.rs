@@ -489,30 +489,63 @@ fn big_bundle_cancels_and_checks_sources_before_upload() {
     });
     assert!(matches!(cancelled, Err(PrepareError::Cancelled)));
     assert!(!staged());
-    let changed = prepare_payload(&paths, true, true, 4444, |done, _| {
-        if done == 0 {
-            fs::write(&second, b"changed").unwrap();
-        }
-        Ok(())
-    });
-    assert!(matches!(changed, Err(PrepareError::Changed)));
-    assert!(!staged());
+    let mut checked = false;
     let Payload::Stream {
         file, bundle: true, ..
-    } = prepare_payload(&[large.clone(), large, second], true, true, 4444, |_, _| {
-        Ok(())
-    })
+    } = prepare_payload(
+        &[large.clone(), large, second.clone()],
+        true,
+        true,
+        4444,
+        |done, _| {
+            // During the first entry every source, even an unread sibling, must
+            // already deny same-length edits and path replacement.
+            if done > 0 && !checked {
+                assert!(fs::write(&second, b"edited").is_err());
+                assert!(fs::rename(&second, second.with_extension("old")).is_err());
+                checked = true;
+            }
+            Ok(())
+        },
+    )
     .unwrap()
     else {
         panic!()
     };
-    let zip = zip::ZipArchive::new(file).unwrap();
+    assert!(checked);
+    fs::write(&second, b"edited").unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
     assert_eq!(
         zip.file_names().collect::<HashSet<_>>(),
         HashSet::from(["示例.mp4", "示例 (2).mp4", "readme.txt"])
     );
+    let mut original = String::new();
+    zip.by_name("readme.txt")
+        .unwrap()
+        .read_to_string(&mut original)
+        .unwrap();
+    assert_eq!(original, "sample");
     drop(zip);
     assert!(!staged());
+}
+
+#[test]
+fn zip_sources_with_an_open_writer_are_rejected_before_packing() {
+    let dir = Fixture::new();
+    let a = dir.sample("a.txt", b"hello");
+    let b = dir.sample("b.txt", b"world");
+    let writer = fs::OpenOptions::new().write(true).open(&b).unwrap();
+    for (paths, automatic) in [
+        (vec![b.clone()], false),
+        (vec![a.clone(), b.clone()], false),
+        (vec![a, b], true),
+    ] {
+        assert!(matches!(
+            archive::prepare_with_policy(&paths, automatic, true, true, 4445, |_, _| panic!()),
+            Err(PrepareError::Io(..))
+        ));
+    }
+    drop(writer);
 }
 
 #[test]
@@ -1060,10 +1093,124 @@ fn clipboard_photos_are_prepared_without_resolving_display_names() {
     };
     assert_eq!(retry.len(), 1);
     assert!(retry[0].receipt().to_photos());
+    let fallback = photos.retry_as_file(1).unwrap();
+    let Payload::Batch(entries) = batch::prepare(&pinned, &fallback, || false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].size(), 14);
+    assert!(!entries[0].receipt().to_photos());
     assert!(matches!(
         batch::prepare(&request, &photos, || true),
         Err(PrepareError::Cancelled)
     ));
+}
+
+#[test]
+fn one_photo_can_retry_as_a_file_only_on_the_original_device_and_source() {
+    use copiago_core::i18n::Language;
+    let dir = Fixture::new();
+    let path = dir.sample("clip.mp4", b"video");
+    let mut request = Request::new(None, vec![path.clone()], Mode::Unified);
+    request.save_photos = true;
+    let album = Host::plan_batch(&request).unwrap();
+    batch::prepare(&request, &album, || false).unwrap();
+    let mut sender = FileSender::new(WindowWaker::default());
+    sender
+        .track
+        .start(1, &request, Some(&album), None, Language::ZhCn);
+    sender.batch = Some(album.clone());
+    let prepare = |id, request| Task::Active {
+        id,
+        request,
+        phase: Phase::Preparing(Job {
+            start: SendStart::Local,
+            started: Instant::now(),
+            rx: unbounded_channel().1,
+            packing: None,
+        }),
+    };
+    sender.task = prepare(1, request);
+    // No download ever started, e.g. a manifest request came from an older V2.
+    album.cancel();
+    assert!(sender.task.finish(
+        1,
+        Some(Retry::Item(0)),
+        (message!("发送失败"), StatusTone::Warning),
+    ));
+    let card = sender.refresh_card(true).unwrap();
+    assert!(card.can_act && card.offers_file_retry(0));
+    assert_eq!(card.rows[0].name, "相册 · clip.mp4");
+    assert!(!sender.refresh_card(false).unwrap().can_act);
+    let retry = sender.task.retry(1).unwrap();
+    let fallback = album.retry_as_file(0).unwrap();
+    sender
+        .track
+        .start(2, &retry, Some(&fallback), Some(1), Language::ZhCn);
+    sender.task = prepare(2, retry.clone());
+    sender.batch = Some(fallback.clone());
+    let card = sender.refresh_card(false).unwrap();
+    assert_eq!(card.id, 1);
+    assert!(!card.finished);
+    assert_eq!(card.rows[0].name, "文件 · clip.mp4");
+    assert!(!card.offers_file_retry(0));
+    let Payload::Batch(entries) = batch::prepare(&retry, &fallback, || false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].receipt().to_photos());
+    drop(entries);
+    fs::rename(&path, dir.0.join("moved.mp4")).unwrap();
+    fs::write(path, b"other").unwrap();
+    assert!(matches!(
+        batch::prepare(&retry, &fallback, || false),
+        Err(PrepareError::Changed)
+    ));
+    fallback.cancel();
+    assert!(sender.task.finish(
+        2,
+        Some(Retry::Item(0)),
+        (message!("发送失败"), StatusTone::Warning),
+    ));
+    sender.switch_target(42);
+    assert!(sender.task.retry(2).is_none() && sender.batch.is_none());
+}
+
+#[test]
+fn disconnect_during_packaging_only_retains_the_first_local_send() {
+    let dir = Fixture::new();
+    let files = Request::new(
+        None,
+        vec![dir.sample("a.txt", b"a"), dir.sample("b.txt", b"b")],
+        Mode::Zip,
+    );
+    assert_eq!(inspect_selection(&files), Ok(2));
+    for start in [SendStart::Local, SendStart::Private, SendStart::Retry(9)] {
+        let mut sender = FileSender::new(WindowWaker::default());
+        let (tx, rx) = unbounded_channel();
+        sender.task = Task::Active {
+            id: 10,
+            request: files.clone(),
+            phase: Phase::Preparing(Job {
+                start,
+                started: Instant::now(),
+                rx,
+                packing: Some((1, 2)),
+            }),
+        };
+        assert!(sender.disconnected().is_none());
+        if start == SendStart::Local {
+            assert!(tx.is_closed());
+            assert!(matches!(sender.task, Task::Idle));
+            assert_eq!(sender.interrupted.as_ref().unwrap().paths, files.paths);
+            assert!(sender.preparing());
+            sender.switch_target(1);
+            assert!(sender.interrupted.is_none());
+        } else {
+            assert!(!tx.is_closed());
+            assert!(sender.interrupted.is_none());
+        }
+    }
 }
 
 #[test]
@@ -1085,4 +1232,30 @@ fn qr_selection_keeps_original_stamps_and_rechecks_the_entire_batch() {
     ));
     let too_many = Request::new(None, vec![two; 129], Mode::Shortcut);
     assert!(inspect_selection(&too_many).is_err());
+}
+
+#[test]
+fn mixed_history_album_send_has_a_revision_bound_card_before_any_retry() {
+    use copiago_core::{history::Source, i18n::Language};
+    let mut sender = FileSender::new(WindowWaker::default());
+    let row = HistoryRowId {
+        source: Source::Pc,
+        id: 31,
+    };
+    let mut request = Request::new(
+        Some(row),
+        vec!["pic.jpg".into(), "doc.pdf".into()],
+        Mode::Unified,
+    );
+    request.save_photos = true;
+    let batch = Host::plan_batch(&request).unwrap();
+    sender.track.history_revision = Some(7);
+    sender
+        .track
+        .start(10, &request, Some(&batch), None, Language::ZhCn);
+    let card = sender.refresh_card(false).unwrap();
+    assert_eq!(card.origin, Some((row, 7)));
+    assert_eq!(card.rows.len(), 2);
+    assert!(card.rows[0].photos && !card.rows[1].photos);
+    assert!(card.rows.iter().all(|r| r.local_file.is_none()));
 }

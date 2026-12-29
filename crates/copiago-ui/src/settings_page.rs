@@ -76,6 +76,7 @@ pub enum SettingsAction {
     AddPhone,
     ManagePhone(i64),
     ShowFileShortcut,
+    ToggleFolderHelp,
     ConfirmFileShortcut,
     ConfirmUnifiedShortcut,
     CancelFileShortcut,
@@ -365,6 +366,7 @@ pub struct SettingsState {
     forgetting: bool,
     after_driver: Option<SettingsAction>,
     shortcut_setup: bool,
+    folder_help: bool,
 }
 
 impl SettingsState {
@@ -393,6 +395,7 @@ impl SettingsState {
             forgetting: false,
             after_driver: None,
             shortcut_setup: false,
+            folder_help: false,
         }
     }
 
@@ -676,11 +679,13 @@ impl SettingsState {
     /// Call when hiding the popup or navigating away without a page action.
     pub fn cancel_confirmation(&mut self) {
         self.shortcut_setup = false;
+        self.folder_help = false;
         self.forget_until = None;
     }
 
     pub fn can_activate(&self, action: SettingsAction) -> bool {
         match action {
+            SettingsAction::ToggleFolderHelp => self.settings.file_shortcut && !self.shortcut_setup,
             SettingsAction::Toggle(SettingSwitch::ExplorerMenu) => self.explorer_menu.is_some(),
             SettingsAction::Toggle(
                 setting @ (SettingSwitch::SavePhotos | SettingSwitch::SaveSyncedPhotos),
@@ -770,7 +775,12 @@ impl SettingsState {
             SettingsAction::Toggle(SettingSwitch::ExplorerMenu) => {
                 SettingsEffect::SetExplorerMenu(!self.explorer_menu?)
             }
+            SettingsAction::ToggleFolderHelp => {
+                self.folder_help = !self.folder_help;
+                return None;
+            }
             SettingsAction::ShowFileShortcut => {
+                self.folder_help = false;
                 self.shortcut_setup = true;
                 return None;
             }
@@ -810,6 +820,7 @@ impl SettingsState {
                 let change = match setting {
                     SettingSwitch::FileShortcut => {
                         self.shortcut_setup = false;
+                        self.folder_help = false;
                         SettingsChange::FileShortcut(false)
                     }
                     SettingSwitch::SavePhotos => SettingsChange::SavePhotos(value),

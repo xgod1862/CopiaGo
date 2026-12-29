@@ -17,7 +17,7 @@ pub(super) fn next_task() -> u64 {
 
 pub(super) enum PendingSend {
     Local(Request<HistoryRowId>),
-    Received(HistoryRowId),
+    Received(HistoryRowId, crate::file_task::HistoryOrigin<HistoryRowId>),
 }
 
 pub(super) struct Phone {
@@ -291,8 +291,15 @@ impl Host<'_> {
     }
     pub(super) fn remove_all_file_history(&mut self, row: Option<HistoryRowId>) {
         let mut revoked = self.explorer.remove_history(row);
-        if let Some(PendingSend::Local(request)) = &self.pending_send
-            && request.origin.as_ref().is_some_and(|o| o.affected(row))
+        if self
+            .pending_send
+            .as_ref()
+            .is_some_and(|pending| match pending {
+                PendingSend::Local(request) => {
+                    request.origin.as_ref().is_some_and(|o| o.affected(row))
+                }
+                PendingSend::Received(_, origin) => origin.affected(row),
+            })
         {
             self.pending_send = None;
             self.history_page.dismiss_overlay();
@@ -318,20 +325,12 @@ impl Host<'_> {
         }
     }
 
-    pub(super) fn prepare_files(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
+    /// Only a checked local selection may open the recipient sheet. Keep its
+    /// pinned versions intact through disconnect, QR fallback and confirmation.
+    pub(super) fn prepare_files(&mut self, request: Request<HistoryRowId>) {
         let targets = self.online_keys();
-        // Multi-phone sends use standalone cards, but they still depend on the
-        // original history selection until all confirmations are complete.
-        let inline = row.filter(|_| self.peers.is_empty());
-        let mut request = Request::new(inline, paths, Mode::Manual);
-        if let Some(row) = row {
-            let Some(origin) = self.file_origin([row]) else {
-                return;
-            };
-            request.origin = Some(origin);
-        }
         match targets.as_slice() {
-            [] => self.report_send(message!("iPhone 未连接，无法发送")),
+            [] => self.confirm_local_request(request),
             [key] => self.with_phone(*key, |h| h.send_request(request)),
             _ => {
                 let paths = &request.paths;
@@ -363,8 +362,11 @@ impl Host<'_> {
             .next()
             .unwrap_or_default()
             .to_owned();
+        let Some(origin) = self.file_origin([row]) else {
+            return;
+        };
         self.history_page.pick_recipients(title, self.online_keys());
-        self.pending_send = Some(PendingSend::Received(row));
+        self.pending_send = Some(PendingSend::Received(row, origin));
     }
 
     fn received_for_send(&self, row: HistoryRowId) -> io::Result<Request<HistoryRowId>> {
@@ -411,17 +413,19 @@ impl Host<'_> {
                     self.with_phone(key, |host| host.send_request(request.clone()));
                 }
             }
-            PendingSend::Received(row) => {
-                if self.history_page.entry(row).is_none() {
+            PendingSend::Received(row, origin) => {
+                if !origin.current(|id| self.history_page.file_source_revision(id)) {
+                    self.report_send(message!("历史记录已变化，请重新选择文件"));
                     return;
                 }
-                let Ok(request) = self.received_for_send(row) else {
+                let Ok(mut request) = self.received_for_send(row) else {
                     self.report_send(message!("文件不可用或无法访问"));
                     return;
                 };
+                request.origin = Some(origin);
                 // All targets must send the same version of the receipt.
                 for key in recipients {
-                    self.with_phone(key, |host| host.send_request(request.clone()));
+                    self.with_phone(key, |host| host.forward_received(request.clone()));
                 }
             }
         }

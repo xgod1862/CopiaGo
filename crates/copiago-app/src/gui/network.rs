@@ -119,17 +119,16 @@ pub(super) fn share_networks() -> Vec<(String, crate::lan::Network)> {
             // SAFETY: All lists and strings are owned by the live adapter buffer.
             let current = unsafe { &*adapter };
             adapter = current.Next;
-            if current.OperStatus != IfOperStatusUp
-                || !matches!(current.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
-            {
+            if current.OperStatus != IfOperStatusUp {
                 continue;
             }
+            // SAFETY: GetAdaptersAddresses supplies the 64-bit interface LUID.
+            let luid = unsafe { current.Luid.Value };
             // SAFETY: Strings belong to this adapter and are NUL terminated.
             let (name, description) =
                 unsafe { (wide(current.FriendlyName), wide(current.Description)) };
-            if looks_like_vpn(&format!("{name} {description}")) {
-                continue;
-            }
+            let eligible = matches!(current.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
+                && !looks_like_vpn(&format!("{name} {description}"));
             let mut item = current.FirstUnicastAddress;
             while !item.is_null() {
                 // SAFETY: The unicast list lives in the same adapter buffer.
@@ -139,7 +138,6 @@ pub(super) fn share_networks() -> Vec<(String, crate::lan::Network)> {
                 let prefix = entry.OnLinkPrefixLength;
                 if socket.is_null()
                     || entry.Address.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32
-                    || !(1..=30).contains(&prefix)
                 {
                     continue;
                 }
@@ -158,13 +156,17 @@ pub(super) fn share_networks() -> Vec<(String, crate::lan::Network)> {
                 let address = std::net::Ipv4Addr::from(bytes);
                 if address.is_private() {
                     result.push((
-                        format!("{name}  ·  {address}/{prefix}"),
-                        crate::lan::Network { address, prefix },
+                        eligible.then(|| format!("{name}  ·  {address}/{prefix}")),
+                        crate::lan::Network {
+                            luid,
+                            address,
+                            prefix,
+                        },
                     ));
                 }
             }
         }
-        result
+        crate::lan::Network::unambiguous(result)
     })
     .unwrap_or_default()
 }

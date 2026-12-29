@@ -513,6 +513,7 @@ fn open_file_hits_only_the_icon_or_title_and_keeps_actions_separate() -> Result<
             .map(|i| Row {
                 name: format!("sample{i}.txt"),
                 size: 2,
+                photos: i == 1,
                 state: RowState::Failed,
                 reason: None,
                 local_file: Some(file.clone()),
@@ -583,6 +584,24 @@ fn open_file_hits_only_the_icon_or_title_and_keeps_actions_separate() -> Result<
         page.activate(retry, now),
         Some(HistoryAction::RetryItem(77, 1))
     );
+    let override_action = HistoryAction::RetryAsFile(77, 1);
+    let override_target = HistoryTarget::Action(override_action);
+    let override_rect = bounds(&view, now, override_target);
+    assert!(override_rect.x + override_rect.width < rect.x);
+    assert_eq!(
+        view.hit(
+            Vector2::new(override_rect.x + 8.0, override_rect.y + 8.0),
+            now
+        ),
+        Some(override_target)
+    );
+    assert_eq!(page.activate(override_target, now), Some(override_action));
+    for stale in [
+        HistoryAction::RetryAsFile(77, 0),
+        HistoryAction::RetryAsFile(76, 1),
+    ] {
+        assert_eq!(page.activate(HistoryTarget::Action(stale), now), None);
+    }
     let update = page.card(2).unwrap().clone();
     for i in [0, 2] {
         let HistoryTarget::Action(HistoryAction::OpenFile(target)) = controls[i].target else {

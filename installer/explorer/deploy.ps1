@@ -1,13 +1,23 @@
 # Embedded in the signed setup and uninstaller. No command text comes from
 # installation paths, registry data or the publisher. Keep literals single-quoted.
-function Get-CopiaGoExplorerIdentity([string]$Directory) {
+function Get-CopiaGoExplorerIdentity([string]$Directory, [string]$Mode) {
     $package = Join-Path $Directory 'CopiaGo.Explorer.msix'
     $signature = Get-AuthenticodeSignature -LiteralPath $package
-    $executable = Get-AuthenticodeSignature -LiteralPath (Join-Path $Directory 'copiago.exe')
-    if ($signature.Status -ne 'Valid' -or $executable.Status -ne 'Valid' -or
+    $extension = Get-AuthenticodeSignature -LiteralPath (Join-Path $Directory 'CopiaGoExplorer.dll')
+    if ($signature.Status -ne 'Valid' -or $extension.Status -ne 'Valid' -or
         !$signature.SignerCertificate.Subject -or
-        $signature.SignerCertificate.Subject -ne $executable.SignerCertificate.Subject) {
+        $signature.SignerCertificate.Subject -ne $extension.SignerCertificate.Subject) {
         throw 'Cannot verify Explorer publisher.'
+    }
+    # After a switch to a classic-only build the main executable may be
+    # unsigned. Removal still requires both signed extension files and a
+    # matching live registration at this exact external path.
+    if ($Mode -eq 'Install') {
+        $executable = Get-AuthenticodeSignature -LiteralPath (Join-Path $Directory 'copiago.exe')
+        if ($executable.Status -ne 'Valid' -or
+            $signature.SignerCertificate.Subject -ne $executable.SignerCertificate.Subject) {
+            throw 'Cannot verify application publisher.'
+        }
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($package)
@@ -29,9 +39,9 @@ function Get-CopiaGoExplorerIdentity([string]$Directory) {
     }
 }
 
-function Get-CopiaGoExplorerRegistration([string]$Publisher) {
-    $packages = @(Get-AppxPackage -Name 'Xgod.CopiaGo.Explorer' -ErrorAction Stop |
-        Where-Object { $_.Name -eq 'Xgod.CopiaGo.Explorer' -and $_.Publisher -eq $Publisher })
+function Get-CopiaGoExplorerRegistration([string]$Publisher, [string]$Name = 'Xgod.CopiaGo.Explorer') {
+    $packages = @(Get-AppxPackage -Name $Name -ErrorAction Stop |
+        Where-Object { $_.Name -eq $Name -and $_.Publisher -eq $Publisher })
     if (!$packages.Count) { return }
     if ($packages.Count -ne 1) { throw 'Ambiguous Explorer registration.' }
     $package = $packages[0]
@@ -45,6 +55,7 @@ function Get-CopiaGoExplorerRegistration([string]$Publisher) {
     }
     [pscustomobject]@{
         FullName = $package.PackageFullName
+        Development = $package.IsDevelopmentMode
         Publisher = $package.Publisher
         Version = [version]$package.Version
         Architecture = $package.Architecture.ToString()
@@ -80,14 +91,15 @@ function Move-CopiaGoExplorerVerb([string]$OldDirectory, [string]$Directory) {
 
 function Sync-CopiaGoExplorerPackage([ValidateSet('Install','Remove')][string]$Mode) {
     $ErrorActionPreference = 'Stop'
-    $target = Get-CopiaGoExplorerIdentity (Get-Location).Path
+    $target = Get-CopiaGoExplorerIdentity (Get-Location).Path $Mode
     $old = Get-CopiaGoExplorerRegistration $target.Publisher
     if ($old -and $old.Publisher -ne $target.Publisher) { throw 'Explorer publisher mismatch.' }
     $sameDirectory = $old -and $old.Directory -eq $target.Directory
     $sameBuild = $old -and $old.Version -eq $target.Version -and $old.Architecture -eq $target.Architecture
     if ($Mode -eq 'Remove') {
         # An old uninstaller must not detach a relocated or upgraded registration.
-        if ($sameDirectory -and $sameBuild) {
+        # A failed in-place update may leave an older registration behind.
+        if ($sameDirectory -and $old.Version -le $target.Version) {
             Remove-AppxPackage -Package $old.FullName -ErrorAction Stop
             if (Get-CopiaGoExplorerRegistration $target.Publisher) { throw 'Explorer removal failed.' }
         }

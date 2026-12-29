@@ -437,6 +437,7 @@ CopiaGo 新版本下载失败	Could not download the new version of CopiaGo.
 文件名可能会变	The filename may change.
 没有「粘贴」？改发 ZIP	No Paste option? Send as ZIP.
 改发 ZIP	Send as ZIP
+改发文件	Use Files
 已写入手机剪贴板	On iPhone clipboard
 无法核对 iPhone 剪贴板里的文件，请重新发送	Could not verify the iPhone clipboard. Send again.
 在「文件」中粘贴，再轻点 ZIP 解压	Paste in Files, then tap the ZIP to unzip.
@@ -498,7 +499,7 @@ iPhone 提示保存文件时，点「允许一次」或「始终允许」	On iPh
 发送中 {percent}% · {sent} / {total} · {speed}/秒	Sending {percent}% · {sent} / {total} · {speed}/s
 电脑已发送，请在 iPhone「文件」→ 我的 iPhone → 下载 → CopiaGo 中确认	Sent from PC. Check Files → On My iPhone → Downloads → CopiaGo.
 电脑已发送，请在 iPhone 上确认保存	Sent from PC. Check the saved file on your iPhone.
-未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若找不到文件夹，请在「文件 → 我的 iPhone」新建「下载」，或在指令中重选本机目录。	No valid shortcut request. Unlock your iPhone and check errors and permissions. If a folder is missing, create Downloads in On My iPhone or reselect the local folder in Shortcuts.
+未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。找不到文件夹时，在「文件 → 我的 iPhone」新建「下载」。重选步骤见设备设置的「目录与授权帮助」。	No valid shortcut request. Unlock your iPhone and check errors and permissions. If the folder is missing, create Downloads under On My iPhone in Files. See Folder and permission help in device settings.
 已发送清单，未收到本项的下载请求。请在 iPhone 上查看快捷指令报错和授权提示。	File list sent, but no request for this item. Check Shortcuts on your iPhone for errors and permission prompts.
 下载请求无效，请重新发送文件	Invalid download request. Send the file again.
 传输中断。请检查无线连接或数据线，重新连接后重试未发送项。	Transfer interrupted. Check Wi-Fi or USB, reconnect and retry unsent files.
@@ -654,7 +655,14 @@ iPhone 暂未连接	iPhone disconnected
 改用扫码下载	Download by QR code instead
 
 # Shortcut revision
-建议更新以保持文件保存兼容	Update for file compatibility
+更新以兼容文件保存	Update for file saving
+更新后可存入相册	Update to save to Photos
+目录与授权帮助	Folder and permission help
+收起目录与授权帮助	Hide folder and permission help
+1. 解锁 iPhone，查看「快捷指令」的报错。若拒绝过访问，在「CopiaGo传文件」的详细信息 → 隐私中检查授权，再按提示允许。	1. Unlock your iPhone and check Shortcuts for errors. If you denied access, review Details → Privacy for CopiaGo传文件 and allow access when prompted.
+2. 若提示找不到目录，在「文件 → 浏览 → 我的 iPhone」新建或找到「下载」，不要选 iCloud 云盘。	2. If the folder is missing, find or create Downloads in Files → Browse → On My iPhone. Avoid iCloud Drive.
+3. 若无法选本机根目录，编辑「CopiaGo传文件」。把创建 CopiaGo 文件夹的上级改为本机「下载」，再移除前面创建 Downloads 的动作。保留后续保存位置。	3. If the local root is unavailable, edit CopiaGo传文件. Set the parent folder for Create Folder (CopiaGo) to the local Downloads folder. Then remove the earlier Create Folder (Downloads) action. Keep the later save locations.
+4. 先用一个新文件测试，核对「我的 iPhone → 下载 → CopiaGo」。只重试确认缺少的文件。	4. Test with a new file. Check On My iPhone → Downloads → CopiaGo and retry only missing files.
 手机版本待传输确认	Phone version unverified
 手机上次上报 {revision}	Phone last reported {revision}
 {status} · 线上 {revision}	{status} · Online {revision}
@@ -663,11 +671,13 @@ iPhone 暂未连接	iPhone disconnected
 也保存自动同步的图片	Include auto-synced images
 截图也会永久保存，可能会打开快捷指令。仍可粘贴到其他 App	Keeps screenshots too. May open Shortcuts. Paste remains available.
 相册 · {name}	Photos · {name}
+文件 · {name}	Files · {name}
 {photos} 项存入「照片」，其余 {files} 项存入「文件」。按此方式发送吗？选「否」可将本次全部内容存入「文件」。	Save {photos} to Photos and the other {files} to Files? Choose No to save everything to Files this time.
 图片已同步。文件传输忙，本次未存入相册。	Image synced. Transfer busy, skipped saving to Photos.
 其中 {count} 项已存入相册	{count} saved to Photos
 已存入相册	Saved to Photos
-未发送。存入相册需要 1.2.0 或更新的「CopiaGo传文件」。请更新指令后重试。若有原文件，也可关闭相册保存后用「发送文件」。	Not sent. Photos requires CopiaGo传文件 1.2.0 or later. Update the shortcut and retry. For original files, you can also disable Photos and use Send Files.
+未发送。存入相册需「CopiaGo传文件」1.2.0 或以上，当前未查到可用更新。可点「改发文件」。	Not sent. Photos requires CopiaGo传文件 1.2.0 or later. No suitable update found. Choose “Use Files”.
+未发送。请扫码更新「CopiaGo传文件」以存入相册，或点「改发文件」。	Not sent. Scan to update CopiaGo传文件 for Photos, or choose “Use Files”.
 复制整组	Copy all
 发送整组	Send all
 发送原文件	Send originals
@@ -689,6 +699,7 @@ iPhone 暂未连接	iPhone disconnected
 选择文件	Select files
 请先关闭当前扫码传文件窗口	Close the current QR sharing window first.
 无法打开扫码传文件窗口	Could not open QR sharing.
+分享已停止。请检查文件来源和网络后重新发起。	Sharing stopped. Check the file source and network before trying again.
 网络已变化，分享已停止。请重新选择网络。	Network changed. Sharing stopped. Choose a network again.
 无法开启分享，请检查局域网连接、防火墙和 VPN。	Could not share. Check your local network, firewall and VPN.
 CopiaGo · 扫码传文件	CopiaGo · Share via QR
@@ -712,11 +723,13 @@ CopiaGo · 扫码传文件	CopiaGo · Share via QR
 请在 Safari 点「下载文件」。确认后最多开放 1 小时，可随时停止。	Tap Download in Safari. The link is valid for up to one hour. Stop sharing at any time.
 正在向 Safari 发送文件…	Sending to Safari…
 数据已发送，保存未确认	Data sent. Saving not confirmed
-请在 Safari 下载列表中核对。为支持重试，15 秒后自动关闭分享。	Check Downloads in Safari. Sharing will close in 15 seconds to allow retries.
+请在 iPhone「文件」App 的 Safari 下载位置核对。15 秒后关闭分享。	Check Safari’s download folder in the iPhone Files app. Sharing ends in 15 seconds.
 已超时，原二维码失效。请重新发起分享。	This QR code has expired. Start a new transfer.
-请在 Safari 下载列表中核对收到的文件。	Check the received files in Safari Downloads.
+请打开 iPhone「文件」App，点「浏览」，在「下载」或 Safari 设置的下载位置核对文件。	In the iPhone Files app, tap Browse and check Downloads or your chosen Safari download folder.
 替换上次保留的选择，连接后再确认	Replace the previous selection and confirm after reconnecting
 无法监测网络或电源变化，已禁用扫码分享。请重启应用。	QR sharing disabled because network or power changes cannot be monitored. Restart the app.
 已有更新的复制内容，图片未发送	A newer copy is available. The image was not sent.
 尚未发完，等待 Safari 继续下载	Incomplete. Waiting for Safari to resume.
 可在原页面重试。请先检查 Safari 下载列表，避免重复下载。	Check Safari Downloads before trying again on the original page to avoid duplicate downloads.
+无法核对 iPhone 剪贴板，图片未发送。请解锁手机后重试	Could not check the iPhone clipboard. No images were sent. Unlock your iPhone and try again.
+之前的相册保存未确认，请另行核对「照片」。	Earlier Photos save unconfirmed. Check Photos separately.

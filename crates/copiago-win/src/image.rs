@@ -221,7 +221,7 @@ pub fn decode(encoded: &[u8]) -> Result<BgraImage> {
 /// Only the target-sized BGRA buffer is materialized here. The WIC decoder's
 /// scratch memory depends on the encoded input (including progressive JPEG scans).
 pub fn decode_scaled(encoded: &[u8], max_width: u32, max_height: u32) -> Result<BgraImage> {
-    decode_to(encoded, max_width, max_height, true).map(|(image, _)| image)
+    decode_to(EncodedImage::new(encoded)?, max_width, max_height, true).map(|(image, _)| image)
 }
 
 /// Fit the original frame into the viewing area. Never substitute a potentially
@@ -236,11 +236,22 @@ pub fn preview_frame(
     max_width: u32,
     max_height: u32,
 ) -> Result<(BgraImage, [u32; 2])> {
-    decode_to(encoded, max_width, max_height, false)
+    decode_to(EncodedImage::new(encoded)?, max_width, max_height, false)
+}
+
+/// A locally encoded PNG may be larger than its original HEIC. Keep the
+/// viewer's pixel and streaming limits when reading it back for history.
+pub(crate) fn prepared_png_thumbnail(png: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let input = EncodedImage {
+        bytes: png_payload_for(png, PngTarget::Clipboard)?,
+        format: GUID_ContainerFormatPng,
+    };
+    let (thumbnail, _) = decode_to(input, width, height, false)?;
+    encode_png(&thumbnail)
 }
 
 fn decode_to(
-    encoded: &[u8],
+    input: EncodedImage<'_>,
     max_width: u32,
     max_height: u32,
     allow_thumbnail: bool,
@@ -248,7 +259,7 @@ fn decode_to(
     if max_width == 0 || max_height == 0 {
         return Err(ImageError::InvalidImage);
     }
-    let input = EncodedImage::new(encoded)?;
+    let encoded = input.bytes;
     let request = if allow_thumbnail {
         Request::Thumbnail(max_width, max_height)
     } else {
@@ -467,8 +478,32 @@ fn scale_to(
 
 /// Encodes straight-alpha BGRA as PNG.
 pub fn encode_png(image: &BgraImage) -> Result<Vec<u8>> {
+    encode_bgra_png(image, PngTarget::Transfer)
+}
+
+/// The input and sync budgets apply to encoded data crossing device boundaries.
+/// A checked 48 MP HEIC may expand beyond that in the Windows-only PNG format.
+#[derive(Clone, Copy)]
+pub(crate) enum PngTarget {
+    Transfer,
+    Clipboard,
+}
+
+impl PngTarget {
+    fn limit(self, size: ImageSize) -> usize {
+        match self {
+            Self::Transfer => MAX_IMAGE_BYTES,
+            // Allow a filter byte per row plus bounded DEFLATE and chunk overhead.
+            Self::Clipboard => {
+                MAX_IMAGE_BYTES.max(size.pixel_bytes() + size.height as usize + 4 * 1024 * 1024)
+            }
+        }
+    }
+}
+
+pub(crate) fn encode_bgra_png(image: &BgraImage, target: PngTarget) -> Result<Vec<u8>> {
     with_factory(|factory| {
-        encode_png_with(factory, image.size, |frame| {
+        encode_png_with(factory, image.size, target, |frame| {
             // SAFETY: The checked BGRA buffer covers every row at this stride.
             unsafe { frame.WritePixels(image.size.height, image.size.stride(), &image.pixels) }
         })
@@ -503,6 +538,10 @@ fn check_encoded_size(size: usize) -> Result<()> {
 }
 
 pub(crate) fn png_payload(data: &[u8]) -> Result<&[u8]> {
+    png_payload_for(data, PngTarget::Transfer)
+}
+
+fn png_payload_for(data: &[u8], target: PngTarget) -> Result<&[u8]> {
     let Some(header) = data.get(..33) else {
         return Err(ImageError::InvalidImage);
     };
@@ -511,7 +550,7 @@ pub(crate) fn png_payload(data: &[u8]) -> Result<&[u8]> {
     }
     let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
-    ImageSize::checked(width, height)?;
+    let limit = target.limit(ImageSize::checked(width, height)?);
 
     // GlobalSize can include allocator padding. Follow chunk boundaries to IEND
     // to recover exactly the PNG bytes, within the encoded size limit.
@@ -523,7 +562,7 @@ pub(crate) fn png_payload(data: &[u8]) -> Result<&[u8]> {
             .ok_or(ImageError::InvalidImage)?;
         let length = u32::from_be_bytes(chunk[..4].try_into().unwrap()) as u64;
         let end = offset as u64 + length + 12;
-        if end > MAX_IMAGE_BYTES as u64 {
+        if end > limit as u64 {
             return Err(ImageError::ImageTooLarge);
         }
         offset = end as usize;
@@ -550,7 +589,7 @@ pub fn png_for_device(bytes: Vec<u8>) -> Result<Vec<u8>> {
         return Ok(bytes);
     }
     let native = with_clipboard_source(&bytes, |factory, source, size, _| {
-        encode_source_png(factory, source, size)
+        encode_source_png(factory, source, size, PngTarget::Transfer)
     })
     .and_then(|png| png);
     or_builtin(&bytes, native, || encode_png(&decode_heic(&bytes)?))
@@ -563,7 +602,7 @@ pub(crate) fn validate_png(png: &[u8]) -> Result<()> {
 pub(crate) fn bmp_to_png(bmp: &[u8]) -> Result<Vec<u8>> {
     with_frame(bmp, &GUID_ContainerFormatBmp, |factory, source, size| {
         let bgra = to_bgra(factory, source)?;
-        encode_source_png(factory, &bgra, size)
+        encode_source_png(factory, &bgra, size, PngTarget::Transfer)
     })
 }
 
@@ -776,8 +815,9 @@ pub(crate) fn encode_source_png(
     factory: &IWICImagingFactory,
     source: &IWICBitmapSource,
     size: ImageSize,
+    target: PngTarget,
 ) -> Result<Vec<u8>> {
-    encode_png_with(factory, size, |frame| {
+    encode_png_with(factory, size, target, |frame| {
         // SAFETY: The BGRA source is live in the active apartment. Null writes the whole image.
         unsafe { frame.WriteSource(source, null()) }
     })
@@ -786,6 +826,7 @@ pub(crate) fn encode_source_png(
 fn encode_png_with(
     factory: &IWICImagingFactory,
     size: ImageSize,
+    target: PngTarget,
     write: impl FnOnce(&IWICBitmapFrameEncode) -> windows::core::Result<()>,
 ) -> Result<Vec<u8>> {
     // SAFETY: The stream is owned by COM, all interfaces are local to this
@@ -808,16 +849,16 @@ fn encode_png_with(
         frame.Commit()?;
         encoder.Commit()?;
 
-        read_encoded_stream(&stream)
+        read_encoded_stream(&stream, target.limit(size))
     }
 }
 
-fn read_encoded_stream(stream: &IStream) -> Result<Vec<u8>> {
+fn read_encoded_stream(stream: &IStream, limit: usize) -> Result<Vec<u8>> {
     // SAFETY: The stream is live in the active apartment. Read is bounded by the allocated buffer.
     unsafe {
         let mut length = 0;
         stream.Seek(0, STREAM_SEEK_END, Some(&mut length))?;
-        if length > MAX_IMAGE_BYTES as u64 {
+        if length > limit as u64 {
             return Err(ImageError::ImageTooLarge);
         }
         stream.Seek(0, STREAM_SEEK_SET, None)?;

@@ -42,8 +42,8 @@ impl Host<'_> {
         }
         let revision = self.images.history_revision(Source::Pc);
         let epoch = self.pause.control.current();
-        let op = if epoch.paused() {
-            Operation::PausedHistory
+        let op = if record {
+            Operation::PcGroupHistory
         } else {
             Operation::ReadWindows
         };
@@ -61,6 +61,7 @@ impl Host<'_> {
                 let current = sequence == host.clipboard.sequence_number();
                 host.retain_image_targets(&mut targets.keys, observed_at);
                 let push = current
+                    && !host.clipboard_sync.newer_copy(observed_at)
                     && !targets.keys.is_empty()
                     && push
                     && host.pause.control.current().accepts(epoch)
@@ -322,6 +323,8 @@ impl Host<'_> {
             return;
         }
         let mut targets = self.online_keys();
+        let photos = self.history_photo_targets();
+        let file_targets = (action == ImageGroupAction::Originals).then(|| self.file_targets());
         let (op, pending) = if action == ImageGroupAction::Copy {
             let pending = self
                 .images
@@ -332,7 +335,14 @@ impl Host<'_> {
                 self.report_send(message!("iPhone 未连接，无法发送"));
                 return;
             }
-            (Operation::SendHistory, None)
+            self.images.cancel(Operation::SelectFiles);
+            self.images.cancel(Operation::SendHistory);
+            let op = if action == ImageGroupAction::Originals {
+                Operation::SelectFiles
+            } else {
+                Operation::SendHistory
+            };
+            (op, None)
         };
         let history = self.history.clone();
         let origin = if action == ImageGroupAction::Originals {
@@ -389,10 +399,12 @@ impl Host<'_> {
                             host.report_send(message!("已有更新的复制内容，整组图片未发送"));
                             return;
                         }
-                        host.send_history_clip(row, Ok(clip), targets);
+                        host.send_history_clip(row, Ok(clip), targets, &photos);
                     }
                     Ok(GroupUse::Originals(request)) => {
-                        if targets.is_empty() || !host.any_online() {
+                        if targets.is_empty()
+                            || file_targets.is_none_or(|original| original != host.file_targets())
+                        {
                             host.confirm_local_request(request);
                         } else if let [key] = targets.as_slice() {
                             host.with_phone(*key, |owner| owner.send_request(request));

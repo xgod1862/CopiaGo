@@ -1,15 +1,14 @@
-; Generated from the static deploy.ps1 by the signed Explorer packaging step.
-#include ExplorerDir + "\deployment-source.iss"
+; Generated from the reviewed deploy.ps1, also used to remove an old signed extension.
+#include DeploymentDir + "\deployment-source.iss"
 
-procedure UpdateExplorerIdentity(Installing: Boolean);
+procedure UpdateExplorerIdentity(Installing: Boolean; Directory: String);
 var
-  Parameters, ExeName, Directory, Action, Warning: String;
+  Parameters, ExeName, Action, Warning: String;
   ResultCode: Integer;
   Started: Boolean;
 begin
   if GetWindowsVersion < $0A0055F0 then
     Exit;
-  Directory := ExpandConstant('{app}');
   ExeName := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   if Installing then
   begin

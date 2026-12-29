@@ -82,6 +82,7 @@ pub enum HistoryAction {
     ReselectFiles(u64, usize),
     RetryFile(u64),
     RetryItem(u64, usize),
+    RetryAsFile(u64, usize),
     FileHint(FileHintAction),
     Copy(HistoryRowId),
     RevealFile(HistoryRowId),
@@ -524,6 +525,15 @@ impl HistoryPage {
         self.set_filters(Filter::Pc, None);
     }
 
+    /// An explicit send must show its task even when the tray was
+    /// last filtered to another phone or to text. Leave compatible filters alone.
+    pub fn show_file_tasks(&mut self) {
+        if !self.shows_files_from(Source::Pc) {
+            self.device = None;
+            self.set_filters(Filter::All, None);
+        }
+    }
+
     pub fn local_only(&self) -> bool {
         self.local_only
     }
@@ -600,6 +610,11 @@ impl HistoryPage {
             checked: vec![],
         });
     }
+    /// Newly connected phones were never offered in this chooser.
+    pub fn recipient_keys(&self) -> Option<&[i64]> {
+        self.recipients.as_ref().map(|pick| pick.keys.as_slice())
+    }
+
     pub fn take_recipients(&mut self) -> Vec<i64> {
         self.recipients
             .take()
@@ -993,16 +1008,34 @@ impl HistoryPage {
             .map(|r| r.revision)
     }
 
-    /// Selections may span multiple PC image rows. Filtering the list must not
-    /// invalidate a send, but removing or reusing any of its row IDs must.
+    /// Include forwarded phone files, even when their local copy outlives
+    /// the record. Filtering a row out does not revoke its source revision.
     pub fn file_source_revision(&self, id: HistoryRowId) -> Option<u64> {
         self.record(id)
             .filter(|r| {
-                id.source == Source::Pc
-                    && (r.entry.kind == "pc_files"
-                        || (r.entry.kind == "image" && r.entry.image_group != 0))
+                matches!(
+                    (id.source, r.entry.kind.as_str()),
+                    (Source::Pc, "pc_files" | "image") | (Source::Phone, "file")
+                )
             })
             .map(|r| r.revision)
+    }
+
+    /// Snapshot the rows affected by the current Clear action before refresh.
+    /// Clearing one phone must preserve sends from its peers and the computer.
+    pub fn cleared_file_sources(&self, source: Source) -> Vec<HistoryRowId> {
+        self.list(source)
+            .records
+            .iter()
+            .filter(|r| {
+                source == Source::Pc || self.device.is_none_or(|key| key == r.entry.device_key)
+            })
+            .map(|r| HistoryRowId {
+                source,
+                id: r.entry.id,
+            })
+            .filter(|&row| self.file_source_revision(row).is_some())
+            .collect()
     }
 
     pub fn filter(&self) -> Filter {
@@ -1599,6 +1632,9 @@ impl HistoryPage {
                         .row_action(i)
                         .is_some_and(|a| a != RowAction::Reselect && card.action_enabled(a))
             }),
+            HistoryAction::RetryAsFile(id, i) => {
+                card(id).is_some_and(|card| card.can_act && card.offers_file_retry(i))
+            }
             HistoryAction::CancelUpload(id) => {
                 card(id).map_or(self.status.upload_id == Some(id), |card| !card.finished)
             }

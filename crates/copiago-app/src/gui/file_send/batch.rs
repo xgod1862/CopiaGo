@@ -74,8 +74,8 @@ pub(super) fn prepare(
                 .ok_or(PrepareError::Changed)?,
         );
     }
-    if !request.verify_batch(batch.indices(), stamps) {
-        batch.reject(batch.indices().start);
+    if let Err(index) = request.verify_batch(batch.indices(), stamps) {
+        batch.reject(index);
         return Err(PrepareError::Changed);
     }
     Ok(Payload::Batch(files))
@@ -125,18 +125,26 @@ fn history_only_claims_a_whole_batch_was_sent_for_matching_results() {
 }
 
 impl Host<'_> {
-    pub(in crate::gui) fn retry_batch_item(&mut self, id: u64, index: usize) {
+    pub(in crate::gui) fn retry_batch_item(&mut self, id: u64, index: usize, as_file: bool) {
         if self.phone.settings.settings().file_shortcut
             // Any unsaved row of the finished batch can be retried, not only the first failure.
             && matches!(&self.phone.sender.task, Task::Finished {retry: Some((Retry::Item(_), _)), ..})
-            && let Some(request) = self.phone.sender.task.retry(id)
-            && let Some(batch) = self.phone.sender.batch.as_ref().and_then(|b| b.retry(index))
+            && let Some(mut request) = self.phone.sender.task.retry(id)
+            && let Some(batch) = self.phone.sender.batch.as_ref().and_then(|b| {
+                if as_file {
+                    b.retry_as_file(index)
+                } else {
+                    b.retry(index)
+                }
+            })
         {
+            // A manual retry is independent of later automatic sync changes.
+            request.auto_photos = false;
             diagnostic::event(format_args!(
-                "event=file_batch id={id} stage=retry item={}",
+                "event=file_batch id={id} stage=retry as_file={as_file} item={}",
                 index + 1
             ));
-            self.start_file(request, Some(batch), Some(id));
+            self.start_file(request, Some(batch), SendStart::Retry(id));
         }
     }
 
@@ -253,6 +261,15 @@ impl Host<'_> {
             reason.clone().filter(|_| retry.is_some()),
             cause == "cancelled",
         );
+        if batch.has_unconfirmed_photos() {
+            let warning = message!("之前的相册保存未确认，请另行核对「照片」。");
+            let note = &mut self.phone.sender.track.batch_reason;
+            *note = Some(match note.take() {
+                Some(reason) => message!("{a} · {b}", a = reason, b = warning.clone()),
+                None => warning.clone(),
+            });
+            notice = message!("{a} · {b}", a = notice, b = warning);
+        }
         if let Some(reason) = reason
             && retry.is_some()
             && (unknown == 0 || cause != "cancelled")

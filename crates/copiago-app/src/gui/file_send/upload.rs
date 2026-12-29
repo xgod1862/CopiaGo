@@ -254,14 +254,14 @@ impl Host<'_> {
         {
             self.phone.settings.observe_shortcut(revision);
         }
-        if result == Err(UploadError::ShortcutVersion)
-            || (result == Err(UploadError::PhotosUnavailable)
-                && self
-                    .updater
-                    .shortcut
-                    .offer()
-                    .is_some_and(|(available, _)| available >= [1, 2, 0]))
-        {
+        // Only offer an installation link that can actually add Photos.
+        let photo_upgrade = result == Err(UploadError::PhotosUnavailable)
+            && self
+                .updater
+                .shortcut
+                .offer()
+                .is_some_and(|(available, _)| available >= [1, 2, 0]);
+        if result == Err(UploadError::ShortcutVersion) || photo_upgrade {
             self.phone.sender.track.recover(
                 id,
                 request,
@@ -271,7 +271,13 @@ impl Host<'_> {
             );
         }
         if self.phone.sender.batch.is_some() {
-            let reason = result.err().map(upload_error);
+            let reason = if photo_upgrade {
+                Some(message!(
+                    "未发送。请扫码更新「CopiaGo传文件」以存入相册，或点「改发文件」。"
+                ))
+            } else {
+                result.err().map(upload_error)
+            };
             let cause = match result {
                 Ok(()) => "finished",
                 Err(UploadError::Disconnected) => "disconnected",
@@ -434,7 +440,7 @@ pub(super) fn save_failed() -> Message {
 pub(super) fn upload_error(error: UploadError) -> Message {
     match error {
         UploadError::PhotosUnavailable => message!(
-            "未发送。存入相册需要 1.2.0 或更新的「CopiaGo传文件」。请更新指令后重试。若有原文件，也可关闭相册保存后用「发送文件」。"
+            "未发送。存入相册需「CopiaGo传文件」1.2.0 或以上，当前未查到可用更新。可点「改发文件」。"
         ),
         UploadError::ShortcutVersion => {
             message!(
@@ -446,7 +452,7 @@ pub(super) fn upload_error(error: UploadError) -> Message {
         }
         UploadError::AuthorizationTimeout => {
             message!(
-                "未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。若找不到文件夹，请在「文件 → 我的 iPhone」新建「下载」，或在指令中重选本机目录。"
+                "未收到快捷指令的有效请求。请解锁 iPhone，查看报错和授权提示。找不到文件夹时，在「文件 → 我的 iPhone」新建「下载」。重选步骤见设备设置的「目录与授权帮助」。"
             )
         }
         UploadError::DownloadTimeout => {

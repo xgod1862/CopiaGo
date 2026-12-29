@@ -128,7 +128,17 @@ enum JobMessage {
     Ready(Prepared),
 }
 
+/// Only the first preparation of a local selection may return to the
+/// reconnect / QR choice. A retry can already have successful siblings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendStart {
+    Local,
+    Private,
+    Retry(u64),
+}
+
 struct Job {
+    start: SendStart,
     started: Instant,
     rx: UnboundedReceiver<JobMessage>,
     packing: Option<(u64, u64)>,
@@ -156,11 +166,14 @@ pub(super) struct FileSender {
     wake: WindowWaker,
     batch: Option<Batch>,
     destination: Option<album::Choice>,
+    interrupted: Option<Request<HistoryRowId>>,
     task: Task<HistoryRowId, Phase, (Message, StatusTone)>,
     pub(super) first: bool,
     show_busy: bool,
     paste_result: Option<u64>,
     pub(super) target_epoch: u64,
+    /// Even a quick reconnect to the same paired device invalidates open prompts.
+    pub(super) connection_serial: u64,
     track: card::CardTrack,
 }
 
@@ -170,11 +183,13 @@ impl FileSender {
             wake,
             batch: None,
             destination: None,
+            interrupted: None,
             task: Task::Idle,
             first: false,
             show_busy: false,
             paste_result: None,
             target_epoch: 0,
+            connection_serial: 0,
             track: card::CardTrack::default(),
         }
     }
@@ -227,6 +242,30 @@ impl FileSender {
 
     pub(super) fn cancel(&mut self, reason: &'static str) -> Option<HistoryRowId> {
         self.destination = None;
+        self.interrupted = None;
+        self.cancel_task(reason)
+    }
+
+    /// Disconnecting invalidates consent, even if the same iPhone reconnects
+    /// immediately. Keep an open destination channel or an unsent disk selection.
+    fn disconnected(&mut self) -> Option<HistoryRowId> {
+        self.connection_serial = self.connection_serial.wrapping_add(1);
+        let Task::Active {
+            phase: Phase::Preparing(job),
+            request,
+            ..
+        } = &self.task
+        else {
+            return None;
+        };
+        if job.start != SendStart::Local {
+            return None;
+        }
+        self.interrupted = Some(request.clone());
+        self.cancel_task("disconnected")
+    }
+
+    fn cancel_task(&mut self, reason: &'static str) -> Option<HistoryRowId> {
         if let Some(batch) = self.batch.take() {
             if let Task::Active {
                 phase: Phase::Upload(upload),
@@ -301,7 +340,14 @@ impl Host<'_> {
     }
 
     pub(super) fn remove_file_history(&mut self, row: Option<HistoryRowId>) {
-        if self.phone.sender.revoke_destination(row) {
+        self.phone.outgoing.revoke_history_image(row);
+        let interrupted = self.phone.sender.interrupted.take_if(|files| {
+            files
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.affected(row))
+        });
+        if self.phone.sender.revoke_destination(row) || interrupted.is_some() {
             self.report_send(message!("历史记录已变化，请重新选择文件"));
         }
         if !self.phone.sender.task.belongs_to_history(row) {
@@ -322,7 +368,9 @@ impl Host<'_> {
         } else {
             // A finished retry and an unrelated destination dialog can coexist.
             let other_choice = self.phone.sender.destination.take();
-            self.phone.sender.cancel("history_removed");
+            // The next send may already have an unrelated destination prompt.
+            // revoke_destination above handles its own history dependencies.
+            self.phone.sender.cancel_task("history_removed");
             self.phone.sender.destination = other_choice;
         }
     }
@@ -393,10 +441,6 @@ impl Host<'_> {
         false
     }
 
-    pub(super) fn send_to_phone(&mut self, row: Option<HistoryRowId>, paths: Vec<PathBuf>) {
-        self.send_request(Request::new(row, paths, Mode::Manual));
-    }
-
     pub(super) fn delivery_mode(phone: &super::Phone) -> Mode {
         let settings = phone.settings.settings();
         if settings.file_shortcut && settings.unified_file_shortcut {
@@ -406,15 +450,23 @@ impl Host<'_> {
         }
     }
 
-    pub(super) fn send_request(&mut self, mut request: Request<HistoryRowId>) {
+    pub(super) fn send_request(&mut self, request: Request<HistoryRowId>) {
+        self.send_selected(request, SendStart::Local);
+    }
+
+    pub(super) fn forward_received(&mut self, request: Request<HistoryRowId>) {
+        self.send_selected(request, SendStart::Private);
+    }
+
+    fn send_selected(&mut self, mut request: Request<HistoryRowId>, start: SendStart) {
         request.mode = Self::delivery_mode(&self.phone);
         if self.phone.settings.settings().save_photos
             && request.mode == Mode::Unified
-            && self.ask_photo_destination(&mut request)
+            && self.ask_photo_destination(&mut request, start)
         {
             return;
         }
-        self.start_file(request, None, None);
+        self.start_file(request, None, start);
     }
 
     fn plan_batch(request: &Request<HistoryRowId>) -> Option<Batch> {
@@ -436,7 +488,7 @@ impl Host<'_> {
         if self.phone.sender.batch.is_none()
             && let Some(request) = self.phone.sender.task.retry(id)
         {
-            self.start_file(request, None, Some(id));
+            self.start_file(request, None, SendStart::Retry(id));
         }
     }
 
@@ -452,17 +504,23 @@ impl Host<'_> {
         &mut self,
         request: Request<HistoryRowId>,
         batch: Option<Batch>,
-        previous: Option<u64>,
+        start: SendStart,
     ) {
         // All paths, including an album confirmation and both retry actions,
         // pass this point before opening the files or allocating an upload.
         if !self.check_file_history(&request) || !self.can_start_file() {
             return;
         }
+        let previous = match start {
+            SendStart::Retry(id) => Some(id),
+            SendStart::Local | SendStart::Private => None,
+        };
         let batch = batch.or_else(|| Self::plan_batch(&request));
-        // A one-file selection uses the same wire protocol but keeps the
-        // single-file status, receipt and retry UI. An item retry keeps its siblings.
-        self.phone.sender.batch = batch.clone().filter(|b| b.results().len() > 1);
+        // Even one Photos item needs a per-item destination and a retained
+        // receipt on retry. Ordinary single files keep their existing UI.
+        self.phone.sender.batch = batch
+            .clone()
+            .filter(|b| request.save_photos || b.results().len() > 1);
         let (tx, rx) = unbounded_channel();
         let wake = self.phone.sender.wake;
         let started = Instant::now();
@@ -470,6 +528,11 @@ impl Host<'_> {
         self.phone.sender.track.history_revision = request
             .row
             .and_then(|row| self.history_page.file_revision(row));
+        if request.save_photos && !request.auto_photos {
+            // Explicit history sends should expose receipts and recovery even
+            // when opened under Images. Background sync keeps the user's filter.
+            self.history_page.show_file_tasks();
+        }
         self.phone.sender.track.start(
             id,
             &request,
@@ -503,6 +566,7 @@ impl Host<'_> {
             id,
             request: request.clone(),
             phase: Phase::Preparing(Job {
+                start,
                 started,
                 rx,
                 packing: None,
@@ -565,7 +629,10 @@ impl Host<'_> {
 }
 impl super::phones::Phone {
     pub(super) fn file_busy(&self) -> bool {
-        self.sender.destination.is_some() || self.sender.task.busy() || self.pushes.file_pending()
+        self.sender.destination.is_some()
+            || self.sender.interrupted.is_some()
+            || self.sender.task.busy()
+            || self.pushes.file_pending()
     }
 }
 
@@ -586,7 +653,8 @@ impl FileSender {
         matches!(self.task, Task::Active{id,..}|Task::Finished{id,..} if id==task)
     }
     pub(super) fn preparing(&self) -> bool {
-        self.destination.is_some()
+        self.interrupted.is_some()
+            || self.destination.is_some()
             || matches!(
                 self.task,
                 Task::Active {
@@ -598,6 +666,12 @@ impl FileSender {
 }
 impl Host<'_> {
     pub(super) fn file_prepared(&mut self, now: Instant) {
+        if !self.explorer.confirming()
+            && let Some(files) = self.phone.sender.interrupted.take()
+        {
+            self.reconfirm_local_send(files);
+            return;
+        }
         if self.phone.sender.destination.is_some() {
             self.poll_photo_destination();
             return;
@@ -762,6 +836,7 @@ impl Host<'_> {
                     },
                     copiago_core::settings::SyncKind::File,
                     None,
+                    None,
                 );
             }
             Err(err) => {
@@ -788,7 +863,9 @@ impl Host<'_> {
     }
 
     pub(super) fn file_disconnected(&mut self) {
-        self.phone.sender.destination = None;
+        if let Some(row) = self.phone.sender.disconnected() {
+            self.history_page.cancel_send(row);
+        }
         self.invalidate_picker();
         if let Task::Active { id, .. } = self.phone.sender.task {
             diagnostic::event(format_args!("event=file_push id={id} result=disconnected"));

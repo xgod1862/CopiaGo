@@ -22,16 +22,34 @@ const RETRY_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Network {
+    /// Windows interface LUID. The same address may be reassigned to a
+    /// different adapter while the user is confirming a large selection.
+    pub luid: u64,
     pub address: Ipv4Addr,
     pub prefix: u8,
 }
 
 impl Network {
+    /// Address-only binding cannot distinguish two interfaces with the
+    /// same IP. Count even adapters excluded from the picker (e.g. VPNs).
+    pub fn unambiguous(candidates: Vec<(Option<String>, Self)>) -> Vec<(String, Self)> {
+        let mut counts = std::collections::HashMap::new();
+        for (_, network) in &candidates {
+            *counts.entry(network.address).or_insert(0usize) += 1;
+        }
+        candidates
+            .into_iter()
+            .filter(|(_, n)| counts[&n.address] == 1 && n.allows(n.address))
+            .filter_map(|(name, n)| name.map(|name| (name, n)))
+            .collect()
+    }
+
     fn allows(self, client: Ipv4Addr) -> bool {
         let mask = u32::MAX
             .checked_shl(32 - u32::from(self.prefix.min(32)))
             .unwrap_or(0);
-        (1..=32).contains(&self.prefix)
+        self.luid != 0
+            && (1..=30).contains(&self.prefix)
             && client.is_private()
             && self.address.is_private()
             && (self.address.to_bits() ^ client.to_bits()) & mask == 0
@@ -148,9 +166,10 @@ impl Session {
         }
     }
 
-    /// Count only completed response bodies. Never count HEAD, failed writes
-    /// or duplicate byte ranges as completion. Bound fragmented request state.
-    fn complete(&mut self, mut part: Range<u64>, size: u64) {
+    /// Keep the successfully written prefix of an interrupted GET. Only a
+    /// successful response can start the retry grace, even when a partial
+    /// write overlaps a previously completed suffix.
+    fn record_body(&mut self, mut part: Range<u64>, size: u64, complete: bool) {
         if self.sent {
             return;
         }
@@ -162,7 +181,7 @@ impl Session {
             part.end = part.end.max(old.end);
             false
         });
-        if part == (0..size) {
+        if complete && part == (0..size) {
             self.sent = true;
             self.accept_until = Some(Instant::now() + RETRY_GRACE);
             self.event(Event::Sent);
@@ -252,22 +271,39 @@ impl Session {
         file: &mut Download<impl Read + Seek>,
         range: Range<u64>,
     ) -> io::Result<()> {
-        let mut left = range.end - range.start;
+        let mut end = range.start;
         let mut buf = vec![0u8; 64 * 1024];
-        while left > 0 && self.transfer_active() {
-            let count = left.min(buf.len() as u64) as usize;
-            file.file.read_exact(&mut buf[..count])?;
-            if !self.transfer_active() {
-                return Ok(());
+        let result = (|| {
+            if range.is_empty() {
+                return socket.flush();
             }
-            socket.write_all(&buf[..count])?;
-            left -= count as u64;
+            while end < range.end && self.transfer_active() {
+                let count = (range.end - end).min(buf.len() as u64) as usize;
+                file.file.read_exact(&mut buf[..count])?;
+                // write_all hides a short, successful write before the next
+                // error. Safari may resume at that exact byte offset.
+                let mut pending = &buf[..count];
+                while !pending.is_empty() && self.transfer_active() {
+                    let n = match socket.write(pending) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        written => written?,
+                    };
+                    socket.flush()?;
+                    end += n as u64;
+                    pending = &pending[n..];
+                }
+            }
+            Ok(())
+        })();
+        if self.transfer_active() && (end > range.start || result.is_ok()) {
+            self.record_body(
+                range.start..end,
+                file.size,
+                result.is_ok() && end == range.end,
+            );
         }
-        if left == 0 && self.transfer_active() {
-            socket.flush()?;
-            self.complete(range, file.size);
-        }
-        Ok(())
+        result
     }
 }
 
@@ -279,12 +315,19 @@ pub fn run(
     control: Control,
     events: Sender<Event>,
     english: bool,
+    still_selected: impl Fn() -> bool,
 ) -> io::Result<()> {
     if !network.allows(network.address) || control.stopped() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let listener = TcpListener::bind((network.address, 0))?;
     listener.set_nonblocking(true)?;
+    // Re-check the LUID after binding, before exposing the URL, and before
+    // each new request. Host notifications revoke ongoing transfers.
+    if !still_selected() {
+        control.cancel();
+        return Ok(());
+    }
     let mut session = Session::new(listener.local_addr()?.to_string(), control, events, english)?;
     session.event(Event::Ready(format!(
         "http://{}{}",
@@ -294,6 +337,10 @@ pub fn run(
         session.update();
         match listener.accept() {
             Ok((stream, std::net::SocketAddr::V4(addr))) if network.allows(*addr.ip()) => {
+                if !still_selected() {
+                    session.control.cancel();
+                    break;
+                }
                 // A cancelled preview or a failed range request may be retried.
                 let _ = session.serve(*addr.ip(), stream, &mut file);
             }

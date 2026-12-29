@@ -17,7 +17,7 @@ const PEAK_LIMIT_BYTES: usize = 30_000_000;
 fn long_png_preview_streams_the_original() -> Result<()> {
     let size = ImageSize::checked(1200, 20000)?;
     let png = with_factory(|factory| {
-        encode_png_with(factory, size, |frame| {
+        encode_png_with(factory, size, PngTarget::Transfer, |frame| {
             let rows = vec![255; size.stride() as usize * 20];
             for _ in 0..1000 {
                 // SAFETY: rows contains twenty complete BGRA rows.
@@ -201,7 +201,7 @@ fn synthetic_jpeg() -> Result<Vec<u8>> {
             }
             frame.Commit()?;
             encoder.Commit()?;
-            read_encoded_stream(&stream)
+            read_encoded_stream(&stream, MAX_IMAGE_BYTES)
         }
     })
 }
@@ -265,4 +265,69 @@ fn progressive_jpeg_thumbnail_uses_bounded_memory() {
     );
     send.unwrap();
     print!("{report}");
+}
+
+#[test]
+fn large_local_png_does_not_expand_the_encoded_input_or_relay_budget() {
+    let large = ImageSize::checked(8000, 6000).unwrap();
+    assert!(PngTarget::Clipboard.limit(large) > large.pixel_bytes());
+    assert_eq!(PngTarget::Transfer.limit(large), 64 * 1024 * 1024);
+    assert!(check_encoded_size(MAX_IMAGE_BYTES + 1).is_err());
+    assert!(ImageSize::checked(10_000, 5_001).is_err());
+    assert_eq!(
+        PngTarget::Clipboard.limit(ImageSize::checked(128, 64).unwrap()),
+        MAX_IMAGE_BYTES
+    );
+}
+
+#[test]
+fn clipboard_png_above_the_transfer_limit_still_has_a_history_thumbnail() -> Result<()> {
+    // Repeat a block larger than the DEFLATE window so WIC produces a real
+    // oversized PNG without needing a 64 MiB fixture or a full source bitmap.
+    let size = ImageSize::checked(4160, 4096)?;
+    let mut rows = vec![0; size.stride() as usize * 4];
+    let mut state = 1_u32;
+    for pixel in rows.as_chunks_mut::<4>().0 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *pixel = state.to_le_bytes();
+    }
+    let png = with_factory(|factory| {
+        encode_png_with(factory, size, PngTarget::Clipboard, |frame| {
+            for _ in 0..size.height / 4 {
+                // SAFETY: rows contains four complete BGRA rows.
+                unsafe { frame.WritePixels(4, size.stride(), &rows)? };
+            }
+            Ok(())
+        })
+    })?;
+    assert!(png.len() > MAX_IMAGE_BYTES);
+    assert!(matches!(
+        decode_preview(&png, 88, 56),
+        Err(ImageError::ImageTooLarge)
+    ));
+    assert!(matches!(
+        crate::clipboard::PreparedImage::in_memory(&png),
+        Err(crate::clipboard::ClipboardError::ImageTooLarge)
+    ));
+    let thumbnail = prepared_png_thumbnail(&png, 88, 56)?;
+    assert_eq!(decode(&thumbnail)?.dimensions(), (57, 56));
+    assert!(matches!(
+        png_for_device(png),
+        Err(ImageError::ImageTooLarge)
+    ));
+    Ok(())
+}
+
+#[test]
+fn prepared_heic_thumbnail_uses_the_clipboard_orientation() {
+    let mut prepared =
+        crate::clipboard::PreparedImage::in_memory(include_bytes!("fixtures/two-colors.heic"))
+            .unwrap();
+    let png = prepared.thumbnail_png(88, 56).unwrap();
+    let thumbnail = decode(&png).unwrap();
+    assert_eq!(thumbnail.dimensions(), (88, 53));
+    assert!(thumbnail.pixels()[22 * 4 + 2] > 180);
+    assert!(thumbnail.pixels()[66 * 4 + 1] > 160);
 }

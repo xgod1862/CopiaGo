@@ -190,9 +190,19 @@ impl SettingsView {
                 ) if *old != Some(*key) => Some(*key),
                 _ => None,
             };
+            let opening_help = state.folder_help
+                && !matches!(
+                    self.layout.content,
+                    ContentKey::Settings {
+                        folder_help: true,
+                        ..
+                    }
+                );
             self.layout = next_layout;
             if opening {
                 self.reveal(animator, SettingsAction::ConfirmFileShortcut, now)?;
+            } else if opening_help {
+                self.reveal(animator, SettingsAction::ToggleFolderHelp, now)?;
             } else if let Some(key) = expanding {
                 // Keep the phone header and its save options together when a
                 // previously expanded phone above the new one collapses.
@@ -348,6 +358,7 @@ enum ContentKey {
         receive_folder: Option<std::path::PathBuf>,
         shortcut_setup: Option<Box<copiago_core::shortcut::ShortcutId>>,
         shortcut_version: Option<bool>,
+        folder_help: bool,
         photos: (bool, bool),
         revision: Option<[u32; 3]>,
         offer: Option<([u32; 3], [u32; 3])>,
@@ -384,6 +395,7 @@ impl LayoutKey {
                 file_ask_mb: settings.file_ask_mb,
                 receive_folder: settings.receive_folder.clone(),
                 shortcut_setup: state.shortcut_setup.then(|| Box::new(state.shortcut_id)),
+                folder_help: state.folder_help,
                 photos: (settings.save_photos, settings.save_synced_photos),
                 revision: settings.shortcut_revision,
                 offer: state.shortcut_offer,

@@ -318,6 +318,36 @@ mod tests {
     }
 
     #[test]
+    fn folder_help_expands_without_switching_the_save_protocol() -> Result<()> {
+        let _thread = CompositionThread::new()?;
+        let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;
+        let animator = Animator::new(scene.compositor(), MotionPolicy::Reduced)?;
+        let fixture = crate::settings_page::tests::Fixture::new();
+        let mut state = SettingsState::load(fixture.path(), "test");
+        let now = Instant::now();
+        let help = SettingsAction::ToggleFolderHelp;
+        assert!(!state.can_activate(help));
+        state.activate(SettingsAction::ConfirmUnifiedShortcut, now);
+        for language in [LanguagePreference::ZhCn, LanguagePreference::En] {
+            state.activate(SettingsAction::ChooseLanguage(language), now);
+            let mut view =
+                SettingsView::new(&scene, &animator, &state, SettingsScreen::Settings, now)?;
+            let top = |view: &SettingsView| view.body.action_bounds(help).unwrap().y;
+            let collapsed = top(&view);
+            assert_eq!(state.activate(help, now), None);
+            view.update(&scene, &animator, &state, now)?;
+            assert!(top(&view) > collapsed + 100.);
+            assert_separate(&view.body, now);
+            state.activate(help, now);
+            view.update(&scene, &animator, &state, now)?;
+            assert_eq!(top(&view), collapsed);
+            assert!(state.settings().unified_file_shortcut);
+            assert_eq!(state.settings().shortcut_revision, None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn open_shortcut_row_replaces_its_qr_after_refresh() -> Result<()> {
         let _thread = CompositionThread::new()?;
         let scene = PopupScene::offscreen(SettingsView::BOUNDS)?;

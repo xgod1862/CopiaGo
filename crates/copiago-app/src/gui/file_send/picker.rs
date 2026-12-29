@@ -2,8 +2,27 @@
 use super::*;
 use copiago_core::i18n::tr;
 
+enum Picked {
+    Cancelled,
+    Checked(Request<HistoryRowId>),
+    Invalid(Message),
+}
+
+/// Pin paths on the dialog thread before the recipient sheet is shown.
+/// A replacement during a disconnect must never become the new selection.
+fn check_paths(paths: Vec<PathBuf>) -> Picked {
+    if paths.is_empty() {
+        return Picked::Cancelled;
+    }
+    let request = Request::new(None, paths, Mode::Manual);
+    match inspect_selection(&request) {
+        Ok(_) => Picked::Checked(request),
+        Err(error) => Picked::Invalid(error),
+    }
+}
+
 pub(in crate::gui) struct Picker {
-    rx: mpsc::Receiver<Result<Vec<PathBuf>, i32>>,
+    rx: mpsc::Receiver<Result<Picked, i32>>,
     started: Instant,
     invalidated: bool,
     targets: Vec<i64>,
@@ -13,7 +32,7 @@ pub(in crate::gui) struct Picker {
 }
 
 impl Picker {
-    fn poll(&self) -> Option<Result<Vec<PathBuf>, Option<i32>>> {
+    fn poll(&self) -> Option<Result<Picked, Option<i32>>> {
         match self.rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(None)),
@@ -75,6 +94,16 @@ impl Host<'_> {
             self.share_notice(message!("请先完成文件选择"));
             return;
         }
+        if self.explorer.confirming() {
+            self.share_notice(message!("请先完成文件选择"));
+            return;
+        }
+        if let Some(request) = self.explorer.take_for_share() {
+            if self.check_file_history(&request) {
+                self.start_lan_share(request);
+            }
+            return;
+        }
         self.begin_picker(None, true);
     }
 
@@ -105,6 +134,7 @@ impl Host<'_> {
                         }
                     ),
                 )
+                .map(check_paths)
                 .map_err(|err| err.code().0);
                 if tx.send(result).is_ok() {
                     wake.file_answer();
@@ -157,28 +187,29 @@ impl Host<'_> {
         }
         self.popup.hold_open(false);
         match answer {
-            Ok(paths) if paths.is_empty() => {
+            Ok(Picked::Cancelled) => {
                 diagnostic::event(format_args!(
                     "event=file_picker result=cancelled duration_ms={ms}"
                 ));
                 return;
             }
-            Ok(paths) => {
-                let count = paths.len();
+            Ok(Picked::Invalid(notice)) => self.reject_selection(notice),
+            Ok(Picked::Checked(request)) => {
+                let count = request.paths.len();
                 diagnostic::event(format_args!(
                     "event=file_picker result=confirmed count={count} invalidated={invalidated} duration_ms={ms}"
                 ));
                 if share_only {
-                    self.start_lan_share(Request::new(None, paths, Mode::Shortcut));
+                    self.start_lan_share(request);
                 } else if reselect.is_none() && (disconnected || invalidated) {
                     // Never silently redirect a prepared selection to a new phone or network.
-                    self.confirm_local_files(paths);
+                    self.confirm_local_request(request);
                 } else if invalidated {
                     self.report_send(message!("连接或发送方式已变化，请重新选择文件"));
                 } else if let Some(task) = reselect {
-                    self.with_reselect_owner(task, |h| h.send_to_phone(None, paths));
+                    self.with_reselect_owner(task, |h| h.send_request(request));
                 } else {
-                    self.prepare_files(None, paths);
+                    self.prepare_files(request);
                 }
             }
             Err(code) => {
@@ -190,6 +221,23 @@ impl Host<'_> {
         }
         self.redraw(now);
     }
+}
+
+#[test]
+fn picker_pins_files_before_recipient_choice_and_reconnect() {
+    let dir = super::tests::Fixture::new();
+    let a = dir.sample("a.jpg", b"test");
+    let b = dir.sample("b.pdf", b"old");
+    let Picked::Checked(request) = check_paths(vec![a, b.clone()]) else {
+        panic!()
+    };
+    let kept = request.clone();
+    fs::rename(&b, b.with_extension("old")).unwrap();
+    fs::write(b, b"new").unwrap();
+    assert_eq!(
+        inspect_selection(&kept),
+        Err(PrepareError::Changed.notice())
+    );
 }
 
 #[test]
@@ -206,7 +254,7 @@ fn invalidated_dialog_still_reports_completion_or_thread_exit() {
         };
         assert!(picker.poll().is_none());
         if !closed {
-            tx.send(Ok(vec![])).unwrap();
+            tx.send(Ok(Picked::Cancelled)).unwrap();
         }
         drop(tx);
         assert_eq!(picker.poll().unwrap().is_err(), closed);

@@ -1013,7 +1013,7 @@ impl ActiveSession<'_> {
         &self,
         clip: Clip,
         id: Option<u64>,
-        auto: Option<crate::SyncEpoch>,
+        guard: Option<crate::PushGuard>,
     ) -> Result<(), PasteboardError> {
         if !self.ready.get() {
             return Err(PasteboardError::Disconnected);
@@ -1022,7 +1022,7 @@ impl ActiveSession<'_> {
         {
             return Err(PasteboardError::Disconnected);
         }
-        self.commands.send_push(clip, id, auto)?;
+        self.commands.send_push(clip, id, guard)?;
         self.outstanding_pushes.borrow_mut().push_back(id);
         Ok(())
     }
@@ -1181,10 +1181,12 @@ impl Phase<'_> {
             {
                 return Err(Interrupted::UsbDetached);
             }
-            Input::Command(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..))) => {
-                let (clip, id, auto) = command.into_push();
+            Input::Command(
+                command @ (DeviceCommand::Push(..) | DeviceCommand::GuardedPush(..)),
+            ) => {
+                let (clip, id, guard) = command.into_push();
                 let result = match self {
-                    Self::Session(active) => active.queue_push(clip, id, auto),
+                    Self::Session(active) => active.queue_push(clip, id, guard),
                     _ => Err(PasteboardError::Disconnected),
                 };
                 if result.is_err() {

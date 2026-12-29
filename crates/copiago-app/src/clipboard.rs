@@ -1,11 +1,13 @@
 //! Clipboard sequence tracking and sync policy shared by both desktop modes.
 
+use crate::file_task::HistoryOrigin;
 use copiago_core::{
     clip::Clip,
     files::{OfferDecision, decide_offer},
-    settings::{Settings, SyncKind},
+    settings::{Settings, SettingsChange, SyncKind},
 };
-use copiago_device::{DeviceCommand, DeviceEvent, SyncEpoch};
+use copiago_device::{DeviceCommand, DeviceEvent, PushGuard, SyncEpoch};
+use copiago_ui::history::HistoryRowId;
 use copiago_win::clipboard::{
     ClipboardCopy, ClipboardError, ClipboardRead, PreparedImage, ReadSequence,
 };
@@ -35,7 +37,12 @@ fn image_relay(
         return None;
     }
     let png = match staged {
-        Ok(image) => image.with_png(<[u8]>::to_vec).ok(),
+        Ok(image) => image
+            .with_png(|png| {
+                (png.len() <= copiago_win::image::MAX_IMAGE_BYTES).then(|| png.to_vec())
+            })
+            .ok()
+            .flatten(),
         // Preserve phone-to-phone delivery if only Windows staging failed.
         Err(ClipboardError::Win32(_)) => copiago_win::image::png_for_device(bytes.to_vec()).ok(),
         Err(_) => None,
@@ -44,6 +51,34 @@ fn image_relay(
         bytes,
         uti: "public.png".into(),
     })
+}
+
+/// A clipboard write belongs to exactly one permission path. Manual history
+/// writes outlive automatic preference changes, but not source deletions.
+#[derive(Clone)]
+pub(super) enum PushSource {
+    Manual(Option<HistoryOrigin<HistoryRowId>>),
+    Windows,
+    Relay,
+}
+
+struct QueuedImage {
+    guard: PushGuard,
+    source: PushSource,
+    group: bool,
+}
+
+impl QueuedImage {
+    fn revoked_by(&self, change: &SettingsChange) -> bool {
+        use SettingsChange::*;
+        match (&self.source, change) {
+            (PushSource::Windows, PushImageFiles(false)) => self.group,
+            (PushSource::Windows, Push(false)) | (PushSource::Relay, Relay(false)) => true,
+            (PushSource::Windows | PushSource::Relay, PushTypes(types))
+            | (PushSource::Relay, PullTypes(types)) => !types.contains(&SyncKind::Image),
+            _ => false,
+        }
+    }
 }
 
 pub(super) struct ClipboardSync {
@@ -59,6 +94,7 @@ pub(super) struct ClipboardSync {
     taken_at: Option<std::time::Instant>,
     written_sequence: Option<u32>,
     last_sent: Option<[u8; 32]>,
+    queued_image: Option<QueuedImage>,
     // Retain an eligible phone copy until it is superseded or used manually.
     pending_clip: Option<Clip>,
 }
@@ -96,6 +132,7 @@ impl ClipboardSync {
             taken_at: None,
             written_sequence: None,
             last_sent: None,
+            queued_image: None,
             pending_clip: None,
         }
     }
@@ -151,7 +188,14 @@ impl ClipboardSync {
                 .is_some_and(|read| read.matches(sequence))
     }
 
-    pub(super) fn should_read_windows(&mut self, sequence: u32, record: bool) -> bool {
+    /// Carry the original event time through group preparation. Reading the
+    /// clock again here would invalidate this very copy as soon as it started.
+    pub(super) fn should_read_windows(
+        &mut self,
+        sequence: u32,
+        record: bool,
+        at: std::time::Instant,
+    ) -> bool {
         if sequence != 0 && std::mem::take(&mut self.await_sequence) {
             self.observed_sequence = sequence;
             return false;
@@ -166,7 +210,7 @@ impl ClipboardSync {
         }
         // A local copy still wins over an older phone read when both outgoing
         // sync and PC history are off.
-        self.admit_copy(std::time::Instant::now());
+        self.admit_copy(at);
         record || self.auto_push()
     }
 
@@ -187,12 +231,18 @@ impl ClipboardSync {
         &mut self,
         clip: Clip,
         id: Option<u64>,
-        manual: bool,
+        source: PushSource,
         commands: &mpsc::Sender<DeviceCommand>,
     ) -> Result<bool, PushQueueError> {
+        let manual = matches!(source, PushSource::Manual(_));
         if !manual && self.epoch.paused() {
             return Ok(false);
         }
+        let image = matches!(clip, Clip::Image { .. } | Clip::Images(_)).then(|| QueuedImage {
+            guard: PushGuard::image((!manual).then_some(self.epoch)),
+            source,
+            group: matches!(clip, Clip::Images(_)),
+        });
         // File sends are explicit. Hash only once on the device worker, not on the GUI.
         let fingerprint = if matches!(clip, Clip::OutboundFile { .. }) {
             None
@@ -203,17 +253,55 @@ impl ClipboardSync {
             return Ok(false);
         }
         commands
-            .try_send(if manual {
+            .try_send(if let Some(image) = &image {
+                DeviceCommand::GuardedPush(clip, id, image.guard.clone())
+            } else if manual {
                 DeviceCommand::Push(clip, id)
             } else {
-                DeviceCommand::AutoPush(clip, id, self.epoch)
+                DeviceCommand::GuardedPush(clip, id, PushGuard::automatic(self.epoch))
             })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => PushQueueError::Full,
                 mpsc::error::TrySendError::Closed(_) => PushQueueError::Closed,
             })?;
+        self.cancel_queued_image();
+        self.queued_image = image;
         self.last_sent = fingerprint;
         Ok(true)
+    }
+
+    /// A new local copy supersedes even a queued selection that is still
+    /// waiting for a slow SET. Each recipient has its own cancellation token.
+    pub(super) fn cancel_queued_image(&mut self) {
+        if let Some(image) = self.queued_image.take() {
+            image.guard.cancel_image();
+            self.last_sent = None;
+        }
+    }
+
+    pub(super) fn revoke_image_setting(&mut self, change: &SettingsChange) {
+        if self
+            .queued_image
+            .as_ref()
+            .is_some_and(|image| image.revoked_by(change))
+        {
+            self.withdraw_image();
+        }
+    }
+
+    pub(super) fn revoke_history_image(&mut self, row: Option<HistoryRowId>) {
+        if matches!(self.queued_image.as_ref().map(|image| &image.source),
+            Some(PushSource::Manual(Some(origin))) if origin.affected(row))
+        {
+            self.withdraw_image();
+        }
+    }
+
+    fn withdraw_image(&mut self) {
+        if let Some(image) = self.queued_image.take() {
+            image.guard.withdraw_image();
+            self.last_sent = None;
+        }
     }
 
     /// Classifies a Windows copy for PC history recording and automatic push.
@@ -380,6 +468,9 @@ impl ClipboardSync {
     /// These changes bypass receive_phone. Never offer a stale held copy or
     /// suppress the next PC copy just because it matched an earlier push.
     pub(super) fn observe_device_event(&mut self, event: &DeviceEvent) -> bool {
+        if event.is_observation() || matches!(event, DeviceEvent::FileTargetChanged(_)) {
+            self.cancel_queued_image();
+        }
         if matches!(
             event,
             DeviceEvent::ClipboardCleared
@@ -507,8 +598,8 @@ mod tests {
         assert!(!sync.has_pending());
         assert!(!sync.may_relay(SyncKind::Text));
         assert!(matches!(sync.decide_offer(5), OfferDecision::Ignore));
-        assert!(!sync.should_read_windows(11, false));
-        assert!(sync.should_read_windows(12, true));
+        assert!(!sync.should_read_windows(11, false, std::time::Instant::now()));
+        assert!(sync.should_read_windows(12, true, std::time::Instant::now()));
         let action = sync
             .classify_windows(copy(ClipboardRead::Text("local".into()), false), true)
             .unwrap();
@@ -519,22 +610,25 @@ mod tests {
         );
         let (tx, mut rx) = mpsc::channel(2);
         assert!(matches!(
-            sync.queue_push(text(), None, false, &tx),
+            sync.queue_push(text(), None, PushSource::Windows, &tx),
             Ok(false)
         ));
-        assert!(matches!(sync.queue_push(text(), None, true, &tx), Ok(true)));
+        assert!(matches!(
+            sync.queue_push(text(), None, PushSource::Manual(None), &tx),
+            Ok(true)
+        ));
         assert!(matches!(rx.try_recv(), Ok(DeviceCommand::Push(_, None))));
 
         control.set_paused(false);
         sync.set_epoch(control.current(), 13);
-        assert!(!sync.should_read_windows(13, true));
-        assert!(sync.should_read_windows(14, false));
+        assert!(!sync.should_read_windows(13, true, std::time::Instant::now()));
+        assert!(sync.should_read_windows(14, false, std::time::Instant::now()));
         assert!(matches!(
-            sync.queue_push(text(), None, false, &tx),
+            sync.queue_push(text(), None, PushSource::Windows, &tx),
             Ok(true)
         ));
         assert!(
-            matches!(rx.try_recv(), Ok(DeviceCommand::AutoPush(_, None, epoch)) if epoch == control.current())
+            matches!(rx.try_recv(), Ok(DeviceCommand::GuardedPush(_, None, guard)) if guard.epoch == Some(control.current()))
         );
         assert!(matches!(
             sync.receive_phone(text(), false),
@@ -560,7 +654,7 @@ mod tests {
             let paused = control.current();
             sync.set_epoch(paused, 10);
             // On resume, observe the sequence before installing the baseline.
-            assert!(sync.should_read_windows(11, true));
+            assert!(sync.should_read_windows(11, true, std::time::Instant::now()));
             let reading = sync.begin_windows_read();
             let action = sync
                 .classify_windows(copy(ClipboardRead::Text("late".into()), false), true)
@@ -569,9 +663,9 @@ mod tests {
             control.set_paused(false);
             sync.set_epoch(control.current(), 11);
             assert!(!control.current().accepts(paused));
-            assert!(!sync.should_read_windows(11, true));
+            assert!(!sync.should_read_windows(11, true, std::time::Instant::now()));
             assert!(sync.windows_read.is_some() && reading.matches(11));
-            assert!(sync.should_read_windows(12, true));
+            assert!(sync.should_read_windows(12, true, std::time::Instant::now()));
             assert!(sync.windows_read.is_none());
             let next = sync
                 .classify_windows(copy(ClipboardRead::Text("next".into()), false), true)
@@ -585,9 +679,9 @@ mod tests {
     fn unknown_resume_sequence_does_not_replay_the_first_readable_snapshot() {
         let mut sync = ClipboardSync::new(Settings::default(), 10);
         sync.set_epoch(SyncEpoch::default(), 0);
-        assert!(!sync.should_read_windows(0, true));
-        assert!(!sync.should_read_windows(15, true));
-        assert!(sync.should_read_windows(16, true));
+        assert!(!sync.should_read_windows(0, true, std::time::Instant::now()));
+        assert!(!sync.should_read_windows(15, true, std::time::Instant::now()));
+        assert!(sync.should_read_windows(16, true, std::time::Instant::now()));
     }
 
     #[test]
@@ -595,7 +689,7 @@ mod tests {
         let mut sync = ClipboardSync::new(Settings::default(), 10);
         sync.mark_written(11);
         // Seeing a Windows notification must not change the last-write baseline.
-        assert!(!sync.should_read_windows(12, false));
+        assert!(!sync.should_read_windows(12, false, std::time::Instant::now()));
         assert!(matches!(
             sync.receive_phone(text(), true),
             PhoneClip::Hold(SyncKind::Text)
@@ -624,15 +718,18 @@ mod tests {
             let mut sync = ClipboardSync::new(Settings::default(), 10);
             let (tx, mut rx) = mpsc::channel(2);
             assert!(matches!(
-                sync.queue_push(clip.clone(), None, false, &tx),
+                sync.queue_push(clip.clone(), None, PushSource::Windows, &tx),
                 Ok(true)
             ));
             assert!(matches!(
-                sync.queue_push(clip.clone(), None, false, &tx),
+                sync.queue_push(clip.clone(), None, PushSource::Windows, &tx),
                 Ok(false)
             ));
             sync.receive_phone(Clip::Text("different".into()), false);
-            assert!(matches!(sync.queue_push(clip, None, false, &tx), Ok(true)));
+            assert!(matches!(
+                sync.queue_push(clip, None, PushSource::Windows, &tx),
+                Ok(true)
+            ));
             assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok());
         }
     }
@@ -657,17 +754,17 @@ mod tests {
             let (tx, _rx) = mpsc::channel(2);
             sync.pending_clip = Some(text());
             assert!(matches!(
-                sync.queue_push(text(), None, false, &tx),
+                sync.queue_push(text(), None, PushSource::Windows, &tx),
                 Ok(true)
             ));
             sync.observe_device_event(&DeviceEvent::PushResult(None, Ok(())));
             assert!(matches!(
-                sync.queue_push(text(), None, false, &tx),
+                sync.queue_push(text(), None, PushSource::Windows, &tx),
                 Ok(false)
             ));
             sync.observe_device_event(&event);
             assert!(matches!(
-                sync.queue_push(text(), None, false, &tx),
+                sync.queue_push(text(), None, PushSource::Windows, &tx),
                 Ok(true)
             ));
             assert!(!sync.has_pending());
@@ -699,16 +796,16 @@ mod tests {
         assert!(!marked);
         assert_eq!(kind, SyncKind::Image);
         assert!(matches!(
-            sync.queue_push(image.clone(), Some(7), false, &send),
+            sync.queue_push(image.clone(), Some(7), PushSource::Windows, &send),
             Ok(true)
         ));
         assert!(matches!(
             receive.try_recv(),
-            Ok(DeviceCommand::AutoPush(Clip::Image { bytes: png, uti }, Some(7), _))
+            Ok(DeviceCommand::GuardedPush(Clip::Image { bytes: png, uti }, Some(7), _))
                 if png == bytes && uti == "public.png"
         ));
         assert!(matches!(
-            sync.queue_push(image.clone(), None, false, &send),
+            sync.queue_push(image.clone(), None, PushSource::Windows, &send),
             Ok(false)
         ));
         assert!(receive.try_recv().is_err());
@@ -716,17 +813,17 @@ mod tests {
         // A manual send can resend the same image independently of automatic options.
         sync.settings.push_types = vec![SyncKind::Text];
         assert!(matches!(
-            sync.queue_push(image.clone(), Some(8), true, &send),
+            sync.queue_push(image.clone(), Some(8), PushSource::Manual(None), &send),
             Ok(true)
         ));
         assert!(matches!(
             receive.try_recv(),
-            Ok(DeviceCommand::Push(_, Some(8)))
+            Ok(DeviceCommand::GuardedPush(_, Some(8), guard)) if guard.epoch.is_none()
         ));
 
         sync.allow_resend();
         assert!(matches!(
-            sync.queue_push(image, None, false, &send),
+            sync.queue_push(image, None, PushSource::Windows, &send),
             Ok(true)
         ));
     }
@@ -739,12 +836,12 @@ mod tests {
     fn unpaired_pc_history_records_only_new_unmarked_copies_during_opt_in() {
         let mut prefs = Settings::default();
         let mut sync = ClipboardSync::new(prefs.clone(), 10);
-        assert!(!sync.should_read_windows(11, prefs.pc_history));
+        assert!(!sync.should_read_windows(11, prefs.pc_history, std::time::Instant::now()));
         prefs.pc_history = true;
         sync.update_settings(prefs.clone(), 12);
         // Even a pending notification must not import the pre-opt-in clipboard.
-        assert!(!sync.should_read_windows(12, prefs.pc_history));
-        assert!(sync.should_read_windows(13, prefs.pc_history));
+        assert!(!sync.should_read_windows(12, prefs.pc_history, std::time::Instant::now()));
+        assert!(sync.should_read_windows(13, prefs.pc_history, std::time::Instant::now()));
         let note = |marked| copy(ClipboardRead::Text("local".into()), marked);
         let action = sync
             .classify_windows(note(false), prefs.pc_history)
@@ -756,7 +853,7 @@ mod tests {
         );
         prefs.pc_history = false;
         sync.update_settings(prefs.clone(), 14);
-        assert!(!sync.should_read_windows(15, prefs.pc_history));
+        assert!(!sync.should_read_windows(15, prefs.pc_history, std::time::Instant::now()));
         assert!(
             sync.classify_windows(note(false), prefs.pc_history)
                 .is_none()

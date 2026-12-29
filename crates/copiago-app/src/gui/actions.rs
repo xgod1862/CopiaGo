@@ -76,7 +76,12 @@ impl Host<'_> {
             HistoryAction::ChooseFiles => self.choose_files(None),
             HistoryAction::ReselectFiles(task, _) => self.choose_files(Some(task)),
             HistoryAction::ConfirmRecipients => self.confirm_recipients(),
-            HistoryAction::RetryItem(id, i) => self.with_task(id, |h| h.retry_batch_item(id, i)),
+            HistoryAction::RetryItem(id, i) => {
+                self.with_task(id, |h| h.retry_batch_item(id, i, false))
+            }
+            HistoryAction::RetryAsFile(id, i) => {
+                self.with_task(id, |h| h.retry_batch_item(id, i, true))
+            }
             HistoryAction::RetryFile(id) => self.with_task(id, |h| h.retry_file(id)),
             HistoryAction::FileHint(action) => {
                 // The hint sits under the row that was sent, wherever the keyboard row is.
@@ -174,8 +179,8 @@ impl Host<'_> {
                     } else {
                         self.images.invalidate_history(source);
                     }
-                    if source == Source::Pc {
-                        self.remove_all_file_history(None);
+                    for row in self.history_page.cleared_file_sources(source) {
+                        self.remove_all_file_history(Some(row));
                     }
                     self.refresh_entries();
                 }
@@ -388,6 +393,11 @@ impl Host<'_> {
     }
 
     pub(super) fn setting_changed(&mut self, change: SettingsChange, now: Instant) {
+        // Invalidate the queued command before reloading preferences. Enabling
+        // an option again cannot grant permission to an earlier copy.
+        for phone in std::iter::once(&mut self.phone).chain(self.peers.values_mut()) {
+            phone.outgoing.revoke_image_setting(&change);
+        }
         if matches!(change, SettingsChange::ReceiveFolder(_)) {
             self.last_saved = None;
         }

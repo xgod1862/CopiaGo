@@ -193,19 +193,34 @@ struct RsdPasteboard<'a> {
 
 impl RsdPasteboard<'_> {
     async fn request(&mut self, request: XPCObject) -> Result<Value, PasteboardError> {
+        self.guarded_request(request, None).await
+    }
+
+    async fn guarded_request(
+        &mut self,
+        request: XPCObject,
+        image: Option<&super::ImageFence>,
+    ) -> Result<Value, PasteboardError> {
         // A request owns its service connection. Cancellation drops it, so a
         // late reply cannot be consumed as the next request's reply.
         async {
-            let stream = self.adapter.connect(self.port).await?;
-            let mut client = RemoteXpcClient::new(stream).await?;
-            client.do_handshake().await?;
-            client.send_object(request, true).await?;
-            client.recv().await
+            let failed = |_| PasteboardError::RequestFailed;
+            let stream = self
+                .adapter
+                .connect(self.port)
+                .await
+                .map_err(|_| PasteboardError::RequestFailed)?;
+            let mut client = RemoteXpcClient::new(stream).await.map_err(failed)?;
+            client.do_handshake().await.map_err(failed)?;
+            if let Some(fence) = image {
+                fence.check(self).await?;
+            }
+            client.send_object(request, true).await.map_err(failed)?;
+            client.recv().await.map_err(failed)
         }
         // Upstream tracing can render the full XPC payload.
         .with_subscriber(Dispatch::none())
         .await
-        .map_err(|_| PasteboardError::RequestFailed)
     }
 }
 
@@ -258,6 +273,7 @@ impl PasteboardBackend for RsdPasteboard<'_> {
         &mut self,
         item: SetItem,
         accepted: &mut Option<PasteboardChange>,
+        image: Option<&super::ImageFence>,
     ) -> Result<(), PasteboardError> {
         if let SetItem::File {
             delivery,
@@ -268,7 +284,7 @@ impl PasteboardBackend for RsdPasteboard<'_> {
         {
             return self.send_file(item, delivery, digest, id, accepted).await;
         }
-        let reply = self.request(set_request(item)).await?;
+        let reply = self.guarded_request(set_request(item), image).await?;
         *accepted = set_reply(&reply)?;
         Ok(())
     }

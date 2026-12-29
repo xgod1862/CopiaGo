@@ -188,13 +188,14 @@ pub(super) fn page(
     approved: bool,
     head: bool,
 ) -> io::Result<()> {
-    let (lang, request, compare, download, note, warning) = if english {
+    let (lang, request, compare, refresh_label, download, note, warning) = if english {
         (
             "en",
             "Request download",
             "Match this code on your PC, then approve the request.",
+            "Refresh status",
             "Download",
-            "Check Downloads in Safari. Keep this page open until the download finishes.",
+            "Keep this page open until Safari finishes downloading. In the Files app, tap Browse and check Downloads or your chosen Safari download folder.",
             "Unencrypted local transfer. Use a trusted network only.",
         )
     } else {
@@ -202,8 +203,9 @@ pub(super) fn page(
             "zh-CN",
             "请求下载",
             "请核对电脑上的数字，确认一致后在电脑上允许下载。",
+            "刷新状态",
             "下载文件",
-            "请在 Safari 下载列表中核对文件。下载完成前请保留此页面。",
+            "下载完成前请保留此页面。完成后打开「文件」App，点「浏览」，在「下载」或你为 Safari 设置的下载位置核对文件。",
             "局域网传输未加密，请仅在可信网络使用。",
         )
     };
@@ -214,7 +216,9 @@ pub(super) fn page(
         ),
         (_, Some(code)) => (
             r#"<meta http-equiv="refresh" content="2">"#,
-            format!("<strong>{code}</strong><p>{compare}</p>"),
+            format!(
+                r#"<strong>{code}</strong><p>{compare}</p><a href="{root}">{refresh_label}</a>"#
+            ),
         ),
         _ => (
             "",

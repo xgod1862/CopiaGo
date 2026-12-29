@@ -37,6 +37,9 @@ struct Item {
     previous: ItemResult,
     started: Arc<OnceLock<u64>>,
     receipt: SaveReceipt,
+    /// True only when the user redirected this Photos item to Files. Retain
+    /// that decision if the new attempt itself needs to be retried.
+    previous_photo: Option<ItemResult>,
     frozen: Arc<OnceLock<ItemResult>>,
 }
 
@@ -47,6 +50,7 @@ impl Item {
             previous,
             started: Arc::default(),
             receipt: SaveReceipt::new(false),
+            previous_photo: None,
             frozen: Arc::default(),
         }
     }
@@ -98,7 +102,7 @@ impl Batch {
     }
 
     /// Decide the destination once for each manifest entry and preserve it
-    /// across retries. The phone must still prove support on every request.
+    /// across normal retries. The phone must still prove support on every request.
     pub fn with_photos(mut self) -> Self {
         for item in &mut self.items {
             if is_media(&item.name) {
@@ -155,11 +159,38 @@ impl Batch {
         }
         let mut next = self.clone();
         next.items[index] = Item::new(item.name.clone(), previous);
+        next.items[index].previous_photo = item.previous_photo;
         if item.receipt.to_photos() {
             next.items[index].receipt = SaveReceipt::photos();
         }
         next.only = Some(index);
         Some(next)
+    }
+
+    /// Explicitly send just this unsaved Photos item to Files. Start with a
+    /// fresh Files receipt so an old Photos callback cannot confirm this save.
+    pub fn retry_as_file(&self, index: usize) -> Option<Self> {
+        if !self.to_photos(index) {
+            return None;
+        }
+        let mut next = self.retry(index)?;
+        next.items[index].receipt = SaveReceipt::new(false);
+        // A previous uncertain Photos transfer says nothing about this
+        // first Files attempt. Keep its warning separate from the new result.
+        next.items[index].previous_photo = Some(next.items[index].previous);
+        next.items[index].previous = ItemResult::Pending;
+        Some(next)
+    }
+
+    /// The first destination can remain uncertain even after a successful
+    /// explicit retry to Files. Preserve its warning across later retries.
+    pub fn has_unconfirmed_photos(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item.previous_photo,
+                Some(ItemResult::SaveUnconfirmed | ItemResult::Unconfirmed)
+            )
+        })
     }
 
     pub fn indices(&self) -> std::ops::Range<usize> {
@@ -186,7 +217,7 @@ impl Batch {
     pub fn png(&self, index: usize, bytes: Arc<[u8]>) -> Option<BatchFile> {
         let item = self.items.get(index)?;
         if !self.indices().contains(&index)
-            || !self.to_photos(index)
+            || !(self.to_photos(index) || item.previous_photo.is_some())
             || item.frozen.get().is_some()
             || item.result() == ItemResult::Saved
             || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")

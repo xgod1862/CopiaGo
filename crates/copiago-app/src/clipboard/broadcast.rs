@@ -58,7 +58,16 @@ fn enqueue(phones: &mut [Phone], from: Option<usize>, outgoing: Clip) -> Vec<usi
     fan_out(outgoing, keys, from, |index, copy| {
         let phone = &mut phones[index];
         if matches!(
-            phone.sync.queue_push(copy, None, false, &phone.tx),
+            phone.sync.queue_push(
+                copy,
+                None,
+                if from.is_some() {
+                    PushSource::Relay
+                } else {
+                    PushSource::Windows
+                },
+                &phone.tx
+            ),
             Ok(true)
         ) {
             queued.push(index);
@@ -68,7 +77,7 @@ fn enqueue(phones: &mut [Phone], from: Option<usize>, outgoing: Clip) -> Vec<usi
 }
 
 fn take(phone: &mut Phone) -> Clip {
-    let DeviceCommand::AutoPush(clip, None, _) = phone.rx.try_recv().unwrap() else {
+    let DeviceCommand::GuardedPush(clip, None, _) = phone.rx.try_recv().unwrap() else {
         panic!("expected an automatic push");
     };
     clip
@@ -82,17 +91,27 @@ fn multi_device_windows_copy_needs_per_destination_deduplication() {
         content: ClipboardRead::Text("one".into()),
         marked: false,
     };
-    assert!(windows.should_read_windows(11, true));
+    assert!(windows.should_read_windows(11, true, std::time::Instant::now()));
     let action = windows.classify_windows(copy, true).unwrap();
     assert!(action.push && action.record);
 
     // Control: naively calling the existing single-target method twice loses B.
     assert!(matches!(
-        windows.queue_push(action.clip.clone(), None, false, &targets[0].tx),
+        windows.queue_push(
+            action.clip.clone(),
+            None,
+            PushSource::Windows,
+            &targets[0].tx
+        ),
         Ok(true)
     ));
     assert!(matches!(
-        windows.queue_push(action.clip.clone(), None, false, &targets[1].tx),
+        windows.queue_push(
+            action.clip.clone(),
+            None,
+            PushSource::Windows,
+            &targets[1].tx
+        ),
         Ok(false)
     ));
     assert!(take(&mut targets[0]) == action.clip);
@@ -121,7 +140,7 @@ fn multi_device_phone_copy_goes_to_windows_with_optional_relay_and_no_bounce() {
                 panic!("expected a Windows write");
             };
             windows.mark_written(11);
-            assert!(!windows.should_read_windows(11, true));
+            assert!(!windows.should_read_windows(11, true, std::time::Instant::now()));
             distribute(&mut targets, Some(from), relay, clip);
             for (index, phone) in targets.iter_mut().enumerate() {
                 if relay && index != from {
@@ -242,7 +261,7 @@ fn multi_device_unhandled_windows_copy_blocks_phone_write_and_relay() {
         sync.plan_phone_copy(&clip, false, start, true, || 12),
         (true, None)
     ));
-    assert!(!sync.should_read_windows(12, false));
+    assert!(!sync.should_read_windows(12, false, std::time::Instant::now()));
     let earlier = start - std::time::Duration::from_millis(1);
     assert!(matches!(
         sync.plan_phone_copy(&clip, false, earlier, true, || 12),
@@ -289,4 +308,155 @@ fn image_group_fans_out_as_one_item_without_returning_to_the_origin() {
         assert!(targets[index].rx.is_empty());
     }
     assert!(enqueue(&mut targets, Some(1), group).is_empty());
+}
+
+#[test]
+fn phone_copies_revoke_only_the_recipient_with_a_newer_image_and_allow_resend() {
+    let mut targets = phones();
+    let image = Clip::Image {
+        bytes: vec![1, 2],
+        uti: "public.png".into(),
+    };
+    assert_eq!(enqueue(&mut targets, None, image.clone()), vec![0, 1, 2]);
+    targets[1]
+        .sync
+        .observe_device_event(&DeviceEvent::ClipboardCleared);
+    for (index, phone) in targets.iter_mut().enumerate() {
+        let DeviceCommand::GuardedPush(_, _, guard) = phone.rx.try_recv().unwrap() else {
+            panic!("unguarded image")
+        };
+        assert_eq!(guard.cancelled(), index == 1);
+    }
+    assert_eq!(enqueue(&mut targets, None, image), vec![1]);
+}
+
+fn queued_copy(group: bool) -> Clip {
+    let item = copiago_core::clip::ImageItem {
+        bytes: vec![1, 2, 3],
+        uti: "public.png".into(),
+    };
+    if group {
+        Clip::Images(vec![item; 3])
+    } else {
+        Clip::Image {
+            bytes: item.bytes,
+            uti: item.uti,
+        }
+    }
+}
+
+#[test]
+fn off_on_cycles_revoke_only_the_matching_queued_image_permission() {
+    use SettingsChange::*;
+    // Windows single, Windows group, relay single, relay group, manual group.
+    for (off, on, revoked) in [
+        (
+            PushImageFiles(false),
+            PushImageFiles(true),
+            [false, true, false, false, false],
+        ),
+        (Push(false), Push(true), [true, true, false, false, false]),
+        (Relay(false), Relay(true), [false, false, true, true, false]),
+        (
+            PushTypes(vec![SyncKind::Text]),
+            PushTypes(vec![SyncKind::Image]),
+            [true, true, true, true, false],
+        ),
+        (
+            PullTypes(vec![SyncKind::Text]),
+            PullTypes(vec![SyncKind::Image]),
+            [false, false, true, true, false],
+        ),
+        (Pull(false), Pull(true), [false; 5]),
+        (SavePhotos(false), SavePhotos(true), [false; 5]),
+        (
+            PushTypes(vec![SyncKind::Image]),
+            PushTypes(vec![SyncKind::Text, SyncKind::Image]),
+            [false; 5],
+        ),
+    ] {
+        for ((source, group), expected) in [
+            (PushSource::Windows, false),
+            (PushSource::Windows, true),
+            (PushSource::Relay, false),
+            (PushSource::Relay, true),
+            (PushSource::Manual(None), true),
+        ]
+        .into_iter()
+        .zip(revoked)
+        {
+            let mut sync = connected();
+            let (tx, mut rx) = mpsc::channel(1);
+            assert!(matches!(
+                sync.queue_push(queued_copy(group), Some(1), source.clone(), &tx),
+                Ok(true)
+            ));
+            sync.revoke_image_setting(&off);
+            sync.revoke_image_setting(&on);
+            let DeviceCommand::GuardedPush(_, Some(1), guard) = rx.try_recv().unwrap() else {
+                panic!("unguarded image");
+            };
+            assert_eq!(guard.cancelled(), expected, "{off:?}");
+            if expected {
+                assert!(matches!(
+                    sync.queue_push(queued_copy(group), Some(2), source, &tx),
+                    Ok(true)
+                ));
+                assert!(
+                    matches!(rx.try_recv(), Ok(DeviceCommand::GuardedPush(_, Some(2), fresh)) if !fresh.cancelled())
+                );
+                assert!(guard.cancelled());
+            }
+        }
+    }
+}
+
+#[test]
+fn deleting_a_member_or_clearing_pc_history_withdraws_only_manual_sends_from_those_rows() {
+    use copiago_core::history::Source;
+    let row = |id| HistoryRowId {
+        id,
+        source: Source::Pc,
+    };
+    for deleted in [None, Some(row(2))] {
+        for manual in [false, true] {
+            let mut sync = connected();
+            let (tx, mut rx) = mpsc::channel(1);
+            let source = if manual {
+                PushSource::Manual(HistoryOrigin::capture([row(1), row(2), row(3)], |_| {
+                    Some(7)
+                }))
+            } else {
+                PushSource::Windows
+            };
+            assert!(matches!(
+                sync.queue_push(queued_copy(true), Some(7), source, &tx),
+                Ok(true)
+            ));
+            let DeviceCommand::GuardedPush(_, Some(7), guard) = rx.try_recv().unwrap() else {
+                panic!("unguarded image");
+            };
+            sync.revoke_history_image(Some(row(4)));
+            sync.revoke_history_image(Some(HistoryRowId {
+                id: 2,
+                source: Source::Phone,
+            }));
+            sync.revoke_image_setting(&SettingsChange::Relay(false));
+            assert!(!guard.cancelled());
+            sync.revoke_history_image(deleted);
+            assert_eq!(guard.cancelled(), manual);
+        }
+    }
+}
+
+#[test]
+fn same_windows_observation_is_current_until_the_next_copy() {
+    let mut sync = connected();
+    let first = std::time::Instant::now() - std::time::Duration::from_millis(5);
+    assert!(sync.should_read_windows(11, false, first));
+    assert!(!sync.newer_copy(first));
+    let second = std::time::Instant::now();
+    assert!(sync.should_read_windows(12, false, second));
+    assert!(sync.newer_copy(first));
+    assert!(!sync.newer_copy(second));
 }

@@ -149,12 +149,31 @@ impl<R> Request<R> {
     }
 
     /// An individual retry may only reopen the item pinned at that index.
-    pub fn verify_batch(&self, indices: std::ops::Range<usize>, stamps: Vec<SourceStamp>) -> bool {
-        if let Some(expected) = self.sources.get() {
-            expected.get(indices) == Some(stamps.as_slice())
-        } else {
-            indices == (0..self.paths.len()) && self.verify_sources(stamps)
+    /// Return the original index of the first mismatched file, including
+    /// when the entire selection was pinned before a confirmation dialog.
+    pub fn verify_batch(
+        &self,
+        indices: std::ops::Range<usize>,
+        stamps: Vec<SourceStamp>,
+    ) -> Result<(), usize> {
+        if stamps.len() != indices.len() || indices.is_empty() || indices.end > self.paths.len() {
+            return Err(indices.start);
         }
+        let stamps = if indices == (0..self.paths.len()) {
+            match self.sources.set(stamps) {
+                Ok(()) => return Ok(()),
+                Err(stamps) => stamps,
+            }
+        } else {
+            stamps
+        };
+        let expected = self.sources.get().ok_or(indices.start)?;
+        for (index, actual) in indices.zip(stamps) {
+            if expected.get(index) != Some(&actual) {
+                return Err(index);
+            }
+        }
+        Ok(())
     }
 
     /// First preparation pins the ordered selection. A retry must reopen those
@@ -370,10 +389,11 @@ mod tests {
             index: SAMPLE.index + 1,
             ..SAMPLE
         };
-        assert!(!request.verify_batch(1..2, vec![other]));
-        assert!(request.verify_batch(0..2, vec![SAMPLE, other]));
-        assert!(!request.verify_batch(1..2, vec![SAMPLE]));
-        assert!(request.verify_batch(1..2, vec![other]));
+        assert_eq!(request.verify_batch(1..2, vec![other]), Err(1));
+        assert_eq!(request.verify_batch(0..2, vec![SAMPLE, other]), Ok(()));
+        assert_eq!(request.verify_batch(1..2, vec![SAMPLE]), Err(1));
+        assert_eq!(request.verify_batch(1..2, vec![other]), Ok(()));
+        assert_eq!(request.verify_batch(0..2, vec![SAMPLE, SAMPLE]), Err(1));
     }
 
     #[test]

@@ -55,6 +55,8 @@ pub struct Row {
     #[cfg(windows)]
     pub local_file: Option<copiago_core::files::local::LocalFile>,
     pub name: String,
+    /// The destination for this item, independent of its extension or translated name.
+    pub photos: bool,
     pub size: u64,
     pub state: RowState,
     /// Why this row failed or was rejected, when the application knows.
@@ -195,7 +197,9 @@ impl Card {
         if self.rows.iter().all(|row| row.state == RowState::Delivered) {
             message!("已发送到 iPhone")
         } else if counts.saved == total {
-            if total == 1 {
+            if total == 1 && self.rows[0].photos {
+                message!("已存入相册")
+            } else if total == 1 {
                 message!("已保存到 iPhone")
             } else {
                 message!("全部已保存 · {count} 个", count = total)
@@ -219,10 +223,13 @@ impl Card {
         }
     }
 
-    /// The count line under a finished multi-file card that needs attention.
-    /// Zero counts are left out; unconfirmed rows come with a warning first.
+    /// A single Photos item can be retried just like a multi-file batch.
+    /// Keep the warning even when there is no summary count to show.
     pub fn summary(&self) -> Option<Message> {
         let counts = self.counts();
+        if self.finished && self.per_item && self.rows.len() == 1 && counts.unconfirmed > 0 {
+            return Some(check_before_retry());
+        }
         if !self.finished || self.rows.len() < 2 || counts.saved == self.rows.len() {
             return None;
         }
@@ -320,6 +327,18 @@ impl Card {
             }
             _ => None,
         }
+    }
+
+    /// Files is an explicit alternative to retrying Photos, never an automatic
+    /// fallback. Leave the button disabled alongside retry while disconnected.
+    pub fn offers_file_retry(&self, index: usize) -> bool {
+        self.finished
+            && self.per_item
+            && self.rows.get(index).is_some_and(|row| row.photos)
+            && matches!(
+                self.row_action(index),
+                Some(RowAction::Retry | RowAction::RetryAnyway)
+            )
     }
 
     /// The second line of a row. Progress text uses only digits, so it can be

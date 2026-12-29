@@ -101,7 +101,8 @@ fn serve(
     else {
         return Err(PrepareError::Unsupported.notice());
     };
-    if !share_networks().iter().any(|(_, n)| *n == network) {
+    let still_selected = || share_networks().iter().any(|(_, n)| *n == network);
+    if !still_selected() {
         return Err(message!("网络已变化，分享已停止。请重新选择网络。"));
     }
     lan::run(
@@ -110,6 +111,7 @@ fn serve(
         ctrl,
         events,
         lang == Language::En,
+        still_selected,
     )
     .map_err(|_| message!("无法开启分享，请检查局域网连接、防火墙和 VPN。"))
 }

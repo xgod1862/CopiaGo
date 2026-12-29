@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use copiago_core::{
-    clip::{Clip, FileDelivery, FileOffer, MAX_OUTBOUND_BYTES, PasteboardChange},
+    clip::{Clip, FileDelivery, FileOffer, ImageItem, MAX_OUTBOUND_BYTES, PasteboardChange},
     files::ReceivedFile,
     i18n::{Language, Message},
 };
@@ -59,6 +59,8 @@ pub enum PasteboardError {
     FileSuperseded,
     FileVerificationFailed,
     ImageGroupUnconfirmed,
+    ImageSuperseded,
+    ImageCheckFailed,
     ShortcutUnavailable,
     ShortcutRejected,
     ShortcutUnconfirmed,
@@ -80,6 +82,8 @@ impl fmt::Display for PasteboardError {
             Self::FileSuperseded => "file_superseded",
             Self::FileVerificationFailed => "file_verification_failed",
             Self::ImageGroupUnconfirmed => "image_group_unconfirmed",
+            Self::ImageSuperseded => "image_superseded",
+            Self::ImageCheckFailed => "image_check_failed",
             Self::ShortcutUnavailable => "shortcut_unavailable",
             Self::ShortcutRejected => "shortcut_rejected",
             Self::ShortcutUnconfirmed => "shortcut_unconfirmed",
@@ -123,6 +127,7 @@ trait PasteboardBackend {
         &mut self,
         item: SetItem,
         accepted: &mut Option<PasteboardChange>,
+        image: Option<&ImageFence>,
     ) -> Result<(), PasteboardError>;
     async fn upload(
         &mut self,
@@ -150,6 +155,59 @@ enum SetItem {
     Text(String),
     Png(Vec<u8>),
     Images(Vec<Vec<u8>>, [u8; 32]),
+}
+
+struct PreparedSet {
+    item: SetItem,
+    image_prefixes: Vec<[u8; 32]>,
+}
+
+/// Use the same length framing as Clip::fingerprint, saving the digest at each
+/// item boundary. SET takes ownership of the PNGs, so retain only the digests.
+fn image_prefixes(items: &[ImageItem]) -> Vec<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"CopiaGo images\0");
+    items
+        .iter()
+        .map(|item| {
+            digest.update((item.bytes.len() as u64).to_le_bytes());
+            digest.update(&item.bytes);
+            digest.clone().finalize().into()
+        })
+        .collect()
+}
+
+/// Open the SET connection first, then confirm the phone still has the
+/// expected clipboard revision. Notifications and polls can lag behind the
+/// actual copy, especially while a previous SET is being verified.
+struct ImageFence {
+    guard: crate::PushGuard,
+    expected: Option<PasteboardChange>,
+}
+
+impl ImageFence {
+    async fn check(&self, backend: &mut impl PasteboardBackend) -> Result<(), PasteboardError> {
+        if let Some(error) = self.guard.cancellation() {
+            return Err(error);
+        }
+        let listing = pull_snapshot(backend, PullPolicy::AllPromised)
+            .await
+            .map_err(|_| PasteboardError::ImageCheckFailed)?;
+        if let Some(error) = self.guard.cancellation() {
+            return Err(error);
+        }
+        if listing.change != self.expected {
+            return Err(PasteboardError::ImageSuperseded);
+        }
+        // Empty pasteboards may have no change ID. Content with no identity
+        // (including Universal Clipboard) cannot be compared safely.
+        if listing.remote || (listing.change.is_none() && listing.types().next().is_some()) {
+            return Err(PasteboardError::ImageCheckFailed);
+        }
+        Ok(())
+    }
 }
 
 /// State owned by the worker for one paired phone. Drop it when switching phones.
@@ -195,9 +253,9 @@ impl PasteboardState {
         backend: &mut impl PasteboardBackend,
         clip: Clip,
     ) -> Result<(), PasteboardError> {
-        let item = self.begin_push(clip, None)?;
-        let file = matches!(item, SetItem::File { .. });
-        let (change, result) = set_with_timeout(backend, item).await;
+        let prepared = self.begin_push(clip, None)?;
+        let file = matches!(prepared.item, SetItem::File { .. });
+        let (change, result) = set_with_timeout(backend, prepared, None).await;
         if change.is_some() || result.is_ok() {
             self.finish_push(change, file, self.baseline);
         }
@@ -206,11 +264,24 @@ impl PasteboardState {
 
     /// Validates a push and records its fingerprint before the SET starts, so a pull
     /// that reads the item back while the SET is still in flight counts as an echo.
-    fn begin_push(&mut self, clip: Clip, id: Option<u64>) -> Result<SetItem, PasteboardError> {
+    fn begin_push(&mut self, clip: Clip, id: Option<u64>) -> Result<PreparedSet, PasteboardError> {
         if matches!(&clip, Clip::OutboundFile { write, .. } if write.cancelled()) {
             return Err(PasteboardError::FileCancelled);
         }
-        let fingerprint = clip.fingerprint();
+        let image_prefixes = if let Clip::Images(items) = &clip {
+            if !copiago_core::clip::valid_images(items)
+                || items.iter().any(|item| item.uti != PNG_UTI)
+            {
+                return Err(PasteboardError::UnsupportedPush);
+            }
+            image_prefixes(items)
+        } else {
+            Vec::new()
+        };
+        let fingerprint = image_prefixes
+            .last()
+            .copied()
+            .unwrap_or_else(|| clip.fingerprint());
         let item = match clip {
             Clip::OutboundFile {
                 bytes,
@@ -222,23 +293,21 @@ impl PasteboardState {
                 if !write.start() {
                     return Err(PasteboardError::FileCancelled);
                 }
-                return Ok(SetItem::File {
-                    write,
-                    bytes,
-                    delivery,
-                    digest: fingerprint,
-                    id: id.unwrap_or_default(),
+                return Ok(PreparedSet {
+                    item: SetItem::File {
+                        write,
+                        bytes,
+                        delivery,
+                        digest: fingerprint,
+                        id: id.unwrap_or_default(),
+                    },
+                    image_prefixes,
                 });
             }
-            Clip::Images(items)
-                if copiago_core::clip::valid_images(&items)
-                    && items.iter().all(|item| item.uti == PNG_UTI) =>
-            {
-                SetItem::Images(
-                    items.into_iter().map(|item| item.bytes).collect(),
-                    fingerprint,
-                )
-            }
+            Clip::Images(items) => SetItem::Images(
+                items.into_iter().map(|item| item.bytes).collect(),
+                fingerprint,
+            ),
             Clip::Text(text) => SetItem::Text(text),
             Clip::Image { bytes, uti } if uti == PNG_UTI && !bytes.is_empty() => {
                 SetItem::Png(bytes)
@@ -248,7 +317,10 @@ impl PasteboardState {
         // A timed-out SET can still have changed the phone's clipboard.
         self.confirmed = false;
         self.last_push = Some((fingerprint, Instant::now()));
-        Ok(item)
+        Ok(PreparedSet {
+            item,
+            image_prefixes,
+        })
     }
 
     fn finish_push(&mut self, change: Option<PasteboardChange>, file: bool, baseline: SyncEpoch) {
@@ -501,9 +573,11 @@ async fn watch_updates(
     let mut probing = false;
 
     let mut writing_file = false;
-    let mut verifying_group = false;
+    let mut checking_image = false;
     let mut writing_baseline = state.baseline;
     let mut manual_set = false;
+    let mut last_observation = None;
+    let mut previous_echo = None;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     let mut retry = None;
     let mut failures = 0;
@@ -534,7 +608,7 @@ async fn watch_updates(
                         uploading.set(Some(upload_lane(backend.fork(), file, id, upload_tx.clone())).into());
                     }
                 }
-                Some(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..) | DeviceCommand::FetchOffer { .. })) => {
+                Some(command @ (DeviceCommand::Push(..) | DeviceCommand::GuardedPush(..) | DeviceCommand::FetchOffer { .. })) => {
                     deferred = Some(command);
                 }
                 // The connection manager owns lifecycle commands.
@@ -551,9 +625,22 @@ async fn watch_updates(
                 if change.is_some() || result.is_ok() {
                     state.finish_push(change, writing_file, writing_baseline);
                 }
+                // A rejected preflight did not write anything. Do not suppress a
+                // real phone copy that happens to match the rejected payload.
+                if let Some((last_push, confirmed)) = previous_echo.take()
+                    && writing_baseline == state.baseline
+                    && sync.current().accepts(writing_baseline)
+                    && matches!(result, Err(PasteboardError::ImageSuperseded | PasteboardError::ImageCheckFailed | PasteboardError::FileCancelled))
+                {
+                    state.last_push = last_push;
+                    state.confirmed = confirmed;
+                }
+                if result == Err(PasteboardError::ImageSuperseded) {
+                    changed.notify_one();
+                }
                 manual_set = false;
                 writing_file = false;
-                verifying_group=false;
+                checking_image = false;
                 if emit(DeviceEvent::PushResult(id, result)).is_break() {
                     return Ok(None);
                 }
@@ -593,9 +680,9 @@ async fn watch_updates(
                     return Ok(None);
                 }
             }
-            // Until SET readback finishes a collapsed first image could look
+            // Until SET readback finishes a truncated image batch could look
             // like a new phone copy. Hold any older read until writes advances.
-            Some((lane, outcome)) = reading.as_mut(), if reader.is_none() && !verifying_group => {
+            Some((lane, outcome)) = reading.as_mut(), if reader.is_none() && !checking_image => {
                 reading.set(None.into());
                 reader = Some(lane);
                 if epoch != sync.current() {
@@ -669,8 +756,13 @@ async fn watch_updates(
                         // A different phone copy supersedes the previous PC push.
                         // Keep the guard for an in-flight SET whose echo may arrive later.
                         let echo = matches!(&event, Some(DeviceEvent::Clip { clip, .. }) if !duplicate && state.is_echo(clip));
-                        if !duplicate && !echo && event.is_some() && writer.is_some() {
-                            state.last_push = None;
+                        if !duplicate && !echo && event.is_some() {
+                            // The command may still sit in the host channel. Do
+                            // not treat a newer, already-read copy as its baseline.
+                            last_observation = Some(std::time::Instant::now());
+                            if writer.is_some() {
+                                state.last_push = None;
+                            }
                         }
                         if change.is_some() {
                             state.last_change = change;
@@ -714,7 +806,7 @@ async fn watch_updates(
             // File SET also verifies the pasteboard change ID. Defer classification
             // of its notification until that ID is known, otherwise our ZIP looks
             // like an unsupported phone copy. Notify retains a pending change.
-            _ = changed.notified(), if epoch.accepts(state.baseline) && !writing_file && !verifying_group && retry.is_none() && reader.is_some() => {
+            _ = changed.notified(), if epoch.accepts(state.baseline) && !writing_file && !checking_image && retry.is_none() && reader.is_some() => {
                 let lane = reader.take().unwrap();
                 if epoch != sync.current() {
                     reader = Some(lane);
@@ -732,10 +824,11 @@ async fn watch_updates(
         }
 
         match deferred.take() {
-            Some(command @ (DeviceCommand::Push(..) | DeviceCommand::AutoPush(..)))
+            Some(command @ (DeviceCommand::Push(..) | DeviceCommand::GuardedPush(..)))
                 if writer.is_some() =>
             {
-                let (clip, id, auto) = command.into_push();
+                let (clip, id, guard) = command.into_push();
+                let auto = guard.as_ref().and_then(|guard| guard.epoch);
                 if auto.is_some_and(|started| !sync.current().accepts(started)) {
                     if emit(DeviceEvent::PushResult(
                         id,
@@ -747,11 +840,30 @@ async fn watch_updates(
                     }
                     continue;
                 }
+                let image = guard.filter(|_| matches!(clip, Clip::Images(_) | Clip::Image { .. }));
+                if let Some(error) = image.as_ref().and_then(|guard| {
+                    guard.cancellation().or_else(|| {
+                        last_observation
+                            .is_some_and(|at| at > guard.queued_at)
+                            .then_some(PasteboardError::ImageSuperseded)
+                    })
+                }) {
+                    if emit(DeviceEvent::PushResult(id, Err(error))).is_break() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let image = image.map(|guard| ImageFence {
+                    guard,
+                    expected: state.last_change.clone(),
+                });
+                previous_echo = image.as_ref().map(|_| (state.last_push, state.confirmed));
                 match state.begin_push(clip, id) {
-                    Ok(item) => {
+                    Ok(prepared) => {
                         writing_baseline = state.baseline;
-                        writing_file = matches!(item, SetItem::File { .. });
-                        verifying_group = matches!(item, SetItem::Images(..));
+                        writing_file = matches!(prepared.item, SetItem::File { .. });
+                        checking_image =
+                            image.is_some() || matches!(prepared.item, SetItem::Images(..));
                         manual_set = auto.is_none() && !writing_file;
                         if writing_file
                             && let Some(id) = id
@@ -760,7 +872,8 @@ async fn watch_updates(
                             return Ok(None);
                         }
                         let lane = writer.take().unwrap();
-                        writing.set(Some(write_lane(lane, item, id, &sync, auto)).into());
+                        writing
+                            .set(Some(write_lane(lane, prepared, id, &sync, auto, image)).into());
                     }
                     Err(error) => {
                         if emit(DeviceEvent::PushResult(id, Err(error))).is_break() {
@@ -845,18 +958,23 @@ async fn read_lane<B: PasteboardBackend>(
 async fn verify_images(
     backend: &mut impl PasteboardBackend,
     change: &mut Option<PasteboardChange>,
-    expected: usize,
-    digest: [u8; 32],
+    prefixes: &[[u8; 32]],
 ) -> Result<(), PasteboardError> {
     let unconfirmed = PasteboardError::ImageGroupUnconfirmed;
     let listing = pull_snapshot(backend, PullPolicy::AllPromised)
         .await
         .map_err(|_| unconfirmed)?;
+    let expected = prefixes.len();
     let count = listing.png_count();
     copiago_core::diagnostic::event(format_args!(
         "event=image_batch_check expected={expected} actual={count}"
     ));
-    if count != expected {
+    if count == 0 || count > expected {
+        return Err(unconfirmed);
+    }
+    // A truncated group can only identify an echo, never confirm delivery.
+    // Without an ID on both reads we cannot safely suppress even an exact prefix.
+    if count < expected && (change.is_some() || listing.change.is_none()) {
         return Err(unconfirmed);
     }
     if let (Some(accepted), Some(current)) = (&*change, &listing.change) {
@@ -866,35 +984,51 @@ async fn verify_images(
             Err(unconfirmed)
         };
     }
-    // A different group could have the same length. Only a byte-for-byte
-    // ordered readback can substitute for matching change identifiers.
+    let listed = listing.change.clone();
     let update = read_clip(backend, listing, || Language::ZhCn)
         .await
         .map_err(|_| unconfirmed)?;
-    if !matches!(update.event, Some(DeviceEvent::Clip {clip: clip @ Clip::Images(_), ..})
-        if clip.fingerprint() == digest)
+    if count < expected && update.change != listed {
+        return Err(unconfirmed);
+    }
+    let Some(DeviceEvent::Clip { clip, .. }) = update.event else {
+        return Err(unconfirmed);
+    };
+    // Frame a single surviving PNG just like the first item of a batch.
+    let items = match clip {
+        Clip::Image { bytes, uti } => vec![ImageItem { bytes, uti }],
+        Clip::Images(items) => items,
+        _ => return Err(unconfirmed),
+    };
+    if items.len() != count
+        || items.iter().any(|item| item.uti != PNG_UTI)
+        || Clip::Images(items).fingerprint() != prefixes[count - 1]
     {
         return Err(unconfirmed);
     }
     if change.is_none() {
         *change = update.change;
     }
+    if count < expected {
+        return Err(unconfirmed);
+    }
     Ok(())
 }
 
 async fn set_with_timeout(
     backend: &mut impl PasteboardBackend,
-    item: SetItem,
+    prepared: PreparedSet,
+    image: Option<&ImageFence>,
 ) -> (Option<PasteboardChange>, Result<(), PasteboardError>) {
     let mut change = None;
-    let group = match &item {
-        SetItem::Images(items, digest) => Some((items.len(), *digest)),
-        _ => None,
-    };
+    let PreparedSet {
+        item,
+        image_prefixes,
+    } = prepared;
     let result = timeout(SET_TIMEOUT, async {
-        backend.set(item, &mut change).await?;
-        if let Some((expected, digest)) = group {
-            verify_images(backend, &mut change, expected, digest).await?;
+        backend.set(item, &mut change, image).await?;
+        if !image_prefixes.is_empty() {
+            verify_images(backend, &mut change, &image_prefixes).await?;
         }
         Ok(())
     })
@@ -905,19 +1039,20 @@ async fn set_with_timeout(
 
 async fn write_lane<B: PasteboardBackend>(
     mut lane: B,
-    item: SetItem,
+    prepared: PreparedSet,
     id: Option<u64>,
     sync: &SyncControl,
     auto: Option<SyncEpoch>,
+    image: Option<ImageFence>,
 ) -> (
     B,
     Option<u64>,
     Option<PasteboardChange>,
     Result<(), PasteboardError>,
 ) {
-    let file = matches!(item, SetItem::File { .. });
+    let file = matches!(prepared.item, SetItem::File { .. });
     let (change, result) = sync
-        .run(auto, set_with_timeout(&mut lane, item))
+        .run(auto, set_with_timeout(&mut lane, prepared, image.as_ref()))
         .await
         .unwrap_or((None, Err(PasteboardError::FileCancelled)));
     if file && matches!(result, Err(PasteboardError::RequestTimeout)) {

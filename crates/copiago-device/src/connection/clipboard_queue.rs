@@ -34,9 +34,9 @@ impl ClipboardQueue {
         &self,
         mut clip: Clip,
         id: Option<u64>,
-        auto: Option<crate::SyncEpoch>,
+        guard: Option<crate::PushGuard>,
     ) -> Result<(), PasteboardError> {
-        release_cancelled(&mut clip);
+        release_cancelled(&mut clip, guard.as_ref());
         let bytes = charge(&clip);
         let mut pending = self.pending.borrow_mut();
         if matches!(clip, Clip::OutboundFile { .. }) || bytes > self.limit - pending.bytes {
@@ -44,17 +44,21 @@ impl ClipboardQueue {
             // cancellation reply in FIFO order, even behind a slow SET.
             let mut freed = 0;
             for command in &mut pending.commands {
-                if let DeviceCommand::Push(queued, _) = command {
-                    freed += release_cancelled(queued);
-                }
+                freed += match command {
+                    DeviceCommand::Push(queued, _) => release_cancelled(queued, None),
+                    DeviceCommand::GuardedPush(queued, _, guard) => {
+                        release_cancelled(queued, Some(guard))
+                    }
+                    _ => 0,
+                };
             }
             pending.bytes -= freed;
         }
         if bytes > self.limit - pending.bytes {
             return Err(PasteboardError::PushBusy);
         }
-        pending.commands.push_back(match auto {
-            Some(epoch) => DeviceCommand::AutoPush(clip, id, epoch),
+        pending.commands.push_back(match guard {
+            Some(guard) => DeviceCommand::GuardedPush(clip, id, guard),
             None => DeviceCommand::Push(clip, id),
         });
         pending.bytes += bytes;
@@ -106,7 +110,7 @@ impl ClipboardQueue {
             return pending.upload.take();
         }
         let command = pending.commands.pop_front()?;
-        if let DeviceCommand::Push(clip, _) | DeviceCommand::AutoPush(clip, ..) = &command {
+        if let DeviceCommand::Push(clip, _) | DeviceCommand::GuardedPush(clip, ..) = &command {
             // The active SET owns this item, so its storage is no longer queued.
             pending.bytes -= charge(clip);
         }
@@ -114,7 +118,15 @@ impl ClipboardQueue {
     }
 }
 
-fn release_cancelled(clip: &mut Clip) -> usize {
+fn release_cancelled(clip: &mut Clip, guard: Option<&crate::PushGuard>) -> usize {
+    if guard.is_some_and(crate::PushGuard::cancelled)
+        && matches!(clip, Clip::Images(_) | Clip::Image { .. })
+    {
+        // Keep the guard and the FIFO reply, but let the newer image use this budget.
+        let before = charge(clip);
+        *clip = Clip::Images(Vec::new());
+        return before - charge(clip);
+    }
     if matches!(clip, Clip::OutboundFile { write, bytes, .. } if write.cancelled() && bytes.capacity() != 0)
     {
         let before = charge(clip);
@@ -187,6 +199,33 @@ mod tests {
             assert_eq!(actual, id);
             assert_eq!(write.cancelled(), id != 3);
             assert_eq!(bytes.capacity(), if id == 3 { 4096 } else { 0 });
+        }
+        assert_eq!(queue.pending.borrow().bytes, 0);
+    }
+
+    #[test]
+    fn cancelled_images_release_their_budget_but_keep_their_guard_and_reply_slot() {
+        let queue = ClipboardQueue::new(8192);
+        let image = || Clip::Image {
+            bytes: vec![7; 6000],
+            uti: "public.png".into(),
+        };
+        let old = crate::PushGuard::image(None);
+        queue
+            .send_push(image(), Some(1), Some(old.clone()))
+            .unwrap();
+        old.cancel_image();
+        queue
+            .send_push(image(), Some(2), Some(crate::PushGuard::image(None)))
+            .unwrap();
+        for id in 1..=2 {
+            let Some(DeviceCommand::GuardedPush(clip, Some(actual), guard)) = queue.pop(false)
+            else {
+                panic!("lost image reply slot")
+            };
+            assert_eq!(actual, id);
+            assert_eq!(guard.cancelled(), id == 1);
+            assert_eq!(clip == image(), id == 2);
         }
         assert_eq!(queue.pending.borrow().bytes, 0);
     }

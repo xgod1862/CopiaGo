@@ -73,3 +73,34 @@ fn different_share_ids_produce_different_qr_images() {
         }
     }
 }
+
+/// Keep the settings hint tied to a reported version and an actionable online
+/// upgrade. Unknown, unreported and cached versions don't prove incompatibility.
+pub(crate) fn update_hint(
+    revision: Option<[u32; 3]>,
+    offer: Option<([u32; 3], [u32; 3])>,
+    photos: bool,
+) -> Option<&'static str> {
+    let (actual, (available, minimum)) = revision.zip(offer)?;
+    if photos && actual < [1, 2, 0] && available >= [1, 2, 0] {
+        Some("更新后可存入相册")
+    } else {
+        (actual < minimum).then_some("更新以兼容文件保存")
+    }
+}
+
+#[test]
+fn recommend_only_an_available_fix_for_an_active_feature() {
+    let old = Some([1, 1, 0]);
+    let fix = Some(([1, 2, 0], [1, 0, 0]));
+    assert_eq!(update_hint(old, fix, false), None);
+    assert_eq!(update_hint(old, fix, true), Some("更新后可存入相册"));
+    assert_eq!(update_hint(old, None, true), None);
+    assert_eq!(update_hint(None, fix, true), None);
+    assert_eq!(update_hint(Some([1, 2, 0]), fix, true), None);
+    assert_eq!(update_hint(old, Some(([1, 1, 1], [1, 0, 0])), true), None);
+    assert_eq!(
+        update_hint(old, Some(([1, 3, 0], [1, 2, 0])), false),
+        Some("更新以兼容文件保存")
+    );
+}

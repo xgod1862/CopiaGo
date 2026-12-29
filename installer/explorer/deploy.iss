@@ -1,4 +1,4 @@
-; Generated from the reviewed deploy.ps1, also used to remove an old signed extension.
+// Embed the deployment script for registration and removal of signed extensions.
 #include DeploymentDir + "\deployment-source.iss"
 
 procedure UpdateExplorerIdentity(Installing: Boolean; Directory: String);

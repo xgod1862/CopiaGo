@@ -281,6 +281,7 @@ impl Host<'_> {
                 SettingsEffect::SettingChanged(change) => self.setting_changed(change, now),
                 SettingsEffect::ChooseReceiveFolder => self.receive_folder(true),
                 SettingsEffect::OpenReceiveFolder => self.receive_folder(false),
+                SettingsEffect::SetExplorerMenu(enabled) => self.change_explorer_menu(enabled),
                 SettingsEffect::SetStartupEnabled(enabled) => {
                     let result =
                         startup::set_startup_enabled(enabled).and_then(|()| super::read_startup());
@@ -449,6 +450,9 @@ impl Host<'_> {
                 let language = self.phone.settings.language();
                 self.history_page.set_language(language);
                 self.tray.set_menu_labels(super::menu_labels(language));
+                if self.explorer.enabled() == Some(true) {
+                    self.change_explorer_menu(true);
+                }
             }
             SettingsChange::History(_)
             | SettingsChange::PcHistory(_)

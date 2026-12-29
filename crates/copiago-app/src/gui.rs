@@ -2,6 +2,7 @@
 
 mod actions;
 mod driver;
+mod explorer;
 mod file_send;
 mod images;
 mod network;
@@ -135,6 +136,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
     let composition = OnceCell::new();
     let mut host = Host {
         window: &window,
+        explorer: explorer::Explorer::new(launch.isolated, waker),
         history: History::new(&data_dir),
         data_dir,
         pause,
@@ -210,6 +212,7 @@ fn start(launch: Launch, minimized: bool) -> io::Result<()> {
 
 struct Host<'a> {
     window: &'a Window,
+    explorer: explorer::Explorer,
     data_dir: PathBuf,
     pause: SyncPause,
     clipboard: Clipboard,
@@ -583,6 +586,7 @@ impl Host<'_> {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.poll_explorer(now, None);
         if self.pause.policy.expired(std::time::SystemTime::now()) {
             self.set_pause(Pause::Off, now);
         }

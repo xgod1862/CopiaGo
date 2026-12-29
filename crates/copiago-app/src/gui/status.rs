@@ -491,6 +491,9 @@ impl Host<'_> {
 
     pub(super) fn publish(&mut self) {
         let views = self.views();
+        self.phone
+            .settings
+            .set_explorer_menu(self.explorer.enabled());
         let count = views.iter().filter(|p| p.online).count();
         let multi = views.len() > 1;
         self.phone.settings.phones = views.clone();

@@ -40,6 +40,7 @@ pub enum SettingSwitch {
     PcHistory,
     AllHistory,
     Startup,
+    ExplorerMenu,
     Notifications,
     UpdateCheck,
 }
@@ -136,6 +137,7 @@ pub enum SettingsEffect {
     OpenReceiveFolder,
     /// Use the host's Run registry adapter, then call complete_startup.
     SetStartupEnabled(bool),
+    SetExplorerMenu(bool),
     RequestPair,
     Retry,
     /// Send the forget command. Call complete_forget when it has succeeded or failed.
@@ -347,6 +349,7 @@ pub struct SettingsState {
     update: Option<UpdateState>,
     connection: ConnectionState,
     startup: StartupState,
+    explorer_menu: Option<bool>,
     retry_hint: Option<Message>,
     diagnosis: Option<Message>,
     repair_error: Option<Message>,
@@ -373,6 +376,7 @@ impl SettingsState {
             update: None,
             connection: ConnectionState::default(),
             startup: StartupState::default(),
+            explorer_menu: None,
             retry_hint: None,
             diagnosis: None,
             repair_error: None,
@@ -534,6 +538,11 @@ impl SettingsState {
             .filter(|action| driver == DriverState::Ready && self.can_activate(*action))
     }
 
+    /// This per-user switch belongs to the executable, independent of the selected phone.
+    pub fn set_explorer_menu(&mut self, enabled: Option<bool>) {
+        self.explorer_menu = enabled;
+    }
+
     pub fn startup(&self) -> StartupState {
         self.startup
     }
@@ -585,6 +594,12 @@ impl SettingsState {
             SettingSwitch::History => self.settings.history,
             SettingSwitch::PcHistory => self.settings.pc_history,
             SettingSwitch::AllHistory => self.settings.history || self.settings.pc_history,
+            SettingSwitch::ExplorerMenu => {
+                return (
+                    self.explorer_menu.unwrap_or(false),
+                    self.explorer_menu.is_some(),
+                );
+            }
             SettingSwitch::Startup => {
                 return match self.startup {
                     StartupState::Unavailable => (false, false),
@@ -635,6 +650,7 @@ impl SettingsState {
 
     pub fn can_activate(&self, action: SettingsAction) -> bool {
         match action {
+            SettingsAction::Toggle(SettingSwitch::ExplorerMenu) => self.explorer_menu.is_some(),
             SettingsAction::Toggle(SettingSwitch::Startup) => {
                 matches!(self.startup, StartupState::Available { .. })
             }
@@ -717,6 +733,9 @@ impl SettingsState {
             SettingsAction::Toggle(SettingSwitch::Startup) => {
                 SettingsEffect::SetStartupEnabled(!self.switch(SettingSwitch::Startup).0)
             }
+            SettingsAction::Toggle(SettingSwitch::ExplorerMenu) => {
+                SettingsEffect::SetExplorerMenu(!self.explorer_menu?)
+            }
             SettingsAction::ShowFileShortcut => {
                 self.shortcut_setup = true;
                 return None;
@@ -769,7 +788,9 @@ impl SettingsState {
                     SettingSwitch::AllHistory => SettingsChange::AllHistory(value),
                     SettingSwitch::Notifications => SettingsChange::Notifications(value),
                     SettingSwitch::UpdateCheck => SettingsChange::UpdateCheck(value),
-                    SettingSwitch::Startup => unreachable!("startup is handled by the host"),
+                    SettingSwitch::Startup | SettingSwitch::ExplorerMenu => {
+                        unreachable!("registry switches are handled by the host")
+                    }
                 };
                 return self.save(change);
             }

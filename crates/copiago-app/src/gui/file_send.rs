@@ -362,13 +362,17 @@ impl Host<'_> {
         self.send_request(Request::new(row, paths, Mode::Manual));
     }
 
-    pub(super) fn send_request(&mut self, mut request: Request<HistoryRowId>) {
-        let settings = self.phone.settings.settings();
-        request.mode = if settings.file_shortcut && settings.unified_file_shortcut {
+    pub(super) fn delivery_mode(phone: &super::Phone) -> Mode {
+        let settings = phone.settings.settings();
+        if settings.file_shortcut && settings.unified_file_shortcut {
             Mode::Unified
         } else {
             Mode::new(settings.file_shortcut, settings.zip_single_file)
-        };
+        }
+    }
+
+    pub(super) fn send_request(&mut self, mut request: Request<HistoryRowId>) {
+        request.mode = Self::delivery_mode(&self.phone);
         self.start_file(request, None, None);
     }
 
@@ -933,6 +937,27 @@ impl Host<'_> {
         };
         self.complete_file(id, hint, notice, shortcut);
     }
+}
+
+/// Pin the complete selection before asking the user. Preparation reopens every
+/// path and compares against these stamps, including after a disconnect.
+pub(super) fn inspect_selection(request: &Request<HistoryRowId>) -> Result<u64, Message> {
+    if !(1..=128).contains(&request.paths.len()) {
+        return Err(message!("一次请选择 1 到 128 个文件"));
+    }
+    let mut stamps = Vec::with_capacity(request.paths.len());
+    let mut total = 0u64;
+    for path in request.paths.iter() {
+        let (_, stamp) = open_local(path, u64::MAX, false).map_err(|err| err.notice())?;
+        total = total
+            .checked_add(stamp.size)
+            .ok_or_else(|| message!("无法读取文件，请重新选择文件"))?;
+        stamps.push(stamp);
+    }
+    if !request.verify_sources(stamps) {
+        return Err(message!("文件已更改，请重新选择文件"));
+    }
+    Ok(total)
 }
 
 fn normal_path(path: &Path) -> bool {

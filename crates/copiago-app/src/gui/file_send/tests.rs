@@ -994,3 +994,26 @@ fn empty_tunnel_progress_publishes_a_stage_without_a_percentage() {
         Some((Some(id), message!("正在发送到 iPhone…"), None))
     );
 }
+
+#[test]
+fn explorer_selection_is_pinned_before_confirmation_including_offline_waits() {
+    let fixture = Fixture::new();
+    let first = fixture.sample("甲 1.txt", b"one");
+    let second = fixture.sample("乙 2.txt", b"second");
+    let request = Request::new(None, vec![first.clone(), second.clone()], Mode::Manual);
+    assert_eq!(inspect_selection(&request.clone()).unwrap(), 9);
+    assert_eq!(request.source_sizes(), Some(vec![3, 6]));
+    fs::rename(&second, fixture.0.join("moved")).unwrap();
+    fs::write(&second, b"forged").unwrap();
+    assert!(inspect_selection(&request).is_err());
+    assert!(matches!(
+        archive::prepare_payload(&request, 1, || false, |_, _| Ok(())),
+        Err(PrepareError::Changed)
+    ));
+    let partial = Request::new(None, vec![first.clone(), fixture.0.clone()], Mode::Manual);
+    assert!(inspect_selection(&partial).is_err());
+    assert!(partial.source_sizes().is_none());
+    let excess = Request::new(None, vec![first; 129], Mode::Manual);
+    assert!(inspect_selection(&excess).is_err());
+    assert!(excess.source_sizes().is_none());
+}

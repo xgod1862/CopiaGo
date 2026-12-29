@@ -655,3 +655,24 @@ fn only_live_wifi_confirms_the_cable_can_be_unplugged() {
     assert!(connection.pairing_complete());
     assert!(!connection.pairing_result().1.contains("拔掉"));
 }
+
+#[test]
+fn explorer_menu_is_opt_in_and_only_changes_after_host_readback() {
+    let fixture = Fixture::new();
+    let mut settings = SettingsState::load(fixture.path(), "");
+    let action = SettingsAction::Toggle(SettingSwitch::ExplorerMenu);
+    let now = Instant::now();
+    assert_eq!(settings.activate(action, now), None);
+    settings.set_explorer_menu(Some(false));
+    assert_eq!(
+        settings.activate(action, now),
+        Some(SettingsEffect::SetExplorerMenu(true))
+    );
+    assert_eq!(settings.switch(SettingSwitch::ExplorerMenu), (false, true));
+    settings.set_explorer_menu(Some(true));
+    assert_eq!(
+        settings.activate(action, now),
+        Some(SettingsEffect::SetExplorerMenu(false))
+    );
+    assert!(!settings.settings().pc_history);
+}

@@ -130,6 +130,11 @@ const FORM: [(&str, &[Row]); 7] = [
         &[
             Row::Switch(SettingSwitch::Startup, "开机自动启动", ""),
             Row::Switch(
+                SettingSwitch::ExplorerMenu,
+                "右键菜单显示「发送到手机」",
+                "在资源管理器中选好文件，右键发送",
+            ),
+            Row::Switch(
                 SettingSwitch::Notifications,
                 "弹出通知",
                 "同步、断开和出错时提醒",

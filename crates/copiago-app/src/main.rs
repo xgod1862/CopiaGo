@@ -33,9 +33,29 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let flag = args.next();
+    #[cfg(windows)]
+    if flag.as_deref() == Some("--explorer-server".as_ref()) {
+        // The COM runtime normally appends -Embedding to LocalServer32.
+        let valid = args
+            .next()
+            .is_none_or(|arg| arg.eq_ignore_ascii_case("-Embedding"))
+            && args.next().is_none();
+        return if valid && copiago_win::explorer::enabled().unwrap_or(false) {
+            run(false, true)
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     match (flag.as_deref().and_then(|arg| arg.to_str()), args.next()) {
         (Some("--headless"), None) => run(true, false),
         (Some("--minimized"), None) => run(false, true),
+        #[cfg(windows)]
+        (Some("--remove-explorer-menu"), None) => {
+            match copiago_win::explorer::set_enabled(false, "") {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            }
+        }
         #[cfg(windows)]
         (Some("--cleanup-paste-files"), None) => {
             copiago_win::clipboard::cleanup_paste_files();

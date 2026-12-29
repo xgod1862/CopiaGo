@@ -636,3 +636,17 @@ iPhone 暂未连接	iPhone disconnected
 仍未发现 iPhone。网络可能限制设备发现，请换 Wi-Fi 或用数据线。	iPhone not found. Try another Wi-Fi network or USB.
 已通过 USB 连接。无线连接暂不可用，请保持数据线连接。	Connected via USB. Keep the cable connected while Wi-Fi is unavailable.
 暂未通过 Wi-Fi 连接，请保持数据线连接。	Keep the cable connected until Wi-Fi is available.
+
+# File Explorer
+右键菜单显示「发送到手机」	Show “Send to phone” in the context menu
+在资源管理器中选好文件，右键发送	Right-click selected files in File Explorer
+发送到手机	Send to phone
+无法更改资源管理器右键菜单	Couldn't change the File Explorer menu.
+无法读取完整选区，请重新选择文件	Couldn't read the full selection. Select the files again.
+无法打开文件发送确认窗口	Couldn't open the send confirmation dialog.
+发送 {count} 个文件 · {size}	Send {count} file(s) · {size}
+通过快捷指令自动保存	Save automatically with Shortcuts
+在 iPhone 上手动粘贴 ZIP	Paste the ZIP on your iPhone
+发送给 {name}	Send to {name}
+保留选择，连接后再确认	Keep this selection and confirm after connecting
+改用扫码下载	Download by QR code instead

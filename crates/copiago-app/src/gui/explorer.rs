@@ -1,0 +1,338 @@
+//! Explicit, in-memory sends from Explorer or a disconnected local file picker.
+//! Windows hands off a selection, never permission to send it.
+use super::{Host, Screen, file_send};
+use crate::{
+    file_task::{Mode, Request},
+    window::WindowWaker,
+};
+use copiago_core::{
+    files::human_size,
+    i18n::{Language, Message, message, tr},
+};
+use copiago_ui::history::HistoryRowId;
+use copiago_win::explorer::{self, Selection, Server};
+use std::{io, path::PathBuf, sync::mpsc, thread, time::Instant};
+use windows::{
+    Win32::UI::{
+        Controls::{
+            TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON,
+            TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_COMMAND_LINKS, TaskDialogIndirect,
+        },
+        WindowsAndMessaging::IDCANCEL,
+    },
+    core::{HSTRING, PCWSTR, w},
+};
+
+type Files = Request<HistoryRowId>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    key: i64,
+    epoch: u64,
+    mode: Mode,
+}
+
+enum Action {
+    Send(Target),
+    Connect,
+    Share,
+}
+
+type Answer = Result<Option<Action>, Message>;
+
+/// Only a direct choice from the matching dialog can authorize the next step.
+enum Pending {
+    Ready(Files),
+    Waiting(Files),
+    Confirming(Files, mpsc::Receiver<Answer>),
+}
+
+#[derive(Default)]
+pub(super) struct Explorer {
+    server: Option<(Server, mpsc::Receiver<Selection>)>,
+    available: bool,
+    pending: Option<Pending>,
+}
+
+fn listen(wake: WindowWaker) -> io::Result<(Server, mpsc::Receiver<Selection>)> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let server = Server::start(move |list| {
+        let accepted = tx.try_send(list).is_ok();
+        if accepted {
+            wake.wake();
+        }
+        accepted
+    })
+    .map_err(io::Error::other)?;
+    Ok((server, rx))
+}
+
+impl Explorer {
+    pub(super) fn new(isolated: bool, wake: WindowWaker) -> Self {
+        let mut state = Self::default();
+        if !isolated && let Some(enabled) = super::register("explorer_read", explorer::enabled()) {
+            state.available = true;
+            if enabled {
+                state.server = super::register("explorer_server", listen(wake));
+            }
+        }
+        state
+    }
+
+    pub(super) fn enabled(&self) -> Option<bool> {
+        self.available.then_some(self.server.is_some())
+    }
+
+    fn set(&mut self, enabled: bool, language: Language, wake: WindowWaker) -> io::Result<()> {
+        if !self.available {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let server = (enabled && self.server.is_none())
+            .then(|| listen(wake))
+            .transpose()?;
+        explorer::set_enabled(enabled, &tr!(language, "发送到手机"))?;
+        if explorer::enabled()? != enabled {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if !enabled {
+            self.server = None;
+        } else if server.is_some() {
+            self.server = server;
+        }
+        Ok(())
+    }
+}
+
+impl Host<'_> {
+    pub(super) fn change_explorer_menu(&mut self, enabled: bool) {
+        if let Err(error) = self
+            .explorer
+            .set(enabled, self.phone.settings.language(), self.waker)
+        {
+            super::report_error("explorer_menu", &error);
+            self.phone
+                .settings
+                .set_notice(Some(message!("无法更改资源管理器右键菜单")));
+        }
+        self.phone
+            .settings
+            .set_explorer_menu(self.explorer.enabled());
+    }
+
+    /// Local history and tray selections can enter the same reconnect and confirmation flow.
+    pub(super) fn confirm_local_files(&mut self, paths: Vec<PathBuf>) {
+        if matches!(
+            self.explorer.pending,
+            Some(Pending::Confirming(..) | Pending::Ready(_))
+        ) {
+            self.report_send(message!("请先完成文件选择"));
+            return;
+        }
+        self.explorer.pending = Some(Pending::Ready(Request::new(None, paths, Mode::Manual)));
+        self.waker.wake();
+    }
+
+    fn send_targets(&self) -> Vec<(String, Target)> {
+        self.views()
+            .into_iter()
+            .filter(|view| view.online && !view.file_busy)
+            .filter_map(|view| {
+                let phone = self.phones().find(|phone| phone.key == view.key)?;
+                Some((
+                    view.title,
+                    Target {
+                        key: view.key,
+                        epoch: phone.sender.target_epoch,
+                        mode: Self::delivery_mode(phone),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) fn poll_explorer(&mut self, now: Instant, share: Option<fn(&mut Self, Files)>) {
+        if let Some(selection) = self
+            .explorer
+            .server
+            .as_ref()
+            .and_then(|(_, rx)| rx.try_recv().ok())
+        {
+            match selection {
+                Selection::Files(paths) => self.confirm_local_files(paths),
+                Selection::Count => self.report_send(message!("一次请选择 1 到 128 个文件")),
+                Selection::Unavailable => {
+                    self.report_send(message!("无法读取完整选区，请重新选择文件"))
+                }
+            }
+        }
+        let Some(pending) = self.explorer.pending.take() else {
+            return;
+        };
+        let files = match pending {
+            Pending::Ready(files) => files,
+            Pending::Waiting(files) => {
+                if self.send_targets().is_empty() {
+                    self.explorer.pending = Some(Pending::Waiting(files));
+                    return;
+                }
+                files
+            }
+            Pending::Confirming(files, rx) => {
+                match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.explorer.pending = Some(Pending::Confirming(files, rx));
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.report_send(message!("无法打开文件发送确认窗口"));
+                        return;
+                    }
+                    Ok(Err(notice)) => {
+                        self.report_send(notice);
+                        return;
+                    }
+                    Ok(Ok(None)) => return,
+                    Ok(Ok(Some(Action::Connect))) => {
+                        self.explorer.pending = Some(Pending::Waiting(files));
+                        let screen = if self.phone.settings.connection().device.is_some() {
+                            Screen::Settings
+                        } else {
+                            Screen::Guide
+                        };
+                        self.show(screen, now, "explorer_connect");
+                        return;
+                    }
+                    Ok(Ok(Some(Action::Share))) => {
+                        if let Some(share) = share {
+                            share(self, files);
+                        }
+                        return;
+                    }
+                    Ok(Ok(Some(Action::Send(target)))) => {
+                        // A changed phone, reconnect or file mode needs a new confirmation.
+                        if self
+                            .send_targets()
+                            .iter()
+                            .any(|(_, current)| *current == target)
+                        {
+                            self.show(Screen::History, now, "explorer_send");
+                            self.with_phone(target.key, |host| host.send_request(files));
+                            self.redraw(now);
+                            return;
+                        }
+                        files
+                    }
+                }
+            }
+        };
+
+        let choices = self.send_targets();
+        let language = self.phone.settings.language();
+        let allow_share = share.is_some() && !self.any_online();
+        let (tx, rx) = mpsc::channel();
+        let wake = self.waker;
+        let request = files.clone();
+        match thread::Builder::new()
+            .name("file-confirm".into())
+            .spawn(move || {
+                let result = confirm(&request, language, choices, allow_share);
+                let _ = tx.send(result);
+                wake.wake();
+            }) {
+            Ok(_) => self.explorer.pending = Some(Pending::Confirming(files, rx)),
+            Err(_) => self.report_send(message!("无法打开文件发送确认窗口")),
+        }
+    }
+}
+
+fn confirm(
+    files: &Files,
+    language: Language,
+    targets: Vec<(String, Target)>,
+    allow_share: bool,
+) -> Answer {
+    let total = file_send::inspect_selection(files)?;
+    let count = files.paths.len();
+    let title = HSTRING::from(
+        tr!(
+            language,
+            "发送 {count} 个文件 · {size}",
+            count = count,
+            size = human_size(total)
+        )
+        .as_ref(),
+    );
+    let names = files
+        .paths
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let content = HSTRING::from(if count == 1 {
+        files.paths[0].to_string_lossy().into_owned()
+    } else {
+        names.lines().take(3).collect::<Vec<_>>().join("\n")
+    });
+    let details = HSTRING::from(names);
+    let mut choices = Vec::new();
+    for (name, target) in targets {
+        let mode = match target.mode {
+            Mode::Shortcut | Mode::Unified => tr!(language, "通过快捷指令自动保存"),
+            Mode::Zip => tr!(language, "在 iPhone 上手动粘贴 ZIP"),
+            Mode::Manual if count > 1 => tr!(language, "在 iPhone 上手动粘贴 ZIP"),
+            Mode::Manual => tr!(language, "手动粘贴"),
+        };
+        let name = name.replace(['\n', '\r', '\0'], " ").replace('&', "&&");
+        let label = tr!(language, "发送给 {name}", name = name);
+        choices.push((
+            Action::Send(target),
+            HSTRING::from(format!("{label}\n{mode}")),
+        ));
+    }
+    if choices.is_empty() {
+        choices.push((
+            Action::Connect,
+            HSTRING::from(tr!(language, "保留选择，连接后再确认").as_ref()),
+        ));
+        if allow_share {
+            choices.push((
+                Action::Share,
+                HSTRING::from(tr!(language, "改用扫码下载").as_ref()),
+            ));
+        }
+    }
+    let buttons: Vec<_> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, (_, label))| TASKDIALOG_BUTTON {
+            nButtonID: 100 + i as i32,
+            pszButtonText: PCWSTR(label.as_ptr()),
+        })
+        .collect();
+    let dialog = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        nDefaultButton: IDCANCEL.0,
+        pszWindowTitle: w!("CopiaGo"),
+        pszMainInstruction: PCWSTR(title.as_ptr()),
+        pszContent: PCWSTR(content.as_ptr()),
+        pszExpandedInformation: if count > 3 {
+            PCWSTR(details.as_ptr())
+        } else {
+            PCWSTR::null()
+        },
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        ..Default::default()
+    };
+    let mut button = 0;
+    // SAFETY: The dialog runs synchronously on this worker; buffers and all labels outlive it.
+    unsafe { TaskDialogIndirect(&dialog, Some(&mut button), None, None) }
+        .map_err(|_| message!("无法打开文件发送确认窗口"))?;
+    Ok(choices
+        .into_iter()
+        .nth(button.saturating_sub(100) as usize)
+        .map(|(action, _)| action))
+}

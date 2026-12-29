@@ -130,6 +130,8 @@ Type: files; Name: "{userprograms}\ClipX.lnk"
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 
 [UninstallRun]
+; The executable removes the per-user command only if it still belongs to this installation.
+Filename: "{app}\{#AppExeName}"; Parameters: "--remove-explorer-menu"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveExplorerMenu"
 Filename: "{app}\{#AppExeName}"; Parameters: "--cleanup-paste-files"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "CleanupPasteFiles"
 
 [Run]

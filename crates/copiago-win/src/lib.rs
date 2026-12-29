@@ -7,6 +7,8 @@ pub mod dialog;
 #[cfg(any(windows, test))]
 mod heic;
 #[cfg(windows)]
+pub mod explorer;
+#[cfg(windows)]
 pub mod http;
 #[cfg(windows)]
 pub mod image;

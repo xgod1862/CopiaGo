@@ -25,6 +25,12 @@ impl Host<'_> {
     }
 
     pub(in crate::gui) fn start_lan_share(&mut self, request: Request<HistoryRowId>) {
+        if !self.share_monitored {
+            self.reject_selection(message!(
+                "无法监测网络或电源变化，已禁用扫码分享。请重启应用。"
+            ));
+            return;
+        }
         if self
             .lan_share
             .as_ref()

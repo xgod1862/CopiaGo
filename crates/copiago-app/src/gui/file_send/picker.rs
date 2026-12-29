@@ -54,6 +54,9 @@ impl Host<'_> {
             self.with_reselect_owner(task, |h| h.open_picker(reselect));
             return;
         }
+        if self.resume_selection() {
+            return;
+        }
         // Only a new send is free to choose among all online phones.
         let key = self
             .phones()

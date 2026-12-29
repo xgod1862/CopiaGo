@@ -44,7 +44,6 @@ type Answer = Result<Option<Action>, Message>;
 /// Only a direct choice from the matching dialog can authorize the next step.
 enum Pending {
     Ready(Files),
-    Waiting(Files),
     Confirming(Files, mpsc::Receiver<Answer>),
 }
 
@@ -53,6 +52,9 @@ pub(super) struct Explorer {
     server: Option<(Server, mpsc::Receiver<Selection>)>,
     available: bool,
     pending: Option<Pending>,
+    // Independent of the current dialog: cancelling or rejecting a newer
+    // selection must not discard the user's explicit reconnect request.
+    waiting: Option<Files>,
 }
 
 fn listen(wake: WindowWaker) -> io::Result<(Server, mpsc::Receiver<Selection>)> {
@@ -80,6 +82,16 @@ impl Explorer {
         state
     }
 
+    fn resume_waiting(&mut self) -> bool {
+        if self.pending.is_none()
+            && let Some(files) = self.waiting.take()
+        {
+            self.pending = Some(Pending::Ready(files));
+            return true;
+        }
+        false
+    }
+
     pub(super) fn enabled(&self) -> Option<bool> {
         self.available.then_some(self.server.is_some())
     }
@@ -105,6 +117,16 @@ impl Explorer {
 }
 
 impl Host<'_> {
+    /// "Send files" also allows the user to revisit, share or cancel the
+    /// retained selection without having to connect a phone first.
+    pub(super) fn resume_selection(&mut self) -> bool {
+        if self.explorer.resume_waiting() {
+            self.waker.wake();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn change_explorer_menu(&mut self, enabled: bool) {
         if let Err(error) = self
             .explorer
@@ -122,7 +144,7 @@ impl Host<'_> {
 
     // Invalid Explorer selections must still be visible with notifications disabled
     // or when the initial pairing screen is covering the history banner.
-    fn reject_selection(&mut self, notice: Message) {
+    pub(super) fn reject_selection(&mut self, notice: Message) {
         let text = notice.render(self.phone.settings.language()).into_owned();
         if thread::Builder::new()
             .name("file-selection-error".into())
@@ -150,11 +172,8 @@ impl Host<'_> {
 
     /// Preserve stamps captured from a history row through reconnect and authorization.
     pub(super) fn confirm_local_request(&mut self, files: Files) {
-        if matches!(
-            self.explorer.pending,
-            Some(Pending::Confirming(..) | Pending::Ready(_))
-        ) {
-            self.report_send(message!("请先完成文件选择"));
+        if self.explorer.pending.is_some() {
+            self.reject_selection(message!("请先完成文件选择"));
             return;
         }
         self.explorer.pending = Some(Pending::Ready(files));
@@ -195,18 +214,14 @@ impl Host<'_> {
                 }
             }
         }
+        if self.explorer.waiting.is_some() && !self.send_targets().is_empty() {
+            self.explorer.resume_waiting();
+        }
         let Some(pending) = self.explorer.pending.take() else {
             return;
         };
         let files = match pending {
             Pending::Ready(files) => files,
-            Pending::Waiting(files) => {
-                if self.send_targets().is_empty() {
-                    self.explorer.pending = Some(Pending::Waiting(files));
-                    return;
-                }
-                files
-            }
             Pending::Confirming(files, rx) => {
                 match rx.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => {
@@ -223,7 +238,7 @@ impl Host<'_> {
                     }
                     Ok(Ok(None)) => return,
                     Ok(Ok(Some(Action::Connect))) => {
-                        self.explorer.pending = Some(Pending::Waiting(files));
+                        self.explorer.waiting = Some(files);
                         let screen = if self.phone.settings.connection().device.is_some() {
                             Screen::Settings
                         } else {
@@ -257,13 +272,14 @@ impl Host<'_> {
         let choices = self.send_targets();
         let language = self.phone.settings.language();
         let allow_share = !self.any_online();
+        let replacing = self.explorer.waiting.is_some();
         let (tx, rx) = mpsc::channel();
         let wake = self.waker;
         let request = files.clone();
         match thread::Builder::new()
             .name("file-confirm".into())
             .spawn(move || {
-                let result = confirm(&request, language, choices, allow_share);
+                let result = confirm(&request, language, choices, allow_share, replacing);
                 let _ = tx.send(result);
                 wake.wake();
             }) {
@@ -278,6 +294,7 @@ fn confirm(
     language: Language,
     targets: Vec<(String, Target)>,
     allow_share: bool,
+    replacing: bool,
 ) -> Answer {
     let total = file_send::inspect_selection(files)?;
     let count = files.paths.len();
@@ -336,7 +353,17 @@ fn confirm(
     if choices.is_empty() {
         choices.push((
             Action::Connect,
-            HSTRING::from(tr!(language, "保留选择，连接后再确认").as_ref()),
+            HSTRING::from(
+                tr!(
+                    language,
+                    if replacing {
+                        "替换上次保留的选择，连接后再确认"
+                    } else {
+                        "保留选择，连接后再确认"
+                    }
+                )
+                .as_ref(),
+            ),
         ));
         if allow_share {
             choices.push((
@@ -404,4 +431,24 @@ fn closing_the_dialog_never_selects_the_first_phone_or_local_share() {
     }
     assert!(matches!(selected(options(), 100), Some(Action::Send(_))));
     assert!(matches!(selected(options(), 101), Some(Action::Share)));
+}
+
+#[test]
+fn reconnect_keeps_a_when_a_second_dialog_is_cancelled_or_rejected() {
+    let mut explorer = Explorer {
+        waiting: Some(Request::new(None, vec!["A".into()], Mode::Manual)),
+        ..Explorer::default()
+    };
+    let (_tx, rx) = mpsc::channel();
+    explorer.pending = Some(Pending::Confirming(
+        Request::new(None, vec!["B".into()], Mode::Manual),
+        rx,
+    ));
+    assert!(!explorer.resume_waiting());
+    explorer.pending = None;
+    assert!(explorer.resume_waiting());
+    assert!(
+        matches!(explorer.pending,Some(Pending::Ready(ref f)) if f.paths[0]==std::path::Path::new("A"))
+    );
+    assert!(explorer.waiting.is_none());
 }

@@ -713,3 +713,5 @@ CopiaGo · 扫码传文件	CopiaGo · Share via QR
 请在 Safari 下载列表中核对。为支持重试，15 秒后自动关闭分享。	Check Downloads in Safari. Sharing will close in 15 seconds to allow retries.
 已超时，原二维码失效。请重新发起分享。	This QR code has expired. Start a new transfer.
 请在 Safari 下载列表中核对收到的文件。	Check the received files in Safari Downloads.
+替换上次保留的选择，连接后再确认	Replace the previous selection and confirm after reconnecting
+无法监测网络或电源变化，已禁用扫码分享。请重启应用。	QR sharing disabled because network or power changes cannot be monitored. Restart the app.

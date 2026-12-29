@@ -616,7 +616,14 @@ fn finish_image_write(
 ) -> Result<(OwnedMemory, OwnedMemory)> {
     match native {
         Err(error) if error.is_missing_codec() && crate::heic::is_heic(encoded) => {
-            prepare_heic(encoded)
+            // Only the clipboard fallback proves that WIC could not decode
+            // this input. Preview decodes and format availability are separate.
+            let result = prepare_heic(encoded);
+            copiago_core::diagnostic::detail(format_args!(
+                "event=clipboard_heic decoder=builtin reason=missing_codec prepared={}",
+                result.is_ok()
+            ));
+            result
         }
         other => other,
     }

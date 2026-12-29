@@ -102,6 +102,18 @@ impl ImageSize {
         DIB_V5_HEADER_BYTES + self.pixel_bytes()
     }
 
+    /// Transpose between stored and displayed dimensions for EXIF quarter turns.
+    fn oriented(self, orientation: u16) -> Self {
+        if matches!(orientation, 5..=8) {
+            Self {
+                width: self.height,
+                height: self.width,
+            }
+        } else {
+            self
+        }
+    }
+
     fn fit_within(self, max_width: u32, max_height: u32) -> Self {
         if self.width <= max_width && self.height <= max_height {
             return self;
@@ -199,12 +211,12 @@ fn or_builtin<T>(
 /// Decode the first frame, with offline HEIC support when Windows lacks HEVC.
 pub fn decode(encoded: &[u8]) -> Result<BgraImage> {
     let input = EncodedImage::new(encoded)?;
-    let native = input.with_frame(|factory, source, size| read_bgra(factory, source, size));
+    let native = input.with_frame(|factory, source, size| read_bgra(factory, source, size, 1));
     or_builtin(encoded, native, || decode_heic(encoded))
 }
 
 /// Decodes the first frame to fit within a nonzero pixel box, preserving aspect
-/// ratio and stored orientation. Smaller images keep their original size.
+/// ratio and applying EXIF orientation. Smaller images keep their original size.
 ///
 /// Only the target-sized BGRA buffer is materialized here. The WIC decoder's
 /// scratch memory depends on the encoded input (including progressive JPEG scans).
@@ -218,7 +230,7 @@ pub fn decode_preview(encoded: &[u8], max_width: u32, max_height: u32) -> Result
     preview_frame(encoded, max_width, max_height).map(|(image, _)| image)
 }
 
-/// Return the original size too, so 1:1 zoom does not depend on thumbnail rounding.
+/// Return full display dimensions so 1:1 zoom is independent of thumbnail rounding.
 pub fn preview_frame(
     encoded: &[u8],
     max_width: u32,
@@ -243,10 +255,15 @@ fn decode_to(
         Request::Fit(max_width, max_height)
     };
     let native = input.with_frame(|factory, source, size| {
-        let original = [size.width, size.height];
-        let target = size.fit_within(max_width, max_height);
+        let orientation = exif_orientation(source, &input.format).unwrap_or(1);
+        let display = size.oriented(orientation);
+        let original = [display.width, display.height];
+        // Scale in stored coordinates before rotating so WIC can still use JPEG DCT scaling.
+        let target = display
+            .fit_within(max_width, max_height)
+            .oriented(orientation);
         if target == size {
-            return Ok((read_bgra(factory, source, size)?, original));
+            return Ok((read_bgra(factory, source, size, orientation)?, original));
         }
         // WIC streams non-interlaced PNG rows into the scaler, which lets
         // the viewer handle long screenshots. Bound scanline storage too.
@@ -256,7 +273,7 @@ fn decode_to(
             && input.bytes[28] == 0
             && size.width <= 32_768
         {
-            return Ok((scale_to(factory, source, target)?, original));
+            return Ok((scale_to(factory, source, target, orientation)?, original));
         }
         // A decoder that cannot shrink while decoding (progressive JPEG, interlaced PNG, TIFF…)
         // materializes the whole image before the scaler sees a row: a 48 MP
@@ -282,16 +299,16 @@ fn decode_to(
                 return Err(ImageError::ImageTooLarge);
             }
             return Ok((
-                embedded_thumbnail(factory, source, target.width, target.height)?,
+                embedded_thumbnail(factory, source, target, orientation)?,
                 original,
             ));
         }
-        Ok((scale_to(factory, source, target)?, original))
+        Ok((scale_to(factory, source, target, orientation)?, original))
     });
     or_builtin(encoded, native, || builtin(encoded, request))
 }
 
-/// Read only the visible source rectangle. Cap the output even when a
+/// Read the visible rectangle in display coordinates. Cap the output even when a
 /// zoomed long screenshot spans tens of thousands of source pixels.
 pub fn preview_region(encoded: &[u8], [x, y, w, h]: [u32; 4], limit: u32) -> Result<BgraImage> {
     let input = EncodedImage::new(encoded)?;
@@ -311,7 +328,9 @@ pub fn preview_region(encoded: &[u8], [x, y, w, h]: [u32; 4], limit: u32) -> Res
         .map(|(image, _)| image)
     };
     let native = input.with_frame(|factory, source, size| {
-        if x.saturating_add(w) > size.width || y.saturating_add(h) > size.height {
+        let orientation = exif_orientation(source, &input.format).unwrap_or(1);
+        let display = size.oriented(orientation);
+        if x.saturating_add(w) > display.width || y.saturating_add(h) > display.height {
             return Err(ImageError::InvalidImage);
         }
         // As for the fitted preview, do not force WIC to materialize a
@@ -319,11 +338,30 @@ pub fn preview_region(encoded: &[u8], [x, y, w, h]: [u32; 4], limit: u32) -> Res
         if input.format == GUID_ContainerFormatHeif && size.pixels() > MAX_FULL_DECODE_PIXELS {
             return decode_region();
         }
+        // Undo reflections in display space, then transpose back to stored coordinates.
+        // Clip first so the rotator only has to process the visible, scaled pixels.
+        let x = if matches!(orientation, 2 | 3 | 6 | 7) {
+            display.width - x - w
+        } else {
+            x
+        };
+        let y = if matches!(orientation, 3 | 4 | 7 | 8) {
+            display.height - y - h
+        } else {
+            y
+        };
+        let (x, y) = if matches!(orientation, 5..=8) {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        let crop = crop.oriented(orientation);
+        let target = target.oriented(orientation);
         let rect = windows::Win32::Graphics::Imaging::WICRect {
             X: x as i32,
             Y: y as i32,
-            Width: w as i32,
-            Height: h as i32,
+            Width: crop.width as i32,
+            Height: crop.height as i32,
         };
         // SAFETY: This nonempty rectangle lies inside the validated frame.
         // Both COM objects stay in the same apartment for the whole read.
@@ -333,9 +371,9 @@ pub fn preview_region(encoded: &[u8], [x, y, w, h]: [u32; 4], limit: u32) -> Res
             clipper
         };
         if target == crop {
-            read_bgra(factory, &clipper, target)
+            read_bgra(factory, &clipper, target, orientation)
         } else {
-            scale_to(factory, &clipper, target)
+            scale_to(factory, &clipper, target, orientation)
         }
     });
     or_builtin(encoded, native, decode_region)
@@ -384,8 +422,8 @@ fn native_decode_pixels(source: &IWICBitmapFrameDecode, target: ImageSize) -> Op
 fn embedded_thumbnail(
     factory: &IWICImagingFactory,
     source: &IWICBitmapFrameDecode,
-    max_width: u32,
-    max_height: u32,
+    bounds: ImageSize,
+    orientation: u16,
 ) -> Result<BgraImage> {
     // SAFETY: The frame belongs to the active apartment; the thumbnail it
     // returns (for JPEG, the EXIF preview) is small and decoded on demand.
@@ -397,17 +435,18 @@ fn embedded_thumbnail(
     if size.pixels() > MAX_FULL_DECODE_PIXELS {
         return Err(ImageError::ImageTooLarge);
     }
-    let target = size.fit_within(max_width, max_height);
+    let target = size.fit_within(bounds.width, bounds.height);
     if target == size {
-        return read_bgra(factory, &thumbnail, size);
+        return read_bgra(factory, &thumbnail, size, orientation);
     }
-    scale_to(factory, &thumbnail, target)
+    scale_to(factory, &thumbnail, target, orientation)
 }
 
 fn scale_to(
     factory: &IWICImagingFactory,
     source: &IWICBitmapSource,
     target: ImageSize,
+    orientation: u16,
 ) -> Result<BgraImage> {
     // SAFETY: The scaler and source are in the active COM apartment and
     // the dimensions are nonzero and bounded by the original pixel count.
@@ -423,7 +462,7 @@ fn scale_to(
         )?;
         scaler
     };
-    read_bgra(factory, &scaler, target)
+    read_bgra(factory, &scaler, target, orientation)
 }
 
 /// Encodes straight-alpha BGRA as PNG.
@@ -535,33 +574,32 @@ pub(crate) fn with_clipboard_source<T>(
     let input = EncodedImage::new(encoded)?;
     let original_png = (input.format == GUID_ContainerFormatPng).then_some(input.bytes);
     input.with_frame(|factory, source, size| {
-        let mut rotated_size = size;
-        let rotated = if let Some(transform) = exif_transform(source, &input.format) {
-            // SAFETY: The rotator and source are in the active apartment.
-            // The output size pointers refer to initialized stack values.
-            unsafe {
-                let rotated = factory.CreateBitmapFlipRotator()?;
-                rotated.Initialize(source, transform)?;
-                rotated.GetSize(&mut rotated_size.width, &mut rotated_size.height)?;
-                Some(rotated)
-            }
-        } else {
-            None
-        };
-        let source: &IWICBitmapSource = match &rotated {
-            Some(rotated) => rotated,
-            None => source,
-        };
-        let rotated_size = ImageSize::checked(rotated_size.width, rotated_size.height)?;
-        let bgra = to_bgra(factory, source)?;
+        let orientation = exif_orientation(source, &input.format).unwrap_or(1);
+        let (bgra, rotated_size) = oriented_bgra(factory, source, size, orientation)?;
         Ok(convert(factory, &bgra, rotated_size, original_png))
     })
 }
 
-fn exif_transform(
-    source: &IWICBitmapFrameDecode,
-    format: &GUID,
-) -> Option<WICBitmapTransformOptions> {
+fn oriented_bgra(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    size: ImageSize,
+    orientation: u16,
+) -> Result<(IWICFormatConverter, ImageSize)> {
+    let Some(transform) = exif_transform(orientation) else {
+        return Ok((to_bgra(factory, source)?, size));
+    };
+    // SAFETY: The rotator and source are in the active apartment. The BGRA
+    // converter retains the rotator until the caller finishes reading pixels.
+    let rotated = unsafe {
+        let rotated = factory.CreateBitmapFlipRotator()?;
+        rotated.Initialize(source, transform)?;
+        rotated
+    };
+    Ok((to_bgra(factory, &rotated)?, size.oriented(orientation)))
+}
+
+fn exif_orientation(source: &IWICBitmapFrameDecode, format: &GUID) -> Option<u16> {
     let query = if *format == GUID_ContainerFormatJpeg {
         w!("/app1/ifd/{ushort=274}")
     } else if *format == GUID_ContainerFormatTiff {
@@ -571,15 +609,18 @@ fn exif_transform(
     };
     // SAFETY: The metadata interface is local to the active apartment. The
     // initialized PROPVARIANT is cleared after reading its numeric value.
-    let orientation = unsafe {
+    unsafe {
         let reader = source.GetMetadataQueryReader().ok()?;
         let mut value = PROPVARIANT::default();
         let orientation = reader
             .GetMetadataByName(query, &mut value)
             .and_then(|()| PropVariantToUInt16(&value));
         let _ = PropVariantClear(&mut value);
-        orientation.ok()?
-    };
+        orientation.ok()
+    }
+}
+
+fn exif_transform(orientation: u16) -> Option<WICBitmapTransformOptions> {
     let transform = match orientation {
         2 => WICBitmapTransformFlipHorizontal,
         3 => WICBitmapTransformRotate180,
@@ -722,8 +763,9 @@ fn read_bgra(
     factory: &IWICImagingFactory,
     source: &IWICBitmapSource,
     size: ImageSize,
+    orientation: u16,
 ) -> Result<BgraImage> {
-    let bgra = to_bgra(factory, source)?;
+    let (bgra, size) = oriented_bgra(factory, source, size, orientation)?;
     let mut pixels = vec![0; size.pixel_bytes()];
     // SAFETY: The destination has enough space for every row at the checked stride.
     unsafe { bgra.CopyPixels(null(), size.stride(), &mut pixels)? };

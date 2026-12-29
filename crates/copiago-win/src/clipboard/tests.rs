@@ -118,6 +118,43 @@ fn png_for_device_preserves_exif_orientation_and_empty_hglobal_reads_cleanly() {
     assert!(locked.bytes().is_empty());
 }
 
+#[test]
+fn exif_preview_and_zoom_use_the_same_coordinates_as_the_device() {
+    let tiff = tiff_with_orientation(5);
+    let sent = image::decode(&image::png_for_device(tiff.clone()).unwrap()).unwrap();
+    assert_eq!(sent.dimensions(), (1, 2));
+    let thumbnail = image::decode_scaled(&tiff, 1, 2).unwrap();
+    let (preview, original) = image::preview_frame(&tiff, 10, 10).unwrap();
+    assert_eq!(original, [1, 2]);
+    for image in [thumbnail, preview] {
+        assert_eq!(image.dimensions(), sent.dimensions());
+        assert_eq!(image.pixels(), sent.pixels());
+    }
+    let bottom = image::preview_region(&tiff, [0, 1, 1, 1], 10).unwrap();
+    assert_eq!(bottom.pixels(), &sent.pixels()[4..]);
+    assert!(image::preview_region(&tiff, [1, 0, 1, 1], 10).is_err());
+}
+
+#[test]
+fn rotated_jpeg_fits_the_display_box_before_zooming() {
+    // Add a minimal APP1 EXIF IFD with orientation 6 (90 degrees clockwise).
+    let source = include_bytes!("../image/fixtures/two-colors.jpg");
+    let mut jpeg = source[..2].to_vec();
+    jpeg.extend_from_slice(b"\xff\xe1\0\x22Exif\0\0II*\0\x08\0\0\0");
+    jpeg.extend_from_slice(b"\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+    jpeg.extend_from_slice(&source[2..]);
+    let thumbnail = image::decode_scaled(&jpeg, 48, 100).unwrap();
+    let (preview, original) = image::preview_frame(&jpeg, 48, 100).unwrap();
+    assert_eq!(original, [96, 160]);
+    for image in [thumbnail, preview] {
+        assert_eq!(image.dimensions(), (48, 80));
+        assert!(image.pixels()[2] > 180);
+    }
+    let bottom = image::preview_region(&jpeg, [16, 96, 64, 32], 32).unwrap();
+    assert_eq!(bottom.dimensions(), (32, 16));
+    assert!(bottom.pixels()[1] > 160);
+}
+
 // Two opaque RGB pixels in one row. Orientation 5 transposes the row to a column.
 fn tiff_with_orientation(orientation: u32) -> Vec<u8> {
     const TAG_COUNT: u16 = 11;
